@@ -274,9 +274,14 @@ extern char usertext_end[];
 *  waiting and says so. Killing it instead would be the shell deciding that
 *  half a minute of work is too much, which is not its call to make; waiting
 *  forever would let one bad program on the disk take the machine away, which
-*  is worse than a prompt printed into somebody's output. */
+*  is worse than a prompt printed into somebody's output. The clock does not
+*  run while the program holds the screen -- see run_wait(). */
 #define RUN_POLL_MS      10
 #define RUN_WAIT_MS      30000
+
+/* The program the shell starts by itself when the machine came up with a
+*  framebuffer: the desktop. See run_autostart(). */
+#define AUTOSTART_PROGRAM "gui"
 
 /* --- graphics ----------------------------------------------------------- */
 
@@ -762,6 +767,10 @@ extern uint32_t fb_pixel_height(void);
 extern uint32_t fb_bits_per_pixel(void);
 extern uint32_t fb_kind(void);           /* MULTIBOOT_FRAMEBUFFER_*          */
 
+/* 0 when "nogui" was on the kernel command line -- see kernel.c. Declared
+*  here for the same reason as the five above. */
+extern int boot_gui_wanted(void);
+
 void update_infobar() {
 	while(1)
 	{
@@ -832,6 +841,7 @@ static const char *run_arguments(char *cmd);
 static void run_wait(int pid, const char *name);
 static void run_not_found(const char *word, const char *path);
 static void run_program(const char *word, char *cmd);
+static void run_autostart(const char *word);
 static void help_programs(void);
 
 static void gfx_statusbar_hold(void);
@@ -1016,6 +1026,10 @@ void main()
 	statusbar_pid = taskmgr_add_task( update_infobar, "Statusbar Update Task", TASK_PRIORITY_HIGH );
 	taskmgr_task_start(statusbar_pid);
 	//taskmgr_task_start(taskmgr_add_task( task, "Test Task", TASK_PRIORITY_LOW ));
+
+	/* Straight into the desktop when there is a screen for it. Returns when
+	   the desktop does, and the prompt below follows as usual. */
+	run_autostart(AUTOSTART_PROGRAM);
 
 	do{
 		printf("\n@TomatOS> ");
@@ -3362,7 +3376,21 @@ static const char *run_arguments(char *cmd)
 *  There is no key to interrupt with either, and that is the same kind of
 *  choice: getch() and SYS_GETCH share one single key slot in kb.c, so a shell
 *  polling the keyboard while a program runs would take every keystroke away
-*  from the program it is waiting for. */
+*  from the program it is waiting for.
+*
+*  EXCEPT WHILE THE PROGRAM HOLDS THE SCREEN. Giving up after RUN_WAIT_MS used
+*  to cost a program that outlived it nothing but a prompt in the wrong place.
+*  For one that has taken the framebuffer it cost the keyboard: the prompt
+*  comes back invisibly, behind the picture, and from then on the shell's
+*  getch() wins every keystroke from the one key slot -- so the desktop kept
+*  its mouse and lost Escape, the one key that gives the screen back. Half a
+*  minute is a long time for a command and no time at all for a desktop, which
+*  is meant to be the thing the machine is doing. So the deadline restarts
+*  whenever the waited-for task is the framebuffer's owner, and only begins to
+*  run once it has let go: a desktop is waited for for as long as it is up,
+*  while a program that gives the screen back and carries on is waited for
+*  exactly as long as any other. The exit test still comes first, so a dead
+*  owner the reclaim task has not yet got round to does not hold the shell. */
 static void run_wait(int pid, const char *name)
 {
 	int start;
@@ -3402,6 +3430,11 @@ static void run_wait(int pid, const char *name)
 			net_irq_restore(flags);
 			return;
 		}
+
+		/* Holding the screen: the deadline has not started yet. See the
+		   last paragraph above. */
+		if(syscall_fb_owner() == pid)
+			start = timer_get_ticks();
 
 		elapsed = timer_get_ticks() - start;
 		if(elapsed >= RUN_WAIT_MS || elapsed < 0)
@@ -3562,6 +3595,58 @@ static void run_program(const char *word, char *cmd)
 	taskmgr_task_start(pid);
 
 	run_wait(pid, word);
+}
+
+/* Starts the desktop once, before the first prompt, when there is a screen to
+*  put it on.
+*
+*  "When there is a screen" is fbcon_active(): the machine came up in a linear
+*  framebuffer and the console is drawing into it. A text mode boot -- "make
+*  run" through QEMU's -kernel loader, the "text" option, Shift held through
+*  POST -- has nothing for a desktop to draw on, and starting it there would
+*  only print the desktop's own explanation of why it cannot start, before
+*  every single prompt anybody ever sees on such a machine. "nogui" on the
+*  command line declines it on a machine that could; see boot_gui_wanted().
+*
+*  A program that is not there is passed over in silence, and that is checked
+*  here rather than left to run_program(): its "Unknown command" is a fine
+*  answer to somebody who typed a word and a baffling first thing to see on a
+*  machine whose image was simply built without a desktop. The two places are
+*  the ones run_program() would look in, asked the same way.
+*
+*  Then it is exactly the command typed by hand, through the same path, so it
+*  is waited for the same way -- for as long as it holds the screen, see
+*  run_wait() -- and when it hands the screen back the loop below prints the
+*  prompt as it always has. The keyboard slot is cleared first so that a key
+*  pressed during the boot does not arrive in the desktop as its first event.
+*  The announcement goes to the console, which the serial port mirrors: it is
+*  the last line anybody sees in a text-only boot log before the desktop's own
+*  "gui: desktop up". */
+static void run_autostart(const char *word)
+{
+	char path[BIN_PATH_MAX];
+	char cmd[16];
+	uint32_t size;
+	int found;
+
+	if(!fbcon_active() || !boot_gui_wanted())
+		return;
+
+	found = (exec_module_lookup(word) >= 0);
+	if(!found && run_path(word, path) && fat_mounted() &&
+	   fat_size(path, &size) == 0)
+		found = 1;
+
+	if(!found)
+		return;
+
+	printf("Starting the desktop -- Escape returns to the console.\n");
+	kb_flush();
+
+	/* run_program() wants the whole line in a buffer of the caller's, the
+	   way scan() leaves it; for a bare program name that is the name. */
+	strcpy(cmd, word);
+	run_program(word, cmd);
 }
 
 /* --- gfx ----------------------------------------------------------------

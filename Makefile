@@ -925,17 +925,25 @@ $(ISO): $(KERNEL) $(USER_ELFS)
 	@# name as the module command line, so "/boot/hello.elf hello" arrives in
 	@# the kernel as the command line "hello" -- and the kernel takes the
 	@# first word of that as the module's name.
+	@#
+	@# Two entries that differ only in the kernel's command line. The shell
+	@# starts the desktop by itself on a graphics boot; the second entry
+	@# passes "nogui", which keeps the graphics console and the prompt and
+	@# leaves the desktop to be started by typing "gui".
 	@{ \
 		echo 'set default=0'; \
 		echo 'set timeout=3'; \
-		echo ''; \
-		echo 'menuentry "TomatOS" {'; \
-		echo '    multiboot /boot/kernel.elf'; \
-		for p in $(USER_PROGS); do \
-			echo "    module /boot/$$p.elf $$p"; \
+		for entry in 'TomatOS|' 'TomatOS (console, no desktop)| nogui'; do \
+			title="$${entry%%|*}"; opts="$${entry#*|}"; \
+			echo ''; \
+			echo "menuentry \"$$title\" {"; \
+			echo "    multiboot /boot/kernel.elf$$opts"; \
+			for p in $(USER_PROGS); do \
+				echo "    module /boot/$$p.elf $$p"; \
+			done; \
+			echo '    boot'; \
+			echo '}'; \
 		done; \
-		echo '    boot'; \
-		echo '}'; \
 	} > $(ISO_DIR)/boot/grub/grub.cfg
 	$(GRUB_MKRESCUE) -o $@ $(ISO_DIR) 2>/dev/null
 	@echo "  ISO ready: $@"
