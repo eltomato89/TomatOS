@@ -743,6 +743,75 @@ int parse_int(const char *s, int *out)
 	return 1;
 }
 
+/* lib.h says why this is not "/". Classic restoring division: the
+*  remainder takes the dividend's bits one at a time from the top, and
+*  whenever it reaches the divisor, the divisor comes off and that quotient
+*  bit is 1. The rounds a small dividend does not need are skipped by
+*  starting at its highest set bit. */
+unsigned long long u64_divmod(unsigned long long n, unsigned long long d,
+                              unsigned long long *rem)
+{
+	unsigned long long q = 0;
+	unsigned long long r = 0;
+	int bit;
+
+	if(d == 0)
+	{
+		if(rem)
+			*rem = 0;
+		return 0;
+	}
+
+	/* Both fit in 32 bits: the CPU's own divide does it in one go. */
+	if((n >> 32) == 0 && (d >> 32) == 0)
+	{
+		if(rem)
+			*rem = (unsigned long)n % (unsigned long)d;
+		return (unsigned long)n / (unsigned long)d;
+	}
+
+	for(bit = 63; bit >= 0 && ((n >> bit) & 1) == 0; bit--)
+		;
+
+	/* r < d always, so doubling it overflows only for a divisor above 2^63;
+	*  the bit shifted out says the true remainder is past d, and the
+	*  subtraction then wraps to the right answer. */
+	for(; bit >= 0; bit--)
+	{
+		int carry = (int)(r >> 63);
+
+		r = (r << 1) | ((n >> bit) & 1);
+		if(carry || r >= d)
+		{
+			r -= d;
+			q |= 1ull << bit;
+		}
+	}
+
+	if(rem)
+		*rem = r;
+	return q;
+}
+
+int u64_to_dec(char *buf, unsigned long long v)
+{
+	char tmp[20];
+	unsigned long long r;
+	int n = 0;
+	int i;
+
+	do
+	{
+		v = u64_divmod(v, 10, &r);
+		tmp[n++] = (char)('0' + (int)r);
+	} while(v != 0);
+
+	for(i = 0; i < n; i++)
+		buf[i] = tmp[n - 1 - i];
+	buf[n] = '\0';
+	return n;
+}
+
 
 /* ------------------------------------------------------------------ */
 /* Convenience over the raw calls                                      */

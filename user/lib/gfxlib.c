@@ -114,7 +114,7 @@
 /* 128 glyphs, GFX_FONT_HEIGHT bytes each. Codes 0x00..0x1F are blank and
 *  0x7F is a hollow box, so an attempt to draw an undrawable code is visible
 *  rather than silent. Copied from src/video/font8x8.c -- see the header note. */
-static const unsigned char gfx_font[128][GFX_FONT_HEIGHT] = {
+static const unsigned char gfx_font8x8[128][GFX_FONT_HEIGHT] = {
 	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },  /* 00   */
 	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },  /* 01   */
 	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },  /* 02   */
@@ -250,7 +250,7 @@ static const unsigned char gfx_font[128][GFX_FONT_HEIGHT] = {
 *  is checked at compile time -- a negative array size is a hard error and
 *  cannot be ignored the way a warning can. Same guard as src/video/font8x8.c's. */
 typedef char gfx_font_size_check[
-	(sizeof(gfx_font) == 128 * GFX_FONT_HEIGHT) ? 1 : -1];
+	(sizeof(gfx_font8x8) == 128 * GFX_FONT_HEIGHT) ? 1 : -1];
 
 
 /* ------------------------------------------------------------------ */
@@ -290,6 +290,7 @@ static sys_fbinfo  gfx_info;      /* what sys_mapfb() reported                */
 static gfx_surface gfx_scr;       /* the framebuffer itself                   */
 static gfx_surface gfx_buf;       /* gfx_back, described                      */
 static int         gfx_have_fb;   /* non-zero between open and close          */
+static int         gfx_same_format; /* screen is XRGB8888: the blit copies    */
 
 static gfx_rect    gfx_dmg[GFX_DAMAGE_MAX];
 static int         gfx_dmg_n;
@@ -507,6 +508,13 @@ void gfx_clip_intersect(gfx_surface *s, int x, int y, int w, int h)
 static unsigned char *row_at(const gfx_surface *s, int y)
 {
 	return s->mem + (unsigned long)y * s->pitch;
+}
+
+/* The same, for gfxaa.c, which needs row addresses and must not grow a
+*  second way of forming them. */
+unsigned char *gfx_row(const gfx_surface *s, int y)
+{
+	return row_at(s, y);
 }
 
 /* One pixel, at a pointer the caller has already bounded. The four cases are
@@ -1108,7 +1116,7 @@ void gfx_char(gfx_surface *s, int x, int y, char c, int scale, gfx_color colour)
 	index = (int)(unsigned char)c;
 	if(index > 127)
 		index = '?';
-	glyph = gfx_font[index];
+	glyph = gfx_font8x8[index];
 
 	for(row = 0; row < GFX_FONT_HEIGHT; row++)
 	{
@@ -1229,11 +1237,11 @@ int gfx_open(void)
 
 	/* The invariant the whole arrangement rests on, stated in the one form
 	*  that cannot drift: the rows the canvas will actually use, at the
-	*  pitch it will actually use, fit in the array. Width, height and depth
-	*  are each within their limit by now, so the product is at most
+	*  pitch it will actually use -- four bytes a pixel, whatever the
+	*  screen's depth, see below -- fit in the array. Width and height are
+	*  each within their limit by now, so the product is at most
 	*  GFX_BACK_BYTES and cannot overflow. */
-	if(gfx_info.width * (unsigned long)bytes * gfx_info.height >
-	   GFX_BACK_BYTES)
+	if(gfx_info.width * 4ul * gfx_info.height > GFX_BACK_BYTES)
 	{
 		gfx_close();
 		return SYS_ENOMEM;
@@ -1263,14 +1271,24 @@ int gfx_open(void)
 		return SYS_EINVAL;
 	}
 
-	/* The canvas gets the SCREEN'S pixel format and a pitch of its own.
+	/* The canvas is XRGB8888 whatever the screen is, with a pitch of its own.
 	*
-	*  Same format, because that is what makes gfx_flush() a copy: a canvas
-	*  in some canonical 32 bpp layout would need a per-pixel conversion on
-	*  the way out, on the hottest path in the program, to buy nothing at
-	*  all -- the drawing code is depth-agnostic already.
+	*  XRGB8888 because the desktop BLENDS: anti-aliased text, rounded
+	*  corners, shadows and translucent panels all read the pixel underneath
+	*  and mix a colour into it. In one known layout that is a few
+	*  instructions per pixel (see gfxaa.c); in whatever layout the card
+	*  reported it would be a channel extraction and a repack per pixel per
+	*  primitive. So every primitive works in the one layout and the
+	*  conversion, if any, happens once per pixel on the way out, in
+	*  gfx_blit(). This used to be the other way round -- the canvas took
+	*  the screen's format so that the flush was a plain copy -- and that is
+	*  still what happens on every screen that is XRGB8888 itself, which is
+	*  QEMU's, VBE's on every machine this has been tried on, and GRUB's.
+	*  A 15, 16 or 24 bpp screen now pays a conversion in the blit, which is
+	*  the cheapest place to pay it: once per changed pixel, not once per
+	*  layer drawn over it.
 	*
-	*  Its own pitch, packed to width * bytes, because nothing pads it: the
+	*  Its own pitch, packed to width * 4, because nothing pads it: the
 	*  padding in a framebuffer's pitch is the card's business, and copying
 	*  it here would only make the buffer bigger. The two pitches therefore
 	*  differ in general, which is exactly why gfx_blit() copies row by row
@@ -1285,14 +1303,20 @@ int gfx_open(void)
 	*  which is the diagonal shear. */
 	if(!gfx_surface_init(&gfx_buf, gfx_back,
 	                     (int)gfx_info.width, (int)gfx_info.height,
-	                     gfx_info.width * (unsigned long)bytes, gfx_info.bpp,
-	                     gfx_info.red_pos, gfx_info.red_size,
-	                     gfx_info.green_pos, gfx_info.green_size,
-	                     gfx_info.blue_pos, gfx_info.blue_size))
+	                     gfx_info.width * 4ul, 32,
+	                     16, 8, 8, 8, 0, 8))
 	{
 		gfx_close();
 		return SYS_EINVAL;
 	}
+
+	/* Whether the blit can copy, or has to convert. Only an exact match
+	*  copies: 32 bpp with red, green and blue at 16, 8 and 0, eight bits
+	*  each. A 32 bpp BGR card fails this on purpose. */
+	gfx_same_format = gfx_scr.bytes == 4 &&
+	                  gfx_scr.red_pos == 16 && gfx_scr.red_size == 8 &&
+	                  gfx_scr.green_pos == 8 && gfx_scr.green_size == 8 &&
+	                  gfx_scr.blue_pos == 0 && gfx_scr.blue_size == 8;
 
 	gfx_dmg_n = 0;
 	return 0;
@@ -1363,6 +1387,61 @@ static void copy_row(unsigned char *dst, const unsigned char *src,
 		dst[i] = src[i];
 }
 
+/* One row of the blit onto a screen that is not XRGB8888: each canvas pixel
+*  taken apart and packed for the screen, then stored at the screen's width.
+*
+*  The packing is gfx_rgb()'s -- top bits of each channel, at the reported
+*  position -- written out inline, and the depth is decided once per row
+*  rather than per pixel, store_pixel()'s switch unrolled into three loops:
+*  this runs once per pixel of every blit on such a screen, and a call per
+*  pixel is the difference between a slow fallback and an unusable one. The
+*  three-byte case is three byte stores for the reason store_pixel() gives. */
+#define CONVERT_PIXEL(p) \
+	(((((p) >> 16) & 0xFF) >> rs) << rp | \
+	 ((((p) >>  8) & 0xFF) >> gs) << gp | \
+	 ((( p)        & 0xFF) >> bs) << bp)
+
+static void convert_row(unsigned char *dst, const unsigned int *src, int n)
+{
+	int i;
+	unsigned int v;
+	int rs = 8 - gfx_scr.red_size;
+	int gs = 8 - gfx_scr.green_size;
+	int bs = 8 - gfx_scr.blue_size;
+	int rp = gfx_scr.red_pos;
+	int gp = gfx_scr.green_pos;
+	int bp = gfx_scr.blue_pos;
+
+	switch(gfx_scr.bytes)
+	{
+		case 4:
+			for(i = 0; i < n; i++)
+				((unsigned int *)dst)[i] = CONVERT_PIXEL(src[i]);
+			break;
+		case 3:
+			for(i = 0; i < n; i++)
+			{
+				v = CONVERT_PIXEL(src[i]);
+				dst[0] = (unsigned char)v;
+				dst[1] = (unsigned char)(v >> 8);
+				dst[2] = (unsigned char)(v >> 16);
+				dst += 3;
+			}
+			break;
+		case 2:
+			for(i = 0; i < n; i++)
+				((unsigned short *)dst)[i] =
+					(unsigned short)CONVERT_PIXEL(src[i]);
+			break;
+		default:
+			for(i = 0; i < n; i++)
+				dst[i] = (unsigned char)CONVERT_PIXEL(src[i]);
+			break;
+	}
+}
+
+#undef CONVERT_PIXEL
+
 unsigned long gfx_blit(int x, int y, int w, int h)
 {
 	unsigned char *dst;
@@ -1415,13 +1494,50 @@ unsigned long gfx_blit(int x, int y, int w, int h)
 	total = 0;
 	for(i = 0; i < h; i++)
 	{
-		copy_row(dst, src, bytes_per_row);
+		if(gfx_same_format)
+			copy_row(dst, src, bytes_per_row);
+		else
+			convert_row(dst, (const unsigned int *)src, w);
 		dst += gfx_scr.pitch;
 		src += gfx_buf.pitch;
 		total += bytes_per_row;
 	}
 
 	return total;
+}
+
+/* gfxlib.h: same pixel width on both sides, clipped to dst's clip window and
+*  to src, copied row by row with copy_row(). */
+void gfx_copy(gfx_surface *dst, const gfx_surface *src,
+              int x, int y, int w, int h)
+{
+	int x1;
+	int y1;
+	int i;
+	unsigned long n;
+
+	if(dst == 0 || src == 0 || dst->mem == 0 || src->mem == 0)
+		return;
+	if(dst->bytes != src->bytes)
+		return;
+	if(!coord_sane(x) || !coord_sane(y) || !coord_sane(w) || !coord_sane(h))
+		return;
+
+	x1 = x + w;
+	y1 = y + h;
+	if(x < dst->clip.x)                     x = dst->clip.x;
+	if(y < dst->clip.y)                     y = dst->clip.y;
+	if(x1 > dst->clip.x + dst->clip.w)      x1 = dst->clip.x + dst->clip.w;
+	if(y1 > dst->clip.y + dst->clip.h)      y1 = dst->clip.y + dst->clip.h;
+	if(x1 > src->w)                         x1 = src->w;
+	if(y1 > src->h)                         y1 = src->h;
+	if(x1 <= x || y1 <= y)
+		return;
+
+	n = (unsigned long)(x1 - x) * (unsigned long)dst->bytes;
+	for(i = y; i < y1; i++)
+		copy_row(row_at(dst, i) + (unsigned long)x * dst->bytes,
+		         row_at(src, i) + (unsigned long)x * src->bytes, n);
 }
 
 /* True when two rectangles share at least one pixel. Touching edges do not

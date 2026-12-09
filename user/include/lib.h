@@ -210,6 +210,27 @@ int   memcmp(const void *a, const void *b, size_t n);
 *  either a number or a mistake. */
 int parse_int(const char *s, int *out);
 
+/* 64-bit unsigned division, quotient returned, remainder stored through rem
+*  unless it is 0. Division by zero returns 0 with a remainder of 0.
+*
+*  WHY THIS EXISTS. On i386 GCC does not divide 64-bit integers inline: it
+*  calls __udivdi3 and __umoddi3 in libgcc, and these programs link with
+*  -nostdlib and no libgcc, so "a / b" on two unsigned long longs is an
+*  undefined symbol at link time. Multiplication, shifts and comparisons
+*  are inline and fine. Nothing needed a 64-bit division until the desktop's
+*  calculator, which keeps its numbers as 64-bit decimal mantissas.
+*
+*  Shift and subtract, one quotient bit per round: at most 64 rounds, which
+*  is nothing for a calculator and would be the wrong tool for anything in
+*  a pixel loop. */
+unsigned long long u64_divmod(unsigned long long n, unsigned long long d,
+                              unsigned long long *rem);
+
+/* Writes v in decimal into buf, NUL-terminated, and returns its length.
+*  buf must hold 21 bytes: 20 digits for 2^64 - 1, and the NUL. printf has
+*  no %llu, for the reason above. */
+int u64_to_dec(char *buf, unsigned long long v);
+
 
 /* ------------------------------------------------------------------ */
 /* Convenience over the raw calls                                      */
