@@ -390,7 +390,8 @@ static void print_memory_map(multiboot_info *mbi)
 *  so on the bootdisk every option below is simply absent, which is exactly
 *  the behaviour the bootdisk needs.
 *
-*  Exactly one option exists so far, "text" -- see cmdline_text_mode().
+*  Two options exist so far: "text" -- see cmdline_text_mode() -- and
+*  "nogui", see boot_gui_wanted().
 *
 *  The reading follows what exec.c's module_name_from_cmdline() already does,
 *  and for the same reasons: the address is PHYSICAL, it may be zero, it may
@@ -511,6 +512,25 @@ static int cmdline_text_mode(multiboot_info *mbi)
 	return cmdline_has(mbi, "text");
 }
 
+/* "nogui" on the kernel command line: keep the framebuffer console, but do
+*  not start the desktop. The shell starts it by itself on a machine that came
+*  up in a graphics mode (main.c, run_autostart()), and this is the way to
+*  say no to that while keeping the graphics console -- "text" would say no to
+*  both, and on GRUB it cannot be honoured at all, see above.
+*
+*  Read in framebuffer_describe(), with the other option, while the multiboot
+*  info is still known to be intact: the shell asks long after the loader's
+*  low memory has been handed to the frame allocator, and by then the command
+*  line may be somebody's page table. The bootdisk passes no command line, so
+*  there the answer is always "wanted"; Shift held through POST boots it in
+*  text mode, which has no desktop either. */
+static int boot_nogui;
+
+int boot_gui_wanted(void)
+{
+	return !boot_nogui;
+}
+
 /* --- The framebuffer the bootloader handed over ---------------------------
 *
 *  A graphics mode cannot be established from protected mode: a VBE mode needs
@@ -609,6 +629,7 @@ static void framebuffer_describe(multiboot_info *mbi)
 	*  even looked at: this is the first line of the kernel that consults
 	*  the command line, and everything that reacts to it is below. */
 	fb_text_forced = cmdline_text_mode(mbi);
+	boot_nogui     = cmdline_has(mbi, "nogui");
 
 	/* The refusal, and it is decided here rather than in framebuffer_init()
 	*  because here is where it takes effect: this is the call that hands
