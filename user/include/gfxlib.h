@@ -66,8 +66,10 @@
 *
 *  That does mean a gfx_color belongs to the surface it was made for. Mixing
 *  them across two surfaces of different depths draws the wrong colour -- not
-*  out of bounds, just wrong -- and the canvas is deliberately created with
-*  the screen's own format so that in this program there is only ever one.
+*  out of bounds, just wrong. The canvas is always XRGB8888, whatever the
+*  screen is (see gfx_open() for why), so for anything drawn into the canvas
+*  a gfx_color is plain 0x00RRGGBB and GFX_XRGB() makes one without a
+*  surface at hand.
 *
 *  ------------------------------------------------------------------------
 *  Clipping, stated once
@@ -313,10 +315,10 @@ extern int gfx_open(void);
 *  to remember which. */
 extern void gfx_close(void);
 
-/* The back buffer: ordinary memory, the same geometry and pixel format as the
-*  screen, and the surface everything should draw into. Valid only between a
-*  successful gfx_open() and gfx_close(); before that its mem is 0 and drawing
-*  into it does nothing. */
+/* The back buffer: ordinary memory, the same geometry as the screen, ALWAYS
+*  XRGB8888 whatever the screen's own format, and the surface everything
+*  should draw into. Valid only between a successful gfx_open() and
+*  gfx_close(); before that its mem is 0 and drawing into it does nothing. */
 extern gfx_surface *gfx_canvas(void);
 
 /* The screen itself. Exposed for its geometry and format, not so that anyone
@@ -332,7 +334,9 @@ extern gfx_surface *gfx_screen(void);
 
 /* Copies a rectangle of the canvas onto the screen. Clipped to both surfaces.
 *  Returns the number of bytes written, which is what makes the cost of a
-*  frame measurable rather than a matter of opinion.
+*  frame measurable rather than a matter of opinion. On a 32 bpp screen in
+*  the canvas's own layout -- QEMU, and every VBE BIOS this has met -- that
+*  is a straight copy; on any other it converts pixel by pixel on the way.
 *
 *  Most callers want gfx_damage() and gfx_flush() instead; this is the one
 *  they are built on and is worth having on its own for the first frame, where
@@ -422,5 +426,175 @@ extern void gfx_text(gfx_surface *s, int x, int y, const char *text, int scale,
 *  that wants to centre a caption from writing strlen(s) * 8 * scale and
 *  getting the 8 from somewhere. */
 extern int gfx_text_width(const char *text, int scale);
+
+
+/* ------------------------------------------------------------------ */
+/* Rows and copies                                                     */
+/* ------------------------------------------------------------------ */
+
+/* The address of row y, from the pitch the surface was described with. THE
+*  one place a row number becomes an address -- gfxaa.c goes through it too,
+*  so "computed from the negotiated pitch, never from GFX_MAX_WIDTH" stays a
+*  claim about one line. No bounds check: callers have clipped already. */
+extern unsigned char *gfx_row(const gfx_surface *s, int y);
+
+/* Copies the rectangle (x, y, w, h) of src onto the SAME place in dst,
+*  clipped to dst's clip window and to src. Both surfaces must have the same
+*  pixel width; anything else copies nothing. This is how the desktop puts
+*  the wallpaper back behind something that moved: a row copy out of a
+*  second surface rather than a repaint of the picture. */
+extern void gfx_copy(gfx_surface *dst, const gfx_surface *src,
+                     int x, int y, int w, int h);
+
+
+/* ------------------------------------------------------------------ */
+/* Anti-aliased drawing (gfxaa.c)                                      */
+/* ------------------------------------------------------------------ */
+
+/* EVERYTHING BELOW DRAWS ONLY INTO XRGB8888 SURFACES -- the canvas, and any
+*  32 bpp surface a program describes in that layout. Blending has to read
+*  the pixel underneath, take it apart and put it back together, and doing
+*  that in one layout is a handful of instructions per pixel; doing it in
+*  whatever the card reported would be a function call per channel. That is
+*  why the canvas is always XRGB8888 and the conversion, if there is one,
+*  happens once in gfx_blit(). On any other surface these draw nothing.
+*
+*  Colours are therefore 0x00RRGGBB, and an alpha is 0 (nothing) .. 255
+*  (opaque). Blending is in the encoded values, as every desktop's
+*  compositor did until recently -- correct linear-light blending would need
+*  a table lookup per channel per pixel to buy a difference nobody looks for
+*  in a drop shadow. */
+#define GFX_XRGB(r, g, b) \
+	((gfx_color)((((r) & 0xFF) << 16) | (((g) & 0xFF) << 8) | ((b) & 0xFF)))
+
+/* 8-bit coverage, drawn in a colour chosen at draw time: the menu bar's
+*  tomato, the network icon, the marks in the traffic lights. */
+typedef struct
+{
+	int                   w;
+	int                   h;
+	const unsigned char  *a;     /* w * h bytes, row after row               */
+} gfx_alphamap;
+
+/* A picture in PREMULTIPLIED 0xAARRGGBB: each colour channel already
+*  multiplied by the alpha. That is what makes "over" one multiply per
+*  channel instead of two, and what lets the generator filter edges without
+*  dark fringes. */
+typedef struct
+{
+	int                   w;
+	int                   h;
+	const unsigned int   *px;    /* w * h pixels, row after row              */
+} gfx_image;
+
+/* One glyph of an anti-aliased face. The bitmap is w x h coverage bytes at
+*  coverage + offset; (left, top) is where its top left corner goes relative
+*  to the pen on the baseline, so top is negative for anything above it.
+*  The advance is in 64ths of a pixel, which is what keeps a line of text
+*  the width the typeface intends instead of accumulating a rounding error
+*  per character. */
+typedef struct
+{
+	unsigned short        code;      /* Unicode code point                    */
+	unsigned char         w;
+	unsigned char         h;
+	signed char           left;
+	signed char           top;
+	unsigned short        advance;   /* 1/64 pixel                            */
+	unsigned int          offset;    /* into the face's coverage              */
+} gfx_glyph;
+
+/* A face at one size, as tools/gen-assets.py writes it out. latin1 maps the
+*  first 256 code points straight to a glyph index (-1: not in the face);
+*  anything above is found by binary search, since glyphs are sorted by
+*  code. missing is the glyph drawn for a code point the face lacks, or -1
+*  for nothing at all. */
+typedef struct
+{
+	const char           *name;
+	int                   size;          /* pixels per em                     */
+	int                   ascent;        /* pixels above the baseline         */
+	int                   descent;       /* pixels below it                   */
+	int                   line_height;
+	int                   cap_height;
+	int                   x_height;
+	int                   nglyphs;
+	const gfx_glyph      *glyphs;
+	const unsigned char  *coverage;
+	const short          *latin1;
+	int                   missing;
+} gfx_font;
+
+/* A rectangle blended over what is there. */
+extern void gfx_fill_rect_a(gfx_surface *s, int x, int y, int w, int h,
+                            gfx_color colour, int alpha);
+
+/* A rounded rectangle with anti-aliased corners, filled, or its one pixel
+*  outline. r is clamped to half the shorter side, so a square with r = w / 2
+*  is a circle -- which is how the traffic lights and the dock's dots are
+*  drawn. Corner coverage is worked out once per radius by 8x8 supersampling
+*  and kept, so drawing one costs the blend and nothing else. */
+extern void gfx_fill_rrect(gfx_surface *s, int x, int y, int w, int h, int r,
+                           gfx_color colour, int alpha);
+extern void gfx_stroke_rrect(gfx_surface *s, int x, int y, int w, int h,
+                             int r, gfx_color colour, int alpha);
+
+/* The soft shadow of the rectangle (x, y, w, h), dropped dy pixels and
+*  blurred over blur pixels either side of each edge, at most alpha dark.
+*
+*  It darkens only what lies OUTSIDE the rectangle shrunk by r -- the inside
+*  is about to be covered by the opaque thing casting it, and painting a
+*  shadow nobody will see is the single most expensive way to draw nothing.
+*  So it is for opaque things: under a translucent one the band between the
+*  edge and the skipped middle would show. The profile is the product of two
+*  one-dimensional ramps, which rounds the corners by itself. */
+extern void gfx_shadow(gfx_surface *s, int x, int y, int w, int h, int r,
+                       int blur, int dy, int alpha);
+
+/* Coverage drawn in one colour, and a premultiplied picture drawn over what
+*  is there. alpha fades either as a whole. darken (0 .. 255) pulls the
+*  picture's colours towards black without touching its edges -- the look
+*  of a dock icon while the button is held on it. */
+extern void gfx_draw_mask(gfx_surface *s, int x, int y,
+                          const gfx_alphamap *m, gfx_color colour, int alpha);
+extern void gfx_draw_image(gfx_surface *s, int x, int y,
+                           const gfx_image *img, int alpha, int darken);
+
+/* Anti-aliased text on a baseline, from UTF-8. Code points the face lacks
+*  draw as its '?'. Returns the width drawn, in pixels.
+*
+*  The _n variants take a length in BYTES (a negative one means "to the
+*  NUL"), which is how a caller draws or measures part of a string without
+*  copying it -- the 4 KiB stack does not want copies of strings.
+*
+*  gfx_font_fit() says how many bytes of the string, whole characters only,
+*  fit in max_w pixels: what line wrapping is built on.
+*
+*  gfx_font_text_a() fades the text as a whole: alpha 0 .. 255.
+*
+*  gfx_font_text_fit() draws the string if it fits in max_w and otherwise as
+*  much of it as fits followed by an ellipsis, the way a file name too long
+*  for its column is shown. */
+extern int gfx_font_text(gfx_surface *s, const gfx_font *f, int x,
+                         int baseline, const char *utf8, gfx_color colour);
+extern int gfx_font_text_n(gfx_surface *s, const gfx_font *f, int x,
+                           int baseline, const char *utf8, int n,
+                           gfx_color colour);
+extern int gfx_font_text_a(gfx_surface *s, const gfx_font *f, int x,
+                           int baseline, const char *utf8, gfx_color colour,
+                           int alpha);
+extern int gfx_font_text_fit(gfx_surface *s, const gfx_font *f, int x,
+                             int baseline, const char *utf8, int max_w,
+                             gfx_color colour);
+extern int gfx_font_width(const gfx_font *f, const char *utf8);
+extern int gfx_font_width_n(const gfx_font *f, const char *utf8, int n);
+extern int gfx_font_fit(const gfx_font *f, const char *utf8, int n,
+                        int max_w);
+
+/* Decodes one character of UTF-8 at *p and advances *p past it. Malformed
+*  bytes come out as U+FFFD one at a time, so a bad string draws as
+*  question marks instead of eating the characters after it. Exposed for
+*  code that walks strings by character -- a text field's Backspace. */
+extern unsigned int gfx_utf8_next(const char **p);
 
 #endif
