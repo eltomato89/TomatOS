@@ -116,9 +116,28 @@ SHELL_BANNER = "eltomato's TomatOS"
 #    TOMATOS_BUILD.
 VERSION_LINE = re.compile(r"^eltomato's TomatOS (\S+) \[Build ([^\]]+)\]", re.M)
 
-# 5. The prompt. The shell is at scan(), waiting for the keyboard, which means
+# 5. The screen mode. kernel.c prints the framebuffer the boot chain set up,
+#    and it has to be the full 1920x1080 the desktop is designed for. This is
+#    a check on QEMU's side as much as on ours: stage 2 takes the mode the
+#    display's EDID prefers, QEMU's std VGA prefers 1280x800 unless it is told
+#    otherwise, and a test that quietly ran at 1280x800 would pass a desktop
+#    nobody looks at. The -global arguments in main() are what this asserts.
+FRAMEBUFFER_LINE = re.compile(r"^Framebuffer: \S+ (\d+)x(\d+) (\d+) bpp", re.M)
+WANTED_MODE = (1920, 1080)
+
+# 6. The desktop. The shell starts "gui" by itself once it is up (see
+#    run_autostart() in src/kernel/main.c), and gui says this on COM1 once
+#    its first frame is on the screen -- putch() mirrors to the serial port
+#    even while a program owns the framebuffer. Reaching it means a ring 3
+#    program mapped the framebuffer, drew a whole screen, and is now in its
+#    event loop; the screenshot taken next is what it drew.
+DESKTOP_UP = "gui: desktop up"
+
+# 7. The prompt. The shell is at scan(), waiting for the keyboard, which means
 #    the keyboard IRQ arrived and the console task is not spinning somewhere.
-#    It is also what we have to see before it is any use pressing keys.
+#    It is also what we have to see before it is any use pressing keys. With
+#    the desktop in the way it only comes after Escape has closed the desktop,
+#    so it also proves the way back to the console works.
 PROMPT = "@TomatOS>"
 
 # And the two things that mean there is no point waiting any longer. Both come
@@ -335,6 +354,39 @@ class Monitor(object):
     def screendump(self, path):
         self.command("screendump " + path, settle=1.0)
 
+    def screenshot_png(self, png_path):
+        """A PNG of the screen at png_path, however this QEMU can make one.
+
+        "screendump -f png" needs a QEMU built with libpng, and writes the
+        file a moment after the command returns, so the file is waited for
+        until it ends in an IEND chunk. A QEMU that cannot do it writes
+        nothing, and then a PPM is taken and converted here instead.
+        """
+        if os.path.exists(png_path):
+            os.unlink(png_path)
+        self.command("screendump %s -f png" % png_path, settle=0.5)
+        for _ in range(50):
+            try:
+                with open(png_path, "rb") as handle:
+                    if handle.read().endswith(b"IEND\xaeB`\x82"):
+                        return True
+            except OSError:
+                pass
+            time.sleep(0.1)
+        ppm_path = os.path.splitext(png_path)[0] + ".ppm"
+        self.command("screendump " + ppm_path, settle=1.0)
+        for _ in range(50):
+            if os.path.exists(ppm_path) and os.path.getsize(ppm_path) > 0:
+                break
+            time.sleep(0.1)
+        try:
+            ok = ppm_to_png(ppm_path, png_path)
+        except (OSError, ValueError, IndexError):
+            ok = False
+        if ok:
+            os.unlink(ppm_path)
+        return ok
+
     def close(self):
         if self.sock is not None:
             try:
@@ -343,6 +395,55 @@ class Monitor(object):
                 pass
             self.sock.close()
             self.sock = None
+
+
+def ppm_to_png(ppm_path, png_path):
+    """Convert QEMU's binary PPM screendump to PNG, with the standard library.
+
+    A PNG is what a browser shows when somebody clicks on the CI artefact; a
+    PPM is something they have to find a program for. QEMU writes PNG itself
+    when it was built with libpng ("screendump -f png"), and this is the way
+    round for one that was not: a PNG is a zlib stream of filtered rows with
+    a CRC per chunk, and "no filter" on every row is a valid filter. Returns
+    False if the file is not the P6 that QEMU writes.
+    """
+    import struct
+    import zlib
+
+    with open(ppm_path, "rb") as handle:
+        data = handle.read()
+    fields = []
+    pos = 0
+    while len(fields) < 4:
+        while data[pos:pos + 1].isspace():
+            pos += 1
+        if data[pos:pos + 1] == b"#":
+            pos = data.index(b"\n", pos) + 1
+            continue
+        end = pos
+        while not data[end:end + 1].isspace():
+            end += 1
+        fields.append(data[pos:end])
+        pos = end
+    pos += 1
+    if fields[0] != b"P6" or fields[3] != b"255":
+        return False
+    width, height = int(fields[1]), int(fields[2])
+    stride = width * 3
+    rows = b"".join(b"\0" + data[pos + y * stride:pos + (y + 1) * stride]
+                    for y in range(height))
+
+    def chunk(kind, body):
+        return (struct.pack(">I", len(body)) + kind + body
+                + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF))
+
+    with open(png_path, "wb") as handle:
+        handle.write(b"\x89PNG\r\n\x1a\n"
+                     + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height,
+                                                  8, 2, 0, 0, 0))
+                     + chunk(b"IDAT", zlib.compress(rows, 6))
+                     + chunk(b"IEND", b""))
+    return True
 
 
 def read_log(path):
@@ -463,7 +564,8 @@ def main():
         os.makedirs(outdir)
     log_path = os.path.join(outdir, "boot.log")
     shot_path = os.path.join(outdir, "screen.ppm")
-    for stale in (log_path, shot_path):
+    desktop_path = os.path.join(outdir, "desktop.png")
+    for stale in (log_path, shot_path, desktop_path):
         if os.path.exists(stale):
             os.unlink(stale)
 
@@ -477,16 +579,27 @@ def main():
     sockdir = tempfile.mkdtemp(prefix="tomatos-smoke-")
     monitor_path = os.path.join(sockdir, "mon")
 
-    # The first six arguments are, deliberately and exactly, the ones the owner
-    # boots this image with in UTM on a Mac. A smoke test that passed under a
+    # The first nine arguments are, deliberately and exactly, the ones the
+    # owner boots this image with in UTM on a Mac (the README's UTM section
+    # has the same list). A smoke test that passed under a
     # different machine type, a different accelerator or a different amount of
     # memory would be testing a configuration nobody runs. -accel tcg is not a
     # concession to CI either: a runner has no KVM, and neither does UTM when
     # it emulates x86 on Apple silicon, so plain interpretation is the real
     # target rather than a slow substitute for one.
     #
+    # The display is part of that: "-vga std" with its EDID set to 1920x1080
+    # is what makes stage 2 pick the mode the desktop is designed for; left
+    # alone, QEMU's std VGA asks for 1280x800. See FRAMEBUFFER_LINE.
+    #
     # What follows them is the test harness and nothing else:
     #
+    #   -display none      no window. The screen is still there to be
+    #                      photographed through the monitor.
+    #   -parallel none     the camera's aim. With -display none QEMU still
+    #                      makes a text console for its default parallel port,
+    #                      and screendump then photographs THAT -- a black
+    #                      rectangle -- instead of the VGA screen.
     #   -serial file:      the console, mirrored out of COM1. The whole reason
     #                      this test can assert on text instead of pixels.
     #   -monitor unix:     the keyboard. Also the camera, on failure.
@@ -500,7 +613,11 @@ def main():
         "-accel", "tcg",
         "-drive", "file=%s,format=raw,index=0,media=disk" % os.path.abspath(args.image),
         "-m", "64",
+        "-vga", "std",
+        "-global", "VGA.xres=%d" % WANTED_MODE[0],
+        "-global", "VGA.yres=%d" % WANTED_MODE[1],
         "-display", "none",
+        "-parallel", "none",
         "-serial", "file:%s" % log_path,
         "-monitor", "unix:%s,server=on,wait=off" % monitor_path,
         "-no-reboot",
@@ -550,12 +667,62 @@ def main():
 
         # --- the boot ---------------------------------------------------
         for label, needle in (("kernel banner", BANNER),
-                              ("shell banner", SHELL_BANNER),
-                              ("shell prompt", PROMPT)):
+                              ("shell banner", SHELL_BANNER)):
             expect("the %s" % label, needle)
             print("  ok      : %-14s %.1f s" % (label, time.time() - started))
 
         text = read_log(log_path)
+
+        # --- the screen mode --------------------------------------------
+        match = FRAMEBUFFER_LINE.search(text)
+        if match is None:
+            fail("the kernel reports no framebuffer, so the boot chain left "
+                 "the machine in text mode and there will be no desktop", text)
+        mode = (int(match.group(1)), int(match.group(2)))
+        if mode != WANTED_MODE:
+            fail("the framebuffer is %dx%d, not %dx%d: stage 2 picks the mode "
+                 "the display's EDID prefers, so either QEMU ignored the "
+                 "-global VGA.xres/yres arguments or stage 2 stopped honouring "
+                 "them" % (mode + WANTED_MODE), text)
+        print("  ok      : %-14s %dx%d, %s bpp"
+              % ("framebuffer", mode[0], mode[1], match.group(3)))
+
+        # --- the desktop -------------------------------------------------
+        #
+        # The prompt turning up first means the shell decided against the
+        # desktop or the desktop died at once; either way there is no point
+        # in sitting out the timeout for a line that is not coming.
+        mark = len(text)
+        while True:
+            text = read_log(log_path)
+            if DESKTOP_UP in text[mark:]:
+                break
+            if PROMPT in text[mark:]:
+                fail("the shell reached its prompt without the desktop "
+                     "having come up -- the line above the prompt says why",
+                     text)
+            outcome, text = wait_for(log_path, DESKTOP_UP, min(deadline,
+                                     time.time() + 1.0), qemu, mark)
+            if outcome == "ok":
+                break
+            if outcome != "timeout" or time.time() >= deadline:
+                expect("the desktop to come up", DESKTOP_UP, mark)
+        print("  ok      : %-14s %.1f s" % ("desktop", time.time() - started))
+
+        # Give the desktop a moment past its first frame -- it prints the line
+        # before it measures itself -- and then photograph it. The picture is
+        # evidence, not an assertion: CI uploads it with the log.
+        time.sleep(2.0)
+        if monitor.screenshot_png(desktop_path):
+            print("  ok      : %-14s %s" % ("screenshot", desktop_path))
+        else:
+            print("  note    : %-14s QEMU could not write one" % "screenshot")
+
+        mark = len(read_log(log_path))
+        monitor.command("sendkey esc", settle=0.1)
+        text = expect("the shell prompt after Escape closed the desktop",
+                      PROMPT, since=mark)
+        print("  ok      : %-14s %.1f s" % ("shell prompt", time.time() - started))
 
         # --- the version -------------------------------------------------
         #
@@ -631,8 +798,8 @@ def main():
                                                 time.time() - started))
 
         print("")
-        print("smoke test PASSED in %.1f s -- %s booted, mounted its "
-              "filesystem and ran %s."
+        print("smoke test PASSED in %.1f s -- %s booted into the desktop, "
+              "went back to the console, mounted its filesystem and ran %s."
               % (time.time() - started, os.path.basename(args.image),
                  " and ".join('"%s"' % name for name, _ in COMMANDS)))
         if args.keep:

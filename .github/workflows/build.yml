@@ -253,9 +253,10 @@ jobs:
         # It is deliberately the same command a person runs locally, not a
         # block of shell that only exists in this file: the test lives in
         # tools/smoke-test.py, which reads the boot through COM1, asserts on
-        # the banner, the module table, the mounted filesystem and the prompt,
-        # then types "ls" and "hello" at that prompt and asserts on their
-        # output. What it prints on failure is the entire boot log, because a
+        # the banner, a 1920x1080 framebuffer, the desktop coming up (and
+        # photographs it), Escape giving the console back, the module table,
+        # the mounted filesystem and the prompt, then types "ls" and "hello"
+        # at that prompt and asserts on their output. What it prints on failure is the entire boot log, because a
         # red X with nothing under it tells the person reading it nothing.
         #
         # The timeout is its own, generous and enforced from inside: a hung
@@ -280,10 +281,11 @@ jobs:
         #
         # The whole build/smoke-test/ directory rides along rather than just
         # the image: the boot log is the proof that these exact bytes reached
-        # a prompt on a machine that is not yours, and on a failure it is
-        # joined by a screenshot of the guest -- which for this image is the
-        # only picture of the console there is, since it runs in a VBE
-        # graphics mode and never touches the VGA text buffer.
+        # a prompt on a machine that is not yours. With it comes desktop.png,
+        # the desktop as these bytes drew it, and on a failure a screenshot
+        # of the guest -- which for this image is the only picture of the
+        # console there is, since it runs in a VBE graphics mode and never
+        # touches the VGA text buffer.
         if: always() && steps.bootimg.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:

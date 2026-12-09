@@ -38,7 +38,9 @@ make run
 
 QEMU loads the Multiboot ELF directly via `-kernel`, with no bootloader
 involved — the fastest way to try a change. Quit with `Ctrl-C` in the
-terminal.
+terminal. That path has no framebuffer, so it ends at the shell prompt;
+`make run-bootdisk` boots the way a real machine does and ends in the
+desktop (see *A desktop in ring 3* below).
 
 The shell offers `help`, `taskmgr`, `start`, `mem`, `page`, `user`, `ps`,
 `exec`, `ls`, `cat`, `df`, `gfx`, `reboot` and `exit`. `taskmgr` without an argument prints its own syntax, `mem` and `page`
@@ -140,6 +142,23 @@ layout — the minus key would then arrive as `ß`. For a different layout:
 make run QEMU_KEYMAP=en-us
 ```
 
+### UTM on a Mac
+
+`build/tomatos_boot.img` — `make bootdisk`, or the artefact of the GitHub
+workflow — boots in UTM as an emulated (not virtualised) x86_64 machine, the
+same configuration the smoke test boots in CI:
+
+- System: architecture x86_64, machine `pc` (i440FX), 64 MB of memory or more.
+- Drive: the image as an IDE disk.
+- Display: the emulated card **VGA**, which is QEMU's std VGA — the card stage
+  2's mode negotiation was tested against.
+- QEMU arguments: `-global VGA.xres=1920 -global VGA.yres=1080`. Without
+  them the card's EDID asks for 1280x800, stage 2 honours it, and the desktop
+  comes up smaller than designed.
+- **Use local time for base clock: off.** The kernel reads the CMOS clock as
+  UTC and converts it to CET/CEST itself, so a clock already in local time
+  comes out an hour or two ahead.
+
 ## All targets
 
 | Command | Effect |
@@ -157,6 +176,7 @@ make run QEMU_KEYMAP=en-us
 | `make debug` | Start QEMU halted with a GDB stub on port 1234 |
 | `make usb DEV=/dev/sdX` | Write the ISO to a USB stick (asks first) |
 | `make usb-boot DEV=/dev/sdX` | Write `build/tomatos_boot.img` to a USB stick — the one for real hardware, see [docs/booting-from-usb.md](docs/booting-from-usb.md) |
+| `make assets` | Regenerate the desktop's fonts, icons and wallpaper with `tools/gen-assets.py` (Python 3 and Pillow; not part of a normal build, the output is committed). `PREVIEW=dir` also writes contact sheets |
 | `make clean` | Remove `build/` |
 | `make help` | This list |
 
@@ -246,16 +266,47 @@ type string in the boot sector — that field is advisory and often wrong. And
 the root directory of FAT12/16 is a fixed area behind the FATs, not part of
 the cluster chain, unlike every subdirectory.
 
-### A window system in ring 3
+### A desktop in ring 3
 
-`gui` is a program on the disk — `/BIN/GUI.ELF` — with windows, a pointer, a Z
-order, dragging and raising. The kernel supplies three system calls and
-nothing else:
+TomatOS boots into a desktop modelled on macOS: a slim translucent **menu
+bar** along the top — the tomato menu, the frontmost app's name and its File,
+Edit, Window and Help menus, and on the right the keyboard layout, the network
+and the clock — a **dock** along the bottom, and windows with traffic lights,
+rounded corners and soft shadows, under a pointer drawn after the Mac's. The
+menus are real dropdowns; the network one says which card there is and what
+address it has, the clock opens the Clock.
+
+The apps are the ones a small machine can honestly offer:
+
+| App | What it does |
+|---|---|
+| Files | The startup disk as a list — back and forward, a sidebar of places, name, size and kind, a status bar with the free space. Read only. |
+| Calculator | The four operations, ±, %, operator precedence, nine digits, keyboard and mouse. |
+| Clock | The time with seconds, the date, the time zone, the uptime. |
+| Activity | Memory, kernel heap, tasks, system calls — and the desktop's own frame statistics. |
+| Help | How the desktop works. It is the window the desktop opens with. |
+| About TomatOS | Version, processor (from `cpuid`), memory, screen, startup disk, network. |
+
+It is all **one ordinary program**, `gui` — `/BIN/GUI.ELF`, also carried as a
+module — and the shell starts it by itself once it is up, if the console is on
+a framebuffer. **Escape** (or the console icon at the right-hand end of the
+dock, or *Return to Console* in the tomato menu) ends it and gives the console
+back with its scrollback intact; `gui` at the prompt starts it again, and
+`gui -l de` starts it in German. Tab brings the next window forward; the
+Calculator takes digits, `+ - * / = , %` and Backspace from the keyboard.
+Text mode never starts it, so `make run` and a shift-held boot go straight to
+the prompt, and so does `nogui` on the kernel command line — the ISO's GRUB
+menu has a second entry with it.
+
+The kernel's part is three calls for the screen and the input, plus two that
+exist for the menu bar and the About window:
 
 ```
 sys_mapfb(&info)     take the screen; address, geometry and pixel format
 sys_unmapfb()        give it back, the kernel repaints its console
 sys_input(&ev, ms)   the next keyboard or mouse event, blocking
+sys_time(&dt)        the wall clock, already in local time (CET/CEST)
+sys_info(&si)        memory, heap, tasks, network, version
 ```
 
 **`sys_mapfb` is the first call here that puts hardware into a ring 3 address
@@ -286,35 +337,109 @@ Keyboard and mouse share **one** event queue, because a program with a pointer
 and a keyboard has to wait for whichever comes first, and this kernel cannot
 wait on two things at once.
 
+The shell's patience does not run while a program holds the screen. It
+normally waits 30 seconds for a program and then goes back to its prompt —
+the program keeps running, the shell just stops waiting and starts reading
+the keyboard again. While the program it waits for owns the framebuffer, that
+deadline keeps moving, so the desktop can stay up all day without the shell
+competing for its keys, and a program that exits or dies is still noticed at
+once.
+
 #### Redrawing is the whole problem
 
 Moving a window exposes what was behind it, and that — not drawing — is what a
-window system is about. `gui` keeps no saved pixels anywhere, not even under
-the pointer: for each damage rectangle it sets a clip window and repaints the
-*entire* scene into it, desktop first, then windows bottom to top, then the
-cursor. The exposed area is repaired without anything having to know it was
-exposed. The desktop's grid is there on purpose — a repaint that got the region
-wrong shows as a broken line where a flat colour would hide it.
+window system is about. `gui` keeps no saved pixels of the scene anywhere, not
+even under the pointer: for each damage rectangle it sets a clip window and
+repaints the *entire* scene into it — wallpaper, desktop icon, windows bottom
+to top, the dock, the menu bar, an open menu, the dock's tooltip, the pointer.
+Every painter asks first whether its box meets the clip at all, so a damage
+rectangle the size of the pointer costs the pointer and whatever is under it,
+not a screen. The exposed area is repaired without anything having to know it
+was exposed.
 
 **Damage rectangles are not an optimisation here, they are the difference
-between usable and not.** Measured on the machine: a full-screen blit is 3.0 to
-3.8 ms, while the cheapest real frame — the pointer moved and nothing else — is
-one 24×34 rectangle, 3264 bytes, about 960 times cheaper. A whole session came
-to 71 MB copied in 97 ms where flushing every frame would have moved 550 MB.
-Damage is coalesced until the event queue runs dry or a 16 ms budget expires,
-so a drag burst becomes frames rather than one blit per mouse packet.
+between usable and not.** Measured in the slowest place this runs — QEMU
+interpreting x86 inside a Docker container on an Apple-silicon Mac — a copy
+of the whole 1920x1080 screen takes 10 to 12 ms and a repaint of all of it
+17 to 32 ms, depending on how busy the host is, while the cheapest real frame — the pointer moved and
+nothing else — is 3332 bytes. One session of opening, dragging, zooming and
+typing came to 185 frames and 13 MB copied in 150 ms, where flushing the whole
+screen every frame would have moved 1.5 GB. Damage is coalesced until the
+event queue runs dry or a 16 ms budget expires, so a drag burst becomes frames
+rather than one blit per mouse packet. Activity shows those numbers live, and
+deliberately refreshes only twice a second: a window that repainted itself
+with every pointer movement would put its own size into the very frames it
+reports on.
 
-Hit testing walks the Z order **top down** and stops at the first window
+What a change damages is a window's whole *footprint* — the frame plus the
+reach of its shadow on every side — or the shadow leaves a ghost on every
+move. Hit testing walks the Z order **top down** and stops at the first window
 containing the point, and raising happens *after* the hit is decided — raising
-first would change the answer. Raising damages two rectangles, not one: the
-window coming forward, and the one that *was* in front, which does not move but
-is drawn differently once it is no longer active. A screenshot caught exactly
-that bug, as half a title bar in the old colour.
+first would change the answer. Raising damages two footprints, not one: the
+window coming forward, and the one that *was* in front, which does not move
+but is drawn differently once it is no longer active. A screenshot caught
+exactly that bug in the first version, as half a title bar in the old colour,
+and caught it again in this one when opening a window from the dock asked who
+had the focus only after the new window was already on top — the old one kept
+its coloured traffic lights everywhere outside the new window's shadow.
 
-The 3 MB back buffer is `.bss`, which turns out to be right rather than merely
-available: `exec.c` allocates a frame per page and zeroes everything past
-`p_filesz`, so it costs nothing on disk and arrives already cleared — a 3 MB
-`memset` that never runs.
+The back buffer is 8.3 MB of `.bss`, and so is a second one holding the
+wallpaper already scaled to the screen, with the menu bar's tint baked in;
+repainting the desktop under a damage rectangle is then a row copy. That is
+right rather than merely available: `exec.c` allocates a frame per page and
+zeroes everything past `p_filesz`, so it costs nothing on disk and arrives
+already cleared. QEMU gets 64 MB by default for this reason.
+
+#### Pixels, without a floating point unit
+
+User programs are built with `-mgeneral-regs-only` and the kernel does not
+save FPU state, so everything here is integer arithmetic. The canvas is always
+XRGB8888 whatever the screen is — one pixel format for every blending routine
+— and `gfx_blit()` is a plain copy on a 32-bit screen and converts row by row
+on a 15, 16 or 24 bit one. Blending does red and blue in one register and
+green in another and divides by 255 as `(x + 1 + (x >> 8)) >> 8`. Rounded
+rectangles are anti-aliased from corner coverage supersampled 8x8 and cached
+per radius; circles — traffic lights, calculator keys, the dock's dots — are
+rounded rectangles with the radius at half the width. Shadows are the product
+of two smoothstep ramps and are never painted under the window that casts
+them. Pictures are premultiplied ARGB.
+
+The **Calculator** gets the same treatment and is better for it: numbers are a
+decimal mantissa in a 64-bit integer and a power of ten, so 0.1 + 0.2 is 0.3
+and not 0.30000000000000004, and 1/3 shows 0.333333333. 64-bit division would
+be a call into libgcc, which is not linked, so `u64_divmod()` in
+`user/lib/lib.c` does it.
+
+#### Text and pictures are generated once and committed
+
+The text is **Inter 4.0** (SIL Open Font License 1.1, the licence is in
+`user/lib/fonts/`) in eight faces from 11 to 48 pixels, rendered to 8-bit
+coverage at eight times the size and box-filtered down — which is what
+macOS's unhinted rendering looks like; rendering at the final size with
+FreeType's hinting snaps the capitals a pixel taller and the text reads as
+Windows. Glyph advances are kept in 1/64 pixel, so spacing does not drift
+along a line. Text is UTF-8, Latin-1 plus the dashes, quotes, arrows and the
+ellipsis a long file name is cut short with.
+
+The pointer, the dock icons, the tomato, the drive, the file icons, the
+traffic-light glyphs and the wallpaper are all drawn by
+`tools/gen-assets.py` from shapes in code — nothing is copied from anywhere —
+and written out as C next to the fonts. The output is committed, so building
+needs neither Python nor Pillow; `make assets` regenerates it (it downloads
+the pinned Inter release once, checked by SHA-256) and `make assets
+PREVIEW=dir` also writes contact sheets to look at. All of it comes to about
+340 KB of initialised data, which is why the module area is now a mebibyte.
+
+#### Two languages, and room for more
+
+Every string the desktop shows goes through one table per language, and so
+do the date (`Wed 9 Dec 21:52` against `Mi. 9. Dez. 21:52`), the decimal
+separator and digit grouping (`1,234.5` against `1.234,5`), and the size
+units (`37 bytes` against `37 Byte`). English is the default and German is
+`gui -l de`, with the Mac's own German words — *Ablage*, *Im Dock ablegen*,
+*Einsetzen*. No layout assumes a width: every menu title, menu and button is
+measured in the language it is drawn in, and windows whose height depends on
+their text size themselves to it.
 
 #### The mode is negotiated, not chosen
 
@@ -351,7 +476,10 @@ display's EDID with `int 10h AX=4F15h` and refuses modes larger than the
 preferred timing it reports. Measured: with QEMU's std VGA and 16 MB of video
 memory the boot lands at **1280x800**, the EDID's own size, and the same
 machine with `edid=off` lands at 1920x1080 — the pre-EDID behaviour, which is
-also what a card with no EDID still gets.
+also what a card with no EDID still gets. That is why every run target now
+passes `-global VGA.xres=1920 -global VGA.yres=1080` (`QEMU_XRES`/`QEMU_YRES`
+to change them): QEMU's EDID then *prefers* 1920x1080, and the boot lands
+there through the same filter a real panel goes through.
 
 That is not enough by itself, because a machine whose panel is dark is exactly
 the machine most likely to be lying about its EDID. **Holding either shift key
@@ -369,31 +497,20 @@ buffer, and the window system's back buffer. If one falls behind, the failure
 is quiet — the console uses the top-left corner of a larger screen and the rest
 keeps whatever was on it.
 
-#### Windows are measured in cells, not pixels
+#### Where windows go
 
-The window system sizes itself the same way. A window declares how many
-character cells it needs; the cell comes from the mode. The floor was found by
-counting the actual strings rather than guessing — the widest line in the
-program is 29 characters and the deepest window 11 lines, so the smallest
-honest window is 242x132. At 1280x720 and above the cell doubles to 16x16 and
-everything doubles with it, which is the only magnification an 8x8 font
-tolerates.
-
-Placement is a centred cascade whose step is the window size minus an overlap,
-so consecutive windows overlap *by construction* at any size — a quadrant grid
-would stop overlapping at 1920x1080, and the Z order would stop being visible.
-A tightening factor shrinks the steps until the group fits the margins, and
-tightening only ever increases overlap, so a small screen loses spread rather
-than losing a window off an edge.
-
-The result at three sizes: 640x480 fills the width and stays legible, 1024x768
-uses a third of the screen where the first version used most of it, and
-1920x1080 centres a cluster over about 70 by 50 percent.
+Each app has a home on the screen, given as a fraction of the free space
+around it — the Clock top left, the Calculator to the right, Activity bottom
+right, Files and Help in the middle — so that at 1920x1080 a handful of
+windows spread out instead of stacking, and on a smaller screen they still
+land inside it. A window that would cover another exactly steps down and
+right. After that a window opens where it was closed, as on a Mac. Zoom fills
+the space between the menu bar and the dock; windows can be dragged behind
+the dock but never above the menu bar. The layout was checked at 1920x1080,
+1280x800 and 1024x768.
 
 **A framebuffer needs a loader that supplies one.** `make run` does not, so
-`gui` is `make run-iso` or `make run-bootdisk`. QEMU now gets 64 MB by default:
-a graphics mode costs twice, once for the framebuffer and once for the back
-buffer a program draws into, and at 1920x1080x32 those are 8.3 MB each.
+it boots to the prompt; the desktop is `make run-bootdisk` or `make run-iso`.
 
 ### USB
 
@@ -803,9 +920,9 @@ boots it has to.
 ### The framebuffer console
 
 Booted from `make run-bootdisk`, stage 2 establishes a VBE mode — whichever
-one the negotiation above settles on, 1280x800 under QEMU today — and the
-console renders text into it: **160x50 characters** at that size, against the
-80x25 of text mode. `gfx -i` reports the mode, the mapping and the console
+one the negotiation above settles on, 1920x1080 under the run targets' QEMU
+flags — and the console renders text into it: **240x67 characters** at that
+size, against the 80x25 of text mode. `gfx -i` reports the mode, the mapping and the console
 geometry.
 
 Three things make it work:
@@ -1402,6 +1519,8 @@ src/            kernel sources, grouped by subsystem
 user/           ring 3 programs, one directory each
   include/        the headers a program may see, and the whole of its world
   lib/            the C library every program links, plus opt-in ones
+    fonts/          generated by tools/gen-assets.py, committed
+  gui/            the desktop: window manager, menus, dock, desktop, apps
 linker.ld       linker script, loads at 1 MiB
 boot/           the GRUB-free boot chain: stage 1, stage 2, VBE, layout
 tools/          scripts the Makefile invokes that are too long to be recipes
