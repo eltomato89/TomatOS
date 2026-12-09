@@ -33,15 +33,22 @@ make usb-boot DEV=/dev/sdX
 the layout as it writes it. A good build ends like this:
 
 ```
-  IMG     build/tomatos_boot.img  (32 MB, FAT16, 1040 reserved sectors)
+  IMG     build/tomatos_boot.img  (32 MB, FAT16, 2576 reserved sectors)
   BOOT    LBA 0        stage 1  (jump + code, BPB preserved)
   BOOT    off 446  partition 1  active, type 0x0e, LBA 0 + 65520, CHS 0/0/1 - 64/15/63
   BOOT    LBA 1        stage 2  (4608 bytes)
+  BOOT    off 524   s2_kernel_sectors = 448 (stage2.bin itself keeps its 511 default)
   BOOT    LBA 17       kernel   (229376 bytes, flat)
-  BOOT    LBA 528 ..    7 modules, 207 / 512 sectors
+  BOOT    LBA 528 ..    7 modules, 1002 / 2048 sectors
+  BOOT    off 528   s2_mod_count = 7, off 532  16 x 24 byte table
   BOOT    7 modules verified against build/*.elf, byte for byte
   Boot image ready: build/tomatos_boot.img   (BPB intact, 0x55AA present)
 ```
+
+The module area is 2048 sectors, a mebibyte, and most of what is in it is the
+desktop: `gui` carries its fonts, icons and wallpaper inside the program and
+is some 430 KB of the 1002 sectors used. The other six programs together are
+under 100 KB.
 
 That last-but-one line is worth more than it looks. The build extracts every
 module back out of the finished image by its recorded LBA and length and
@@ -295,8 +302,29 @@ The resolution in the `Framebuffer:` line will be whatever the panel asked
 for, not a fixed number: stage 2 now reads the display's EDID and refuses
 modes larger than the preferred timing it reports, which is why the run above
 came out at 1280x800 rather than the 1920x1080 QEMU's mode list also offers.
+(QEMU's std VGA reports 1280x800 unless it is given `-global VGA.xres=1920
+-global VGA.yres=1080`, which `make run-bootdisk` and the smoke test now do.)
 On the T430 expect the panel's own 1366x768 or 1600x900. What matters is that
 the line is there at all.
+
+**The boot no longer stops at that prompt.** Since 0.5 the shell starts the
+desktop as soon as it is up: right after the copyright line it prints
+`Starting the desktop -- Escape returns to the console.`, and a moment later
+the screen shows a menu bar along the top, a dock along the
+bottom and a Welcome window. Nothing above is lost — the console keeps its
+scrollback while the desktop has the screen. Press **Escape**, or click the
+console icon at the right-hand end of the dock, and the console is back with
+everything quoted here and the prompt under it. The rest of this section
+happens at that prompt; `gui` starts the desktop again.
+
+The desktop adapts to the mode rather than needing 1920x1080: at 1366x768
+the windows open smaller relative to the screen and on a small one they
+overlap more, but everything is reachable. Without a mounted volume there is
+simply no disk icon on the desktop, and Files says there is no volume.
+
+A boot that must not start the desktop — to read the log with nothing in the
+way, say — is a shift-held boot (text mode never starts it, there is nothing
+to draw on), or the GRUB ISO's second menu entry, which passes `nogui`.
 
 Three lines are the ones to read.
 
@@ -473,6 +501,15 @@ Two more things worth trying in the same session:
 If shift-held text mode works, say so: that is the fix for this machine, and
 the long-term answer is then to look at why the EDID path did not catch the
 mode rather than to keep holding shift.
+
+If the console came up and showed the boot log, and the screen changed only
+when the desktop started — black, garbled, or frozen — **press Escape**. The
+desktop draws into the very mode the console was already using, so a mode the
+panel cannot show would have been black from the start; a fault that appears
+only with the desktop is the desktop's, and Escape hands the screen back to
+the console for as long as the program is still reading the keyboard. If
+Escape does nothing, power off and boot with shift held, which never starts
+it.
 
 If the screen went black **before** `vbe`, so you saw `a20`/`e820`/`load` and
 then nothing, that is not the video path. Read the last word printed: it names
