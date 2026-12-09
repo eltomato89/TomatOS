@@ -54,6 +54,8 @@
 #define SYS_MAPFB   24       /* mapfb(sys_fbinfo *out)                      */
 #define SYS_UNMAPFB 25       /* unmapfb()                                   */
 #define SYS_INPUT   26       /* input(sys_input_event *out, timeout_ms)     */
+#define SYS_TIME    27       /* time(sys_datetime *out)                     */
+#define SYS_SYSINFO 28       /* sysinfo(sys_sysinfo *out, size) -> bytes    */
 
 /* --- Error returns -- mirror of src/include/syscall.h ------------------- */
 #define SYS_ENOSYS   (-1)    /* no such call number                         */
@@ -141,6 +143,58 @@ typedef struct
 	unsigned long cluster_bytes;
 	long          drive;             /* ATA drive it sits on, -1 if none    */
 } sys_fsinfo;
+
+/* The wall clock -- mirror of src/include/syscall.h. LOCAL time, already
+*  converted from the RTC's UTC by the kernel, so a program does no time zone
+*  arithmetic of its own. weekday 0 is Sunday. Without SYS_TIME_PLAUSIBLE the
+*  fields are whatever the RTC held and should not be shown as a time. */
+#define SYS_TIME_DST        0x01
+#define SYS_TIME_PLAUSIBLE  0x02
+
+typedef struct
+{
+	unsigned long year;
+	unsigned long month;             /* 1..12                               */
+	unsigned long day;               /* 1..31                               */
+	unsigned long hour;              /* 0..23                               */
+	unsigned long minute;
+	unsigned long second;
+	unsigned long weekday;           /* 0 = Sunday                          */
+	long          utc_offset_min;
+	unsigned long flags;             /* SYS_TIME_*                          */
+} sys_datetime;
+
+/* What the kernel is up to -- mirror of src/include/syscall.h. Grows only at
+*  the end; the kernel fills in at most the size it is given and says in .size
+*  how much that was. */
+#define SYS_SYSINFO_VERSION 1
+
+#define SYS_NET_CARD        0x01     /* a network card is driven            */
+#define SYS_NET_UP          0x02     /* the stack is configured             */
+#define SYS_NET_ADDRESS     0x04     /* it has an IPv4 address              */
+#define SYS_NET_DHCP        0x08     /* ... from a DHCP lease               */
+
+typedef struct
+{
+	unsigned long size;
+	unsigned long version;
+	unsigned long uptime_ms;
+	unsigned long mem_total_kib;
+	unsigned long mem_free_kib;
+	unsigned long heap_used;
+	unsigned long heap_total;
+	unsigned long tasks;
+	unsigned long tasks_blocked;
+	unsigned long syscalls;
+	unsigned long net_flags;         /* SYS_NET_*                           */
+	unsigned long net_ip;            /* host byte order, 0 if none          */
+	unsigned long net_mask;
+	unsigned long net_gateway;
+	unsigned long net_dns;
+	char          net_card[16];
+	char          kernel_version[16];
+	char          kernel_build[16];
+} sys_sysinfo;
 
 
 /* ------------------------------------------------------------------ */
@@ -451,6 +505,25 @@ static __inline__ int sys_unmapfb(void)
 static __inline__ int sys_input(sys_input_event *out, int timeout_ms)
 {
 	return syscall2(SYS_INPUT, (int)out, timeout_ms);
+}
+
+/* --- What a desktop shows in its corners --------------------------------
+*
+*  The local wall clock. Reading it costs the kernel a careful pass over the
+*  RTC with interrupts off, so ask once a second at most and count the rest on
+*  sys_uptime(). Returns 0. */
+static __inline__ int sys_time(sys_datetime *out)
+{
+	return syscall1(SYS_TIME, (int)out);
+}
+
+/* Memory, tasks, the network and the kernel's version. Returns the number of
+*  bytes filled in, never more than sizeof *out. Named sys_info() rather than
+*  after its structure, because a function and a typedef cannot share a name
+*  in C -- the same reason sys_statfs fills a sys_fsinfo. */
+static __inline__ int sys_info(sys_sysinfo *out)
+{
+	return syscall2(SYS_SYSINFO, (int)out, (int)sizeof(*out));
 }
 
 #endif
