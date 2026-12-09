@@ -839,7 +839,7 @@ endef
 #  Targets
 # ===========================================================================
 .PHONY: all user run iso run-iso floppy run-floppy disk bootdisk run-bootdisk \
-        debug usb usb-boot clean help
+        debug usb usb-boot clean help assets
 
 # A recipe that fails partway leaves no output behind. Without this, a
 # bootdisk build that died after the image was created but before the module
@@ -1750,6 +1750,16 @@ clean:
 	@echo "  RM      $(BUILD_DIR)"
 	@rm -rf $(BUILD_DIR)
 
+# The desktop's fonts and pictures, regenerated from tools/gen-assets.py. Not
+# part of "all" and never a prerequisite of anything: it needs Python with
+# Pillow and fetches the Inter release once, and its output is committed, so
+# a normal build needs neither. Run it after changing the script, look at
+# the result, and commit the generated files with it. PREVIEW=<dir> also
+# writes PNGs of everything to look at first.
+assets:
+	$(call need,python3,python3)
+	python3 tools/gen-assets.py $(if $(PREVIEW),--preview $(PREVIEW))
+
 help:
 	@echo "TomatOS build targets:"
 	@echo ""
@@ -1788,6 +1798,9 @@ help:
 	@echo "              whole disk, not removable, not on the USB bus or has"
 	@echo "              something mounted, before it asks anything."
 	@echo "  clean       Remove $(BUILD_DIR)/"
+	@echo "  assets      Regenerate the desktop's fonts and pictures with"
+	@echo "              tools/gen-assets.py (needs Pillow; not part of all)."
+	@echo "              PREVIEW=<dir> also writes PNGs of them."
 	@echo "  help        This text"
 	@echo ""
 	@echo "Options for the run targets:"
