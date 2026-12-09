@@ -68,17 +68,38 @@ typedef struct
 	
 } task_settings;
 
+/* Local wall-clock time, as cmos_readtime() makes it out of the RTC's UTC.
+*  The fields below "years" are filled in by the time zone conversion in
+*  timer.c: weekday 0 is Sunday, utc_offset_minutes is what was added to UTC
+*  (60 or 120 in Central Europe), and plausible is 0 when the RTC produced
+*  something that is not a date -- in which case the other fields hold the raw
+*  reading and the offset was not applied. */
 typedef struct {
 	unsigned int hours;
 	unsigned int minutes;
 	unsigned int seconds;
-	
+
 	unsigned int days;
 	unsigned int months;
 	unsigned int years;
+
+	unsigned int weekday;
+	int          utc_offset_minutes;
+	int          is_dst;
+	int          plausible;
 } datetime;
 
 /* MAIN.C */
+
+/* The version and build stamp the banner prints. Functions rather than the
+*  macros themselves because the Makefile defines TOMATOS_VERSION and
+*  TOMATOS_BUILD for main.o only -- make does not track compiler flags, so a
+*  define on every object would leave stale stamps in whichever ones a version
+*  bump did not happen to rebuild. Through these, there is one object to be
+*  right about. */
+extern const char *tomatos_version(void);
+extern const char *tomatos_build(void);
+
 extern void *memcpy(void *dest, const void *src, size_t count);
 extern void *memset(void *dest, char val, size_t count);
 extern unsigned short *memsetw(unsigned short *dest, unsigned short val, size_t count);

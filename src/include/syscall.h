@@ -88,6 +88,19 @@
 #define SYS_UNMAPFB     25       /* unmapfb()                                  */
 #define SYS_INPUT       26       /* input(sys_input_event *out, timeout_ms)    */
 
+/* What a desktop puts in its corners. Both are read-only views of state the
+*  kernel already keeps -- the clock its status bar shows, the counters the
+*  shell's "mem" and "ps" print -- handed to ring 3 so a program that holds the
+*  screen can show them, since the status bar that used to is underneath it.
+*
+*  SYS_SYSINFO takes the size of the caller's structure and fills at most that
+*  much. The structure only ever grows at the END, so a program compiled
+*  against an older, shorter sys_sysinfo still gets exactly the fields it knows
+*  about, and a newer program on an older kernel finds the size it got back in
+*  the first field rather than reading garbage past it. */
+#define SYS_TIME        27       /* time(sys_datetime *out)                    */
+#define SYS_SYSINFO     28       /* sysinfo(sys_sysinfo *out, size) -> bytes   */
+
 /* Error returns. Negative so a valid result stays distinguishable. */
 #define SYS_ENOSYS       (-1)    /* no such call number                        */
 #define SYS_EFAULT       (-2)    /* argument pointer outside the caller's reach */
@@ -184,6 +197,60 @@ typedef struct
 	int32_t  drive;              /* ATA drive it sits on, -1 if none         */
 } sys_fsinfo;
 
+/* The wall clock, as SYS_TIME hands it out: LOCAL time, already converted
+*  from the RTC's UTC by timer.c's time zone rule, so every program and the
+*  status bar agree on what time it is. weekday 0 is Sunday.
+*
+*  SYS_TIME_PLAUSIBLE clear means the RTC produced something that is not a
+*  date (a flat CMOS battery does that); the fields are then the raw reading
+*  and no offset was applied, and a program should say "no clock" rather than
+*  show them. */
+#define SYS_TIME_DST        0x01     /* summer time is in effect               */
+#define SYS_TIME_PLAUSIBLE  0x02     /* the reading is a real date             */
+
+typedef struct
+{
+	uint32_t year;               /* four digits                              */
+	uint32_t month;              /* 1..12                                    */
+	uint32_t day;                /* 1..31                                    */
+	uint32_t hour;               /* 0..23                                    */
+	uint32_t minute;
+	uint32_t second;
+	uint32_t weekday;            /* 0 = Sunday .. 6 = Saturday               */
+	int32_t  utc_offset_min;     /* what was added to UTC                    */
+	uint32_t flags;              /* SYS_TIME_*                               */
+} sys_datetime;
+
+/* What SYS_SYSINFO hands back. Version 1. Fields are only ever appended. */
+#define SYS_SYSINFO_VERSION  1
+
+#define SYS_NET_CARD        0x01     /* a network card is driven               */
+#define SYS_NET_UP          0x02     /* the stack is configured                */
+#define SYS_NET_ADDRESS     0x04     /* it has an IPv4 address                 */
+#define SYS_NET_DHCP        0x08     /* ... and got it from a DHCP lease       */
+
+typedef struct
+{
+	uint32_t size;               /* bytes the kernel filled in               */
+	uint32_t version;            /* SYS_SYSINFO_VERSION                      */
+	uint32_t uptime_ms;
+	uint32_t mem_total_kib;      /* RAM the frame allocator manages          */
+	uint32_t mem_free_kib;       /* of which free                            */
+	uint32_t heap_used;          /* kernel heap, bytes                       */
+	uint32_t heap_total;
+	uint32_t tasks;              /* running or blocked                       */
+	uint32_t tasks_blocked;
+	uint32_t syscalls;           /* served since boot                        */
+	uint32_t net_flags;          /* SYS_NET_*                                */
+	uint32_t net_ip;             /* host byte order, 0 if none               */
+	uint32_t net_mask;
+	uint32_t net_gateway;
+	uint32_t net_dns;
+	char     net_card[16];       /* driver name, empty without a card        */
+	char     kernel_version[16]; /* "0.5"                                    */
+	char     kernel_build[16];   /* build stamp                              */
+} sys_sysinfo;
+
 /* Installs the IDT gate for 0x80 with DPL 3. Call after idt_install(). */
 extern void syscall_install(void);
 
@@ -194,5 +261,10 @@ extern struct regs *syscall_handler(struct regs *r);
 
 /* Number of system calls served since boot -- shown by the shell. */
 extern uint32_t syscall_count(void);
+
+/* The pid holding the framebuffer through SYS_MAPFB, or -1. The shell asks,
+*  so that it keeps waiting for a program that has the screen instead of
+*  giving up after RUN_WAIT_MS and stealing its keyboard. */
+extern int syscall_fb_owner(void);
 
 #endif

@@ -29,6 +29,7 @@
 #include <tcp.h>
 #include <dns.h>
 #include <dhcp.h>
+#include <netdev.h>
 #include <fbcon.h>
 #include <mouse.h>
 
@@ -238,8 +239,8 @@ extern int exec_spawn_path(const char *path, const char *args, int prio);
 *
 *  0xB0000000 therefore sits in the wide empty middle that user.ld's own
 *  comment describes as "almost 3 GiB of untouched address space", 704 MiB
-*  above the top of any image and 247 MiB below the lowest stack page even
-*  after the 8 MiB bound below. Both distances are checked against the numbers
+*  above the top of any image and 239 MiB below the lowest stack page even
+*  after the 16 MiB bound below. Both distances are checked against the numbers
 *  those two files state, not against what a program happens to do today.
 *
 *  It is aligned to 4 MiB, i.e. to a page directory entry, for the reason
@@ -255,18 +256,20 @@ extern int exec_spawn_path(const char *path, const char *args, int prio);
 /* Most bytes SYS_MAPFB will map, and so how far past SYS_FB_VIRT the mapping
 *  can reach.
 *
-*  The largest mode anything can establish on this machine is 1024x768 at
+*  The largest mode anything can establish on this machine is 1920x1080 at
 *  32 bpp -- which is a fact about the bootloader rather than a guess, see
-*  FBCON_MAX_COLS in fbcon.h -- and that is 3 MiB exactly. Eight leaves room
-*  for a card that pads its rows, and it is the number the collision argument
-*  above is made with, so a mode this kernel cannot currently produce does not
-*  quietly invalidate it.
+*  FBCON_MAX_COLS in fbcon.h -- and that is 8294400 bytes, 7.9 MiB. It used to
+*  be 1024x768 and this bound eight; that left 92 KiB to spare at the new top
+*  mode, which a card padding its 7680-byte rows to 8192 would overrun by
+*  half a megabyte and be refused for. Sixteen holds the top mode at any
+*  plausible pitch, and the collision argument above is made with it, so a
+*  mode this kernel cannot currently produce does not quietly invalidate it.
 *
 *  A geometry that needs more is refused rather than clipped. Half a screen
 *  mapped is a program drawing into memory the card is not scanning out, i.e.
 *  a picture that is silently wrong in its lower half, and there is no way for
 *  the program to find that out. */
-#define SYS_FB_MAX_BYTES  0x00800000u
+#define SYS_FB_MAX_BYTES  0x01000000u
 
 /* The backstop on the reclaim task's wait, in milliseconds.
 *
@@ -3427,15 +3430,126 @@ static int sys_input(struct regs *r)
 
 
 /* ------------------------------------------------------------------ */
+/* What a desktop shows in its corners                                 */
+/* ------------------------------------------------------------------ */
+
+/* time(out) -- the wall clock, in local time.
+*
+*  cmos_readtime() runs with interrupts off and may spin on the RTC's update
+*  flag for up to a couple of milliseconds, so this is not a call to make in a
+*  tight loop. A clock that shows minutes needs it once a second at most and
+*  can count the rest on SYS_UPTIME, which is what the desktop does. */
+static int sys_time(struct regs *r)
+{
+	sys_datetime t;
+	datetime now;
+	uint32_t out;
+
+	out = (uint32_t)r->ebx;
+
+	if(!user_range_ok(out, (uint32_t)sizeof(sys_datetime), 1)) return SYS_EFAULT;
+
+	now = cmos_readtime();
+
+	memset(&t, 0, sizeof(t));
+	t.year           = now.years;
+	t.month          = now.months;
+	t.day            = now.days;
+	t.hour           = now.hours;
+	t.minute         = now.minutes;
+	t.second         = now.seconds;
+	t.weekday        = now.weekday;
+	t.utc_offset_min = now.utc_offset_minutes;
+	if(now.is_dst)    t.flags |= SYS_TIME_DST;
+	if(now.plausible) t.flags |= SYS_TIME_PLAUSIBLE;
+
+	copy_to_user(out, &t, (uint32_t)sizeof(t));
+	return 0;
+}
+
+/* sysinfo(out, size) -- the counters the status bar and "mem" show.
+*
+*  The caller says how big its structure is and gets at most that much back,
+*  so the structure can grow at the end without breaking a program compiled
+*  against the shorter one -- see the note at SYS_SYSINFO. Fewer than the two
+*  header fields is refused, because a program that cannot even receive the
+*  size has no way to tell what it got. The return value is the number of
+*  bytes written.
+*
+*  Network state is reported as what the stack actually knows and nothing it
+*  would have to guess: whether there is a card, whether the stack is up,
+*  whether it holds an address and whether a DHCP lease gave it that address.
+*  There is no "cable plugged in" flag, because no driver here reads the link
+*  state back after probing -- a status icon claiming to show it would be
+*  showing a constant. */
+static int sys_sysinfo_call(struct regs *r)
+{
+	sys_sysinfo info;
+	uint32_t out;
+	uint32_t want;
+
+	out  = (uint32_t)r->ebx;
+	want = (uint32_t)r->ecx;
+
+	if(want < 2 * (uint32_t)sizeof(uint32_t)) return SYS_EINVAL;
+	if(want > (uint32_t)sizeof(sys_sysinfo))
+		want = (uint32_t)sizeof(sys_sysinfo);
+
+	if(!user_range_ok(out, want, 1)) return SYS_EFAULT;
+
+	memset(&info, 0, sizeof(info));
+	info.size          = want;
+	info.version       = SYS_SYSINFO_VERSION;
+	info.uptime_ms     = (uint32_t)timer_get_ticks();
+	info.mem_total_kib = pmm_total_frames() * 4;
+	info.mem_free_kib  = pmm_free_frames_count() * 4;
+	info.heap_used     = heap_used();
+	info.heap_total    = heap_total();
+	info.tasks         = (uint32_t)taskmgr_get_taskcount();
+	info.tasks_blocked = (uint32_t)taskmgr_blocked_count();
+	info.syscalls      = syscall_calls;
+
+	if(netdev_present())
+	{
+		info.net_flags |= SYS_NET_CARD;
+		field_copy(info.net_card, (int)sizeof(info.net_card), netdev_name());
+	}
+	if(net_up())
+		info.net_flags |= SYS_NET_UP;
+	if(net_ip() != 0)
+	{
+		info.net_flags  |= SYS_NET_ADDRESS;
+		info.net_ip      = net_ip();
+		info.net_mask    = net_netmask();
+		info.net_gateway = net_gateway();
+	}
+	if(dhcp_state() == DHCP_STATE_BOUND)
+	{
+		info.net_flags |= SYS_NET_DHCP;
+		info.net_dns    = dhcp_dns();
+	}
+
+	field_copy(info.kernel_version, (int)sizeof(info.kernel_version),
+	           tomatos_version());
+	field_copy(info.kernel_build, (int)sizeof(info.kernel_build),
+	           tomatos_build());
+
+	copy_to_user(out, &info, want);
+	return (int)want;
+}
+
+
+/* ------------------------------------------------------------------ */
 /* Dispatch                                                            */
 /* ------------------------------------------------------------------ */
 
 /* Indexed by call number. A table instead of a switch, so that an unknown
 *  number is a bounds check and a null test rather than a forgotten case --
-*  any gap up to SYSCALL_MAX is zero and answers with SYS_ENOSYS. There is no
-*  gap at the moment: the table is full to SYSCALL_MAX, so a call number ring 3
-*  invents is rejected by the bounds check alone, and the null test is what
-*  keeps the next number added to syscall.h safe before it has a handler. */
+*  any gap up to SYSCALL_MAX is zero and answers with SYS_ENOSYS. The slots
+*  past the last call are exactly such a gap: a number ring 3 invents below
+*  SYSCALL_MAX finds a null entry, one at or above it fails the bounds check,
+*  and the null test is what keeps the next number added to syscall.h safe
+*  before it has a handler. */
 static syscall_fn syscall_table[SYSCALL_MAX] =
 {
 	sys_exit,      /* SYS_EXIT      0 */
@@ -3464,7 +3578,9 @@ static syscall_fn syscall_table[SYSCALL_MAX] =
 	sys_truncate,  /* SYS_TRUNCATE 23 */
 	sys_mapfb,     /* SYS_MAPFB    24 */
 	sys_unmapfb,   /* SYS_UNMAPFB  25 */
-	sys_input      /* SYS_INPUT    26 */
+	sys_input,     /* SYS_INPUT    26 */
+	sys_time,      /* SYS_TIME     27 */
+	sys_sysinfo_call /* SYS_SYSINFO 28 */
 };
 
 /* Returns THE FRAME TO RETURN INTO: the one it was given, or the incoming
@@ -3505,6 +3621,11 @@ struct regs *syscall_handler(struct regs *r)
 uint32_t syscall_count(void)
 {
 	return syscall_calls;
+}
+
+int syscall_fb_owner(void)
+{
+	return sysfb_owner;
 }
 
 /* Installs the gate for vector 0x80. The flags byte is 0xEF where every other

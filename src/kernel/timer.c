@@ -50,15 +50,37 @@
 *  readings are identical. */
 #define CMOS_READ_MAX_ATTEMPTS 10
 
-/* The RTC usually runs in UTC, but the status bar is supposed to show local
-*  time. 2 corresponds to CEST (Central European Summer Time, UTC+2); for
-*  CET (winter time) 1 would have to be entered here. There is deliberately
-*  no automatic daylight saving switch.
+/* The RTC runs in UTC -- QEMU's does unless told "-rtc base=localtime", and
+*  UTM's does unless "use local time for base clock" is ticked -- but the
+*  status bar and the desktop are supposed to show the time on the wall.
 *
-*  Limitation: only the hour is shifted. A day rollover triggered by the
-*  offset does NOT carry over into day/month/year -- for a clock in the
-*  status bar that would be overkill. */
-#define TIMEZONE_OFFSET_HOURS 2
+*  This used to be a fixed "+2 hours, on the hour field only", and that was
+*  wrong twice. Half the year Central Europe is on UTC+1, so the clock ran an
+*  hour fast from October to March; and shifting only the hour meant that
+*  between 22:00 and midnight UTC the time had already rolled over while the
+*  date had not, so the desktop's menu bar could say "Wed 23:30" on what was
+*  already Thursday. A desktop clock is read far more often than the status
+*  bar was, and it shows the date and the weekday beside the time, so the
+*  shortcut stopped being a harmless one.
+*
+*  So the conversion is done properly now: the RTC's reading becomes a count
+*  of minutes since 1970, the offset is added there, and the result is turned
+*  back into a calendar date -- which carries the rollover into day, month and
+*  year for free and yields the weekday as a by-product.
+*
+*  TIMEZONE_STD_MINUTES is the standard offset east of UTC, 60 for CET.
+*  TIMEZONE_EU_DST switches on the European summer time rule: from the last
+*  Sunday in March to the last Sunday in October, both at 01:00 UTC, the
+*  offset grows by TIMEZONE_DST_MINUTES. Set it to 0 for a zone without
+*  summer time, or for a guest whose RTC is already set to local time (then
+*  also set the standard offset to 0). */
+#define TIMEZONE_STD_MINUTES 60
+#define TIMEZONE_DST_MINUTES 60
+#define TIMEZONE_EU_DST       1
+
+/* 1 January 1970 was a Thursday. With Sunday as weekday 0, day number d after
+*  that epoch falls on weekday (d + 4) % 7. */
+#define EPOCH_WEEKDAY 4
 
 #define BCD2BIN(val) (((val) & 0x0F) + ((val) >> 4) * 10)
 
@@ -403,6 +425,117 @@ static int cmos_equal(const datetime *a, const datetime *b)
 	    && a->years   == b->years;
 }
 
+/* Days between 1 January 1970 and the given date, for the proleptic Gregorian
+*  calendar. Howard Hinnant's days_from_civil, reduced to what this kernel
+*  needs: the RTC only ever produces years from 2000 on, so every intermediate
+*  value is non-negative and the divisions need no care about rounding towards
+*  zero. Shifting the year to start in March puts the leap day at the END of
+*  the shifted year, which is what makes the month lengths a single formula
+*  instead of a table. */
+static long days_from_civil(long y, unsigned long m, unsigned long d)
+{
+	unsigned long era, yoe, doy, doe;
+
+	if(m <= 2)
+		y -= 1;
+
+	era = (unsigned long)y / 400;
+	yoe = (unsigned long)y - era * 400;                          /* 0..399   */
+	doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;      /* 0..365   */
+	doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;                 /* 0..146096 */
+
+	return (long)(era * 146097 + doe) - 719468;
+}
+
+/* The inverse: the date that lies a given number of days after 1970-01-01.
+*  Same algorithm, same reduction to non-negative values. */
+static void civil_from_days(long z, unsigned int *y, unsigned int *m,
+                            unsigned int *d)
+{
+	unsigned long era, doe, yoe, doy, mp;
+	unsigned long year, month;
+
+	z += 719468;
+	era = (unsigned long)z / 146097;
+	doe = (unsigned long)z - era * 146097;
+	yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+	doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+	mp  = (5 * doy + 2) / 153;
+
+	*d    = (unsigned int)(doy - (153 * mp + 2) / 5 + 1);
+	month = (mp < 10) ? mp + 3 : mp - 9;
+	year  = yoe + era * 400 + (month <= 2 ? 1 : 0);
+
+	*m = (unsigned int)month;
+	*y = (unsigned int)year;
+}
+
+/* The day of the month of the last Sunday in a 31 day month. */
+static unsigned long last_sunday_of(long year, unsigned long month)
+{
+	long day31;
+
+	day31 = days_from_civil(year, month, 31);
+	return 31 - (unsigned long)((day31 + EPOCH_WEEKDAY) % 7);
+}
+
+/* Whether a moment, in minutes since 1970 UTC, falls into European summer
+*  time. The changes happen at 01:00 UTC everywhere in the zone, which is
+*  what makes the test independent of the local offset. */
+static int eu_summer_time(long utc_minutes, long year)
+{
+	long start, end;
+
+	start = days_from_civil(year, 3,  last_sunday_of(year, 3))  * 1440 + 60;
+	end   = days_from_civil(year, 10, last_sunday_of(year, 10)) * 1440 + 60;
+
+	return utc_minutes >= start && utc_minutes < end;
+}
+
+/* Turns a UTC reading into local time, rolling the date where the offset
+*  crosses midnight, and fills in the weekday and the offset that was used.
+*
+*  A reading that is not a date -- a month of 0 or 13, a day of 0 or 40, which
+*  is what a dead CMOS battery or a confused emulator produces -- is passed
+*  through untouched and marked implausible. Feeding it to the calendar
+*  arithmetic would not fail loudly, it would quietly produce some other date,
+*  and a clock that is visibly wrong is better than one that is plausibly
+*  wrong. */
+static void cmos_to_local(datetime *t)
+{
+	long days, minutes;
+	int offset;
+
+	t->weekday = 0;
+	t->utc_offset_minutes = 0;
+	t->is_dst = 0;
+	t->plausible = 0;
+
+	if(t->months < 1 || t->months > 12 || t->days < 1 || t->days > 31 ||
+	   t->hours > 23 || t->minutes > 59 || t->seconds > 59)
+		return;
+
+	days = days_from_civil((long)t->years, t->months, t->days);
+	minutes = days * 1440 + (long)t->hours * 60 + (long)t->minutes;
+
+	offset = TIMEZONE_STD_MINUTES;
+	if(TIMEZONE_EU_DST && eu_summer_time(minutes, (long)t->years))
+	{
+		offset += TIMEZONE_DST_MINUTES;
+		t->is_dst = 1;
+	}
+
+	minutes += offset;
+	days = minutes / 1440;
+
+	civil_from_days(days, &t->years, &t->months, &t->days);
+	t->hours   = (unsigned int)((minutes % 1440) / 60);
+	t->minutes = (unsigned int)(minutes % 60);
+	t->weekday = (unsigned int)((days + EPOCH_WEEKDAY) % 7);
+	t->utc_offset_minutes = offset;
+	t->plausible = 1;
+}
+
 datetime cmos_readtime()
 {
 	datetime now;
@@ -412,7 +545,6 @@ datetime cmos_readtime()
 	int attempt;
 	int is_pm;
 	int is_24h;
-	int local_hours;
 
 	/* Save EFLAGS and only then disable the interrupts. An unconditional sti
 	*  at the end would re-enable the interrupts even when the caller had
@@ -468,12 +600,9 @@ datetime cmos_readtime()
 			now.hours += 12;
 	}
 
-	/* Time zone. Computed in int so that a negative offset does not
-	*  underflow into a huge unsigned value (which is exactly what plain
-	*  "hours - 1" did when hours == 0). */
-	local_hours = (int)(now.hours % 24) + TIMEZONE_OFFSET_HOURS;
-	local_hours = ((local_hours % 24) + 24) % 24;
-	now.hours = (unsigned int)local_hours;
+	/* Time zone, summer time, and the date rollover they can cause -- see
+	*  the note at TIMEZONE_STD_MINUTES. */
+	cmos_to_local(&now);
 
 	return now;
 }

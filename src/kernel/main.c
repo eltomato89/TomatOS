@@ -985,6 +985,16 @@ static int statusbar_pid = -1;
 *  drawing a picture wipes the console -- see gfx_text_store(). */
 static unsigned short gfx_text_page[GFX_TEXT_CELLS];
 
+const char *tomatos_version(void)
+{
+	return TOMATOS_VERSION;
+}
+
+const char *tomatos_build(void)
+{
+	return TOMATOS_BUILD;
+}
+
 void main()
 {
 	char cmd[256];
