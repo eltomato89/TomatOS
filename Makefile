@@ -258,11 +258,12 @@ USER_LDFLAGS := -m elf_i386 -T $(USER_LINKER_SCRIPT) -nostdlib -no-pie -static \
 QEMU_KEYMAP ?= de
 
 # Guest memory. 64 rather than the 32 this ran on for years, because a
-# graphics mode is expensive twice over: the framebuffer itself, and the back
-# buffer a ring 3 program draws into before copying across. At 1920x1080x32
-# those are 8.3 MB each, and the loader allocates a frame per page of a
-# program's .bss -- so "gui" alone wants more than a quarter of 32 MB before
-# the kernel, the heap and the task stacks are counted.
+# graphics desktop is expensive in RAM: "gui" keeps a back buffer it draws
+# into and a cache of the wallpaper it repaints from, 8.3 MB each at
+# 1920x1080x32, and the loader allocates a frame per page of a program's .bss
+# -- so the desktop alone wants more than half of 32 MB before the kernel,
+# the heap and the task stacks are counted. The framebuffer itself is video
+# memory and costs no RAM.
 #
 # It changes nothing about the kernel, which reads the memory map and adapts.
 # Override with:  make run QEMU_MEM=32
@@ -315,7 +316,37 @@ else
 USBFLAGS := -device piix3-usb-uhci
 endif
 
-QEMUFLAGS := -m $(QEMU_MEM) -k $(QEMU_KEYMAP) $(USBFLAGS)
+# ---------------------------------------------------------------------------
+#  The screen
+#
+#  Stage 2 takes the largest mode the card offers -- but only up to the size
+#  the monitor's EDID says it can show (boot/vbe.inc, vbe_edid_probe), which
+#  is the right rule on a real machine and the reason a T430 is not handed a
+#  mode its panel would scale into mush. QEMU's std VGA answers that question
+#  with a made-up monitor whose preferred mode is 1280x800, so without these
+#  two settings every graphics boot here comes up at 1280x800 and the desktop
+#  never sees the 1920x1080 it was designed for.
+#
+#  xres/yres set what that EDID reports, as properties of the std VGA card.
+#  The card is asked for by name with "-vga std" rather than left to QEMU's
+#  defaults, because QEMU 8.2 drops the default card altogether under
+#  "-display none": the headless boot then comes up in 80x25 text mode, the
+#  two -global settings are reported as "not used", and nothing else says
+#  why. "-global" rather than "-device VGA,xres=..." because -vga std has
+#  already created the device, and -global adjusts it instead of adding a
+#  second card. The default video memory, 16 MiB, holds a 1920x1080x32 frame
+#  twice over.
+#
+#  The same two arguments are what UTM needs in its QEMU argument list, with
+#  the display device set to "VGA"; see the README.
+#
+#  Override with:  make run-bootdisk QEMU_XRES=1366 QEMU_YRES=768
+QEMU_XRES ?= 1920
+QEMU_YRES ?= 1080
+QEMU_VGAFLAGS := -vga std \
+                 -global VGA.xres=$(QEMU_XRES) -global VGA.yres=$(QEMU_YRES)
+
+QEMUFLAGS := -m $(QEMU_MEM) -k $(QEMU_KEYMAP) $(QEMU_VGAFLAGS) $(USBFLAGS)
 
 # ---------------------------------------------------------------------------
 #  Network
@@ -422,8 +453,8 @@ QEMU_DISK := -drive file=$(notdir $(DISK)),format=raw,index=0,media=disk
 #                       and with an MBR partition table at offset 446
 #      LBA 1 .. 16      stage 2                       (8 KiB)
 #      LBA 17 .. 527    kernel, flat image            (255 KiB)
-#      LBA 528 .. 1039  user programs as Multiboot modules      (256 KiB)
-#      LBA 1040 ..      the FAT16 filesystem proper
+#      LBA 528 .. 2575  user programs as Multiboot modules      (1 MiB)
+#      LBA 2576 ..      the FAT16 filesystem proper
 #
 #  The ISO path deliberately keeps GRUB. The kernel is entered identically
 #  either way, so having both is a check on the handover, not duplication.
@@ -978,13 +1009,14 @@ disk: $(DISK)
 # $(RESERVED_SECTORS), which is what keeps the filesystem out of the boot
 # chain's sectors -- mformat then starts the first FAT above them and the area
 # below is ours to write with dd. That count grew from 528 to 1040 when the
-# user programs moved onto the disk as Multiboot modules; the constant is in
-# boot/layout.inc and is read out of it, so this paragraph does not name it.
+# user programs moved onto the disk as Multiboot modules, and to 2576 when the
+# desktop's fonts and icons outgrew the 256 KiB module area; the constant is
+# in boot/layout.inc and is read out of it.
 #
 # Raising the reserved count does not endanger the FAT16 classification the
-# geometry block above argues for. With 1040 reserved sectors, two FATs of 63
+# geometry block above argues for. With 2576 reserved sectors, two FATs of 63
 # sectors and a 32 sector root directory:
-#   (65520 - 1040 - 2*63 - 32) / 4 = 16080 clusters
+#   (65520 - 2576 - 2*63 - 32) / 4 = 15696 clusters
 # instead of 16339. Both sit in the middle of the 4085..65524 band, and there
 # is room for the reserved area to grow a great deal before that stops being
 # true. Confirm with "minfo -i <image> ::" -- it prints the reserved count and
