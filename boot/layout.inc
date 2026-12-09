@@ -16,8 +16,8 @@
 ;                    MBR partition table at 446
 ;   LBA 1  .. 16     stage 2                       (8 KiB)
 ;   LBA 17 .. 527    kernel image, raw             (255 KiB)
-;   LBA 528 .. 1039  the user programs, as Multiboot modules  (256 KiB)
-;   LBA 1040 ..      the FAT16 filesystem proper
+;   LBA 528 .. 2575  the user programs, as Multiboot modules  (1 MiB)
+;   LBA 2576 ..      the FAT16 filesystem proper
 ;
 ; mformat is told to reserve RESERVED_SECTORS, so nothing above ever overlaps
 ; the filesystem. The kernel is written as a flat image, not as ELF: stage 2
@@ -48,8 +48,18 @@ KERNEL_MAX_SECTORS  equ 511
 ; The region sits between the kernel and the filesystem, so the layout stays
 ; one run of reserved sectors in front of a FAT volume that starts where the
 ; BPB says it does.
+;
+; HOW BIG. This was 512 sectors, 256 KiB for every program together, and that
+; was plenty while the largest one was a 20 KiB window system drawing with an
+; 8x8 font. The desktop that replaced it carries its own anti-aliased fonts,
+; its icons and the source of its wallpaper as initialised data -- a few
+; hundred kilobytes that are FILE bytes, not .bss, and file bytes are what this
+; area holds. A mebibyte leaves the rest of the programs room to grow beside
+; it. What it costs is stage 2 reading up to four times as many sectors
+; through int 13h, which is well under a second even from a USB stick, and the
+; FAT volume starting 1536 sectors later -- see RESERVED_SECTORS below.
 MODULES_LBA         equ 528
-MODULES_MAX_SECTORS equ 512         ; 256 KiB for all of them together
+MODULES_MAX_SECTORS equ 2048        ; 1 MiB for all of them together
 
 ; Where they are loaded, physically.
 ;
@@ -113,7 +123,7 @@ S2MOD_BYTES_OFF     equ 4
 S2MOD_NAME_OFF      equ 8
 S2MOD_NAME_MAX      equ 16
 
-RESERVED_SECTORS    equ 1040
+RESERVED_SECTORS    equ 2576
 
 ; Real mode load addresses. Everything below 0x7C00 up to 0x0500 is free,
 ; and 0x7E00 upward is free until the BIOS data at 0x9FC00.
