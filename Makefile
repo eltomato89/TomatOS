@@ -51,13 +51,13 @@ USER_LIB_DIR := $(USER_DIR)/lib
 # file to the disk is putting it in this directory; nothing in this Makefile
 # has to learn about it.
 #
-# THE NAMES ARE UPPER CASE 8.3 ON PURPOSE, and that is the one thing about
-# this directory that looks wrong and is not. mtools writes a VFAT long name
-# entry for any name that is not a valid 8.3, and src/fs/fat.c skips long name
-# entries -- so a file called "readme.txt" here would be copied onto the
-# image, take up clusters, and be invisible to every program that lists a
-# directory. The name in the source tree is the name on the disk, which also
-# means one can see from here what "ls /" will print.
+# THE NAMES ARE UPPER CASE 8.3, which is a convention now and no longer a
+# constraint. mtools writes a VFAT long name entry for any name that is not a
+# valid 8.3, and src/fs/fat.c reads long names and ignores case in a lookup,
+# so a file called "readme.txt" here would be listed and opened under that
+# name. The files keep their 8.3 names because that is how the rest of the
+# system has always referred to them. The name in the source tree is the name
+# on the disk, which also means one can see from here what "ls /" will print.
 #
 # Build outputs do not live here: the programs are compiled into $(BUILD_DIR)
 # and joined with this tree in $(STAGING_DIR) below.
@@ -195,8 +195,9 @@ LDFLAGS  := -m elf_i386 -T $(LINKER_SCRIPT) -nostdlib -no-pie
 # each one into /BIN as NAME.ELF, and the shell runs an unknown command by
 # looking for it there -- so adding a name here is all it takes to add a
 # command. Keep the names to eight characters: they end up as 8.3 entries on a
-# FAT16 volume, and a longer one would need a VFAT long name entry, which the
-# kernel's directory reader skips.
+# FAT16 volume, and the kernel shell builds the path it looks for as an 8.3
+# name (run_path() in src/kernel/main.c). A longer name would get a VFAT long
+# name entry, which the kernel reads, but the shell could not run it by name.
 #
 # USER_PROGS are ALSO carried in the boot image's reserved sectors as
 # Multiboot modules, for the machine that cannot read its own medium (see
@@ -1183,10 +1184,11 @@ run-floppy: $(FLOPPY)
 #     /DOCS/DISK.TXT   a file one level down, so a directory has to be
 #                      traversed to reach it rather than just the root read
 #
-# Names are written in upper case 8.3 on purpose. mcopy would otherwise add
-# VFAT long name entries, and the kernel skips those -- a program called
-# "something-long" would then be invisible on disk. Keep USER_PROGS names to
-# eight characters and this stays true.
+# Names are written in upper case 8.3. mcopy would otherwise add VFAT long
+# name entries, which the kernel reads -- a program called "something-long"
+# would be on the disk and listed, but the shell builds an 8.3 path for a
+# command and could not start it. Keep USER_PROGS names to eight characters
+# and this stays true.
 disk: $(DISK)
 
 # mformat a FAT16 volume into a plain file.

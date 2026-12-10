@@ -242,18 +242,21 @@ extern char usertext_end[];
 /* --- programs on the disk ------------------------------------------------
 *
 *  Where a command that is not built in is looked for, and what its file is
-*  called. Neither half is a matter of taste here: the Makefile copies every
-*  user program into /BIN as NAME.ELF in upper case, because mcopy would
-*  otherwise write VFAT long name entries and fat.c skips those -- a lower
-*  case name would simply not be there to find.
+*  called: the Makefile copies every user program into /BIN as NAME.ELF, an
+*  upper case 8.3 name, and the shell builds that same name in run_path()
+*  and nowhere else -- what the user types is lower case, the path it asks
+*  for is upper case 8.3.
 *
-*  So the shell converts, in run_path() and nowhere else: what the user types
-*  is lower case, what the directory holds is upper case 8.3. */
+*  That is a convention now rather than a constraint. fat.c reads VFAT long
+*  names and ignores case in a lookup, so a program copied in under a lower
+*  case or a longer name would be on the disk and found by either of its
+*  names; what keeps /BIN in 8.3 is that run_path() builds an 8.3 path,
+*  into a buffer sized for one. */
 #define BIN_DIR          "/BIN/"
 #define BIN_EXT          ".ELF"
 
-/* The "8" of 8.3, and therefore the longest command name that can name a
-*  file on this volume. */
+/* The "8" of 8.3, and therefore the longest command name run_path() makes a
+*  path of -- the shell's limit, not the volume's. */
 #define BIN_NAME_MAX     8
 
 /* "/BIN/" plus eight characters plus ".ELF" plus the terminator. */

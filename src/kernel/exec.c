@@ -358,8 +358,9 @@ static void name_from_path(const char *path, char *dest, int max)
 *
 *  One program has two names on this machine, and they are not spelled the
 *  same. On a FAT volume it is HELLO.ELF, upper case with an extension,
-*  because that is the only thing mcopy can write as an 8.3 short name and
-*  fat.c skips the long name entries. As a module it is whatever word the
+*  because /BIN keeps its programs under 8.3 short names -- fat.c reads long
+*  names as well, but the shell's run_path() builds an 8.3 path and the
+*  Makefile names the files to match. As a module it is whatever word the
 *  bootloader's command line begins with, and both grub.cfg and our own stage
 *  2 write that in lower case and without an extension. A user types neither
 *  of those. A user types "hello".
@@ -703,8 +704,8 @@ uint32_t exec_module_size(int index)
 
 /* A module of that name, and nothing else. Separate from exec_module_find()
 *  because the shell already does its own, better, file lookup: it knows the
-*  /BIN convention and turns a typed word into the 8.3 path a FAT volume can
-*  actually hold, which this file deliberately does not know about. A caller
+*  /BIN convention and turns a typed word into the 8.3 path the programs are
+*  kept under there, which this file deliberately does not know about. A caller
 *  that has already asked the disk and been told no wants the remaining half
 *  of the question answered, not the same half asked again in a weaker form.
 *
