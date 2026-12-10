@@ -207,6 +207,14 @@ static int conf_read_raw(const char *path, char **out, size_t *len)
 		n += (size_t)got;
 	}
 	close(fd);
+	/* The writer puts back what it read: a file that came up short must
+	*  not be written out short, losing its tail without a word. */
+	if (n != (size_t)st.st_size)
+	{
+		free(buf);
+		errno = EIO;
+		return -1;
+	}
 	buf[n] = '\0';
 	*out = buf;
 	*len = n;

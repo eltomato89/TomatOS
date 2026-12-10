@@ -197,6 +197,9 @@ extern void apps_open_id(const char *id, const char *arg);
 extern int  apps_bind(int pid);
 extern int  apps_running(int i);         /* it has a window                */
 extern int  apps_starting(int i);
+/* Lets a start that never produced a window expire on time, so its dock
+*  icon does not stay dimmed until something else repaints the dock. */
+extern void apps_tick(void);
 extern const char *apps_name(int i);
 extern const gfx_image *apps_icon(int i);
 extern void apps_home(int i, short *x, short *y);

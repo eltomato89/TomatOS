@@ -585,6 +585,7 @@ int main(int argc, char **argv)
 		if(now - next_tick >= 0)
 		{
 			desk_tick(now);
+			apps_tick();
 			next_tick = now + GUI_TICK_MS;
 		}
 

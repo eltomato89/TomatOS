@@ -52,6 +52,12 @@
 
 static const tk_app *app;
 static twin_window   win;
+static int           win_up;          /* win is open                      */
+
+/* A title asked for before the window exists -- Files names its window
+*  after the folder it opens, before tk_run() -- used when it opens.
+*  win.fd cannot tell: a zeroed twin_window has fd 0, which is stdin. */
+static char          early_title[TOS_WIN_TITLE_MAX];
 static gfx_surface   surf;
 static int           running;
 static int           active;
@@ -101,8 +107,10 @@ void tk_redraw(void)
 
 void tk_set_title(const char *title)
 {
-	if(win.fd >= 0)
+	if(win_up)
 		twin_title(&win, title);
+	else
+		strlcpy(early_title, title, sizeof early_title);
 }
 
 void tk_quit(void)
@@ -278,16 +286,20 @@ int tk_run(const tk_app *a, const char *title)
 	app = a;
 	tk_lang_init();
 
+	if(early_title[0] != '\0')
+		title = early_title;
 	rc = twin_open_flags(&win, app->w, app->h, title, app->flags);
 	if(rc < 0)
 	{
 		printf("%s: no window (error %d)\n", app->name, -rc);
 		return 1;
 	}
+	win_up = 1;
 	if(!describe())
 	{
 		printf("%s: the window's buffer is not a surface\n", app->name);
 		twin_close(&win);
+		win_up = 0;
 		return 1;
 	}
 
@@ -299,6 +311,7 @@ int tk_run(const tk_app *a, const char *title)
 		printf("%s: there is no desktop to show the window on\n",
 		       app->name);
 		twin_close(&win);
+		win_up = 0;
 		return 1;
 	}
 
@@ -332,5 +345,6 @@ int tk_run(const tk_app *a, const char *title)
 	}
 
 	twin_close(&win);
+	win_up = 0;
 	return 0;
 }

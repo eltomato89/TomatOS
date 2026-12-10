@@ -123,9 +123,15 @@ int main(int argc, char **argv)
 		return DHCP_FAILED;
 	}
 
+	/* Zeroed, so that a kernel that cannot say reads as "off" below. */
+	memset(&d, 0, sizeof(d));
 	for (;;)
 	{
-		if (tos_kinfo(TOS_KI_DHCP, 0, &d, sizeof(d)) < 0) break;
+		if (tos_kinfo(TOS_KI_DHCP, 0, &d, sizeof(d)) < 0)
+		{
+			memset(&d, 0, sizeof(d));
+			break;
+		}
 		if (d.state != TOS_KI_DHCP_ASKING) break;
 		if (now_ms() - start >= DHCP_WAIT_MS) break;
 		nap(DHCP_LOOK_MS);

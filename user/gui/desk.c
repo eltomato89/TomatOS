@@ -516,6 +516,17 @@ void desk_init(gfx_surface *c)
 	                MENUBAR_TINT_A);
 
 	disk_icon = gfx_image_load(DISK_FILE);
+	/* The volume's damage rectangle is cut for a 64 px picture; another
+	*  size would draw outside it and leave smears, so it is the drawn
+	*  shape then, as for no file at all. */
+	if(disk_icon != 0 &&
+	   (disk_icon->w != VOL_ICON || disk_icon->h != VOL_ICON))
+	{
+		printf("gui: %s is %dx%d, not %dx%d -- drawing the volume\n",
+		       DISK_FILE, disk_icon->w, disk_icon->h, VOL_ICON, VOL_ICON);
+		gfx_image_free(disk_icon);
+		disk_icon = 0;
+	}
 
 	gfx_load_stats(&fonts, &pictures);
 	printf("gui: %d fonts, %d pictures\n", fonts, pictures);

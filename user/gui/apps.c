@@ -355,8 +355,16 @@ int apps_starting(int i)
 	if(i < 0 || i >= n_apps || !apps[i].starting)
 		return 0;
 	if(now_ms() - apps[i].started_at >= START_WAIT_MS)
-		apps[i].starting = 0;
+		{ apps[i].starting = 0; apps[i].pid = 0; dock_damage(); }
 	return apps[i].starting;
+}
+
+void apps_tick(void)
+{
+	int i;
+
+	for(i = 0; i < n_apps; i++)
+		apps_starting(i);
 }
 
 int apps_running(int i)
@@ -443,10 +451,14 @@ int apps_bind(int pid)
 	char name[32];
 	int i;
 
+	/* The pid the dock started is only good until it has bound once, and
+	   only while the start is pending: a pid is a task slot, and once the
+	   app has ended the next program in that slot is somebody else. */
 	for(i = 0; i < n_apps; i++)
-		if(pid > 0 && apps[i].pid == pid)
+		if(pid > 0 && apps[i].pid == pid && apps[i].starting)
 		{
 			apps[i].starting = 0;
+			apps[i].pid = 0;
 			dock_damage();
 			return i;
 		}
