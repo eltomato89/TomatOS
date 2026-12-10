@@ -660,6 +660,14 @@ unsigned char getchn()
 *  waiting in getch() for a line is stopped by it rather than handed a
 *  character it has no use for.
 *
+*  A Ctrl+C typed into the Terminal also throws away the keys still in the
+*  queue in front of it, as a Unix terminal throws away its type-ahead on
+*  an interrupt. Not tidiness: console_interrupted() only takes a Ctrl+C
+*  that is the NEXT key, so that it never reaches past what a program has
+*  yet to read -- and a program that reads nothing would otherwise leave a
+*  Ctrl+C typed after a few other keys behind them for good. Nothing it
+*  dropped was going to be read by the program being stopped anyway.
+*
 *  Everything here runs with interrupts off: the queue is filled from a
 *  system call, emptied by any task, and the source a reader picks depends on
 *  syscall.c's screen owner, which an exit can clear at any moment. The
@@ -708,6 +716,7 @@ int console_input(const unsigned char *keys, int n)
 	for(i = 0; i < n; i++)
 	{
 		if(keys[i] == EOS) continue;
+		if(keys[i] == CON_KEY_INTR) con_in_head = con_in_tail;
 		if(con_in_tail - con_in_head >= CON_IN_SIZE) break;
 		con_in[con_in_tail % CON_IN_SIZE] = keys[i];
 		con_in_tail++;
