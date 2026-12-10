@@ -1,0 +1,119 @@
+newlib 4.6.0.20260123 in TomatOS
+================================
+
+What this is
+------------
+newlib, the C library of most embedded and hobby operating systems,
+maintained at sourceware.org by Red Hat and the community. The C library
+proper (libc.a) and the maths library (libm.a) of the programs built with
+USER_FLAVOR_<name> := newlib (mk/newlib.mk). Licences: a collection of
+BSD-style and similar permissive licences, listed in COPYING.NEWLIB in the
+tarball; nothing in the parts built here is GPL.
+
+    https://sourceware.org/newlib/
+
+Taken from the release tarball
+
+    https://sourceware.org/pub/newlib/newlib-4.6.0.20260123.tar.gz
+    (mirror: https://mirrors.kernel.org/sourceware/newlib/)
+    SHA-256 6ff27e3bf022666f43f7802255be680eeff722ac181b1725d21e2e8318604ee3
+
+the newest annual release at the time (published 2026-01-23). The SHA-256
+above was computed here after the download had been checked against the
+SHA-512 sourceware publishes for it in https://sourceware.org/pub/newlib/
+sha512.sum:
+
+    ffa16d6465c0b429264c46395fa760fbcf072d3ff86e87330ba1f483efcfe66393ef
+    83b03932759444a0ebeaef94d3ca58a59e91ab7b97b2a6ac6be2e7589657
+
+NOT IN THIS REPOSITORY. Unlike BearSSL, which is a few hundred files and is
+vendored unmodified in third_party/bearssl, newlib's tarball is 9 MB of
+sources for forty architectures, and none of it is changed. So the build
+downloads it -- tools/build-newlib.sh, run by make -- checks the SHA-256
+before unpacking anything, and builds it into build/newlib/install. This
+directory holds only this file. NEWLIB_VERSION and NEWLIB_SHA256 in
+mk/newlib.mk are the pin; an update is: change both, read the release notes
+for anything that touches the options below, rebuild, run the smoke test,
+and update this file. A machine without network passes the tarball with
+NEWLIB_TARBALL=/path, which is held to the same checksum.
+
+Why newlib
+----------
+TomatOS v0.8 wants to run ported C software -- a shell, an editor, SSH --
+and that software is written against ISO C and POSIX, not against the
+small freestanding library in user/lib. The candidates were newlib,
+picolibc (a newlib descendant reworked for microcontrollers), musl and
+writing more of our own.
+
+  - newlib is built to be ported: its generic ELF targets contain no
+    operating system at all and call a short, documented list of functions
+    (read, write, sbrk, ...) that the system supplies. TomatOS supplies them
+    in libtomatos.a and nothing in newlib changes.
+  - It is complete where ported code needs it: stdio with floating point
+    and C99 formats, strtod and printf that round correctly (gdtoa),
+    locale-free time zone handling with POSIX TZ rules, a real malloc,
+    libm with long double.
+  - musl is a better C library and a worse fit: it is written for the
+    Linux system call interface and would have to be taught TomatOS's
+    underneath every function, not beside it.
+  - picolibc is the fallback. It is the same code with a smaller stdio and
+    a Meson build; newlib was chosen first because its autoconf build works
+    with the host's own GCC and no cross toolchain, which was the thing to
+    prove.
+
+How it is built
+---------------
+There is no i686-elf cross compiler, and none is needed: the host's GCC with
+-m32 compiles newlib's generic i686-elf target, with the host's binutils as
+the target tools. tools/build-newlib.sh has the exact command and a
+paragraph for every option; in short:
+
+  --target=i686-elf              the OS-less 32-bit x86 target
+  --disable-newlib-supplied-syscalls
+                                 libtomatos.a supplies them
+  --enable-newlib-io-long-long   %lld
+  --enable-newlib-io-c99-formats %zu %hhd %td %j
+  --disable-newlib-multithread   one thread per program, no locks
+  --disable-multilib MAKEINFO=true
+  only all-target-newlib and install-target-newlib -- no libgloss, no
+  host tools
+
+CFLAGS_FOR_TARGET:
+
+  -O2 -std=gnu17                 C17, not GCC 15's C23 default
+  -msse2 -mfpmath=sse            the user programs' floating point model
+  -fno-pic -fno-pie              the loader does no relocation
+  -fno-stack-protector -U_FORTIFY_SOURCE -fcf-protection=none
+  -fno-stack-clash-protection    Ubuntu's defaults off; the canary reads
+                                 %gs:0x14 and a program has no %gs
+  -ffunction-sections -fdata-sections
+                                 so --gc-sections keeps programs small
+  -Wa,--noexecstack              newlib's .S files, for binutils 2.42+
+  -nostdinc -idirafter <gcc include>
+                                 no glibc headers; without it glibc's
+                                 stdc-predef.h was pre-included everywhere
+  -U__linux__ -U__linux -Ulinux -U__gnu_linux__ -U__unix__ -U__unix -Uunix
+                                 the host GCC claims Linux, and newlib's
+                                 sys/config.h would believe it (dynamic
+                                 reent, 64-bit stdio from a directory that
+                                 is not built, another jmp_buf)
+  -DHAVE_RENAME                  rename() calls _rename(), not link+unlink
+  -DMALLOC_ALIGNMENT=16          SSE2-safe blocks, like the legacy malloc
+  -Wno-error=...                 GCC 14's new default errors, not ours
+
+The programs are compiled with the same -U list and the same protections
+off (NEWLIB_USER_CFLAGS in mk/newlib.mk), so library and program agree on
+every structure.
+
+The build decides whether to run by a key -- release, checksum, options,
+flags, compiler version -- written to build/newlib/install/TOMATOS-KEY,
+not by timestamps; CI restores the install from a cache keyed the same way.
+
+What newlib's i686-elf target does not have
+-------------------------------------------
+The generic target builds no libc/posix and no libc/unix, so these are not
+in libc.a and come from libtomatos.a or not at all: opendir and the rest of
+<dirent.h>, sleep, usleep, getcwd, the exec family, popen, posix_spawn,
+fnmatch, glob, regex, basename, dirname. getline and getdelim exist only as
+__getline and __getdelim. Its <sys/dirent.h> is an "#error"; TomatOS's is
+in user/libc-include.
