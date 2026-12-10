@@ -205,4 +205,8 @@ extern uint32_t syscall_count(void);
 *  giving up after RUN_WAIT_MS and stealing its keyboard. */
 extern int syscall_fb_owner(void);
 
+/* Called before a task slot is given to a new task: drops the screen if
+*  the slot's last occupant still held it. */
+extern void syscall_slot_recycled(int slot);
+
 #endif

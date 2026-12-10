@@ -724,6 +724,21 @@ static void sysfb_release_task(int pid)
 	sysfb_drop();
 }
 
+/* A slot is about to be given to a new task (proc_slot_recycled(), ahead of
+*  everything occupy_slot() changes). The screen is held by a pid and
+*  nothing else, so a dead owner whose slot is reused before the reclaim
+*  task below has run would hand the screen -- fb_unmap(), the input queue,
+*  the desktop's window calls -- to whatever program comes next in that
+*  slot. The slot is free, so its last occupant has ended: drop the screen
+*  now, as the reclaim task would have a moment later. */
+void syscall_slot_recycled(int slot)
+{
+	if(slot < 0) return;
+	if(sysfb_owner != slot) return;
+
+	sysfb_drop();
+}
+
 /* Looks, four times a second, for a screen whose owner is gone.
 *
 *  This task exists because of a gap this file cannot close any other way.
@@ -749,12 +764,10 @@ static void sysfb_release_task(int pid)
 *  times a second and the cost of tearing it down and recreating it is a task
 *  slot changing hands for no gain.
 *
-*  It is a poll and it is honest about being one. The mechanism that would
-*  replace it is one line in tasks.c: taskmgr_task_exit() and
-*  taskmgr_task_abort() waking a channel that stands for the slot, and system.h
-*  naming that address. Then this becomes a task_wait() with SYS_FB_REAP_MS as
-*  the backstop instead of the interval, and a killed program's console comes
-*  back in the same millisecond. tasks.c is not this file's to edit. */
+*  It waits on the channel every task death wakes (see the loop), with
+*  SYS_FB_REAP_MS as the backstop, so a killed program's console comes back
+*  as soon as this task runs. A new task given the dead owner's slot before
+*  then cannot inherit the screen: syscall_slot_recycled() drops it first. */
 static void sysfb_reclaim_task(void)
 {
 	for(;;)

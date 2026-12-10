@@ -35,6 +35,7 @@
 #include <string.h>
 #include <mm.h>
 #include <proc.h>
+#include <syscall.h>
 #include <sysimpl.h>
 #include <uaccess.h>
 
@@ -388,6 +389,10 @@ void proc_slot_recycled(int slot)
 {
 	if (slot < 0 || slot >= MAX_TASKS) return;
 	if (proc_tab[slot] != 0) proc_release(slot);
+
+	/* The screen is the one thing a task holds by pid alone, outside its
+	*  proc. See syscall_slot_recycled(). */
+	syscall_slot_recycled(slot);
 }
 
 /* ------------------------------------------------------------------ */
