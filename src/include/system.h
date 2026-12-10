@@ -207,6 +207,20 @@ extern void keyboard_install();
 *  with no character -- a modifier, a function key -- and delivering it would
 *  wake every waiter for nothing. */
 extern void kb_inject(unsigned char ch);
+
+/* The character a key produces under the modifiers held with it, for both
+*  keyboards: AltGr first, then Ctrl (A..Z become 1..26), then Shift. 'plain'
+*  and 'shifted' are the key's entries in the calling driver's own tables,
+*  'code' is the key in that driver's alphabet -- a set 1 scancode, or a HID
+*  usage ID when KB_USAGE is in flags -- and is only used to find the key in
+*  the AltGr table, which kb.c keeps for both. 0 for no character. See kb.c
+*  for why the order is what it is. */
+#define KB_SHIFT  0x01
+#define KB_CTRL   0x02
+#define KB_ALTGR  0x04
+#define KB_USAGE  0x08
+extern unsigned char kb_char(int flags, unsigned char code,
+                             unsigned char plain, unsigned char shifted);
 extern unsigned char getch();
 extern void kb_flush();
 

@@ -50,7 +50,8 @@ unsigned char kbdde_s[128] =
     0,	/* Page Down */
     0,	/* Insert Key */
     0,	/* Delete Key */
-    0,   0,   0,
+    0,   0,
+  '<',	/* 86 - the 102nd key, between left shift and Y */
     0,	/* F11 Key */
     0,	/* F12 Key */
     0,	/* All other keys are undefined */
@@ -91,16 +92,143 @@ unsigned char kbdde_b[128] =
     0,	/* Page Down */
     0,	/* Insert Key */
     0,	/* Delete Key */
-    0,   0,   0,
+    0,   0,
+  '>',	/* 86 - the 102nd key */
     0,	/* F11 Key */
     0,	/* F12 Key */
     0,	/* All other keys are undefined */
 };
 
+/* AltGr, the third layer of the German layout.
+*
+*  ONE TABLE FOR BOTH KEYBOARDS, and that is why it is not a third array of
+*  128 like the two above. The plain and shifted layers exist twice -- here,
+*  indexed by PS/2 scancode, and again in src/drivers/usb/usbhid.c, indexed by
+*  HID usage ID -- because each is a dense array in one keyboard's alphabet,
+*  and keeping the two copies in step is the long comment over there. The
+*  AltGr layer is ten keys out of a hundred; two more dense arrays would be
+*  mostly zeroes and one more pair to keep in step by hand. So each row here
+*  names its key in BOTH alphabets, the scancode and the usage of the same key
+*  side by side where a mismatch shows, and both drivers read this one table
+*  through kb_char(). There is no mirror, so there is nothing that can drift.
+*
+*  The characters are CP437 like everything else the keyboard delivers. The
+*  set is what a German key cap has printed on its lower right, minus the two
+*  that CP437 cannot spell: the euro sign (AltGr+E) and the superscript three
+*  (AltGr+3) -- 0xFD is a superscript two, but there is no three to go with it.
+*  Every key that is not in this table delivers nothing under AltGr. */
+typedef struct
+{
+	unsigned char scancode;   /* PS/2 set 1 make code, never E0-prefixed */
+	unsigned char usage;      /* USB HID keyboard page                   */
+	unsigned char ch;         /* CP437                                   */
+} kb_altgr_key;
+
+static const kb_altgr_key kb_altgr_keys[] =
+{
+	{ 0x10, 0x14, '@'  },     /* Q                                       */
+	{ 0x03, 0x1F, 0xFD },     /* 2, superscript two                      */
+	{ 0x08, 0x24, '{'  },     /* 7                                       */
+	{ 0x09, 0x25, '['  },     /* 8                                       */
+	{ 0x0A, 0x26, ']'  },     /* 9                                       */
+	{ 0x0B, 0x27, '}'  },     /* 0                                       */
+	{ 0x0C, 0x2D, '\\' },     /* sharp s                                 */
+	{ 0x1B, 0x30, '~'  },     /* +                                       */
+	{ 0x56, 0x64, '|'  },     /* the 102nd key, < and >                  */
+	{ 0x32, 0x10, 0xE6 }      /* M, micro sign                           */
+};
+
+#define KB_ALTGR_KEYS (sizeof(kb_altgr_keys) / sizeof(kb_altgr_keys[0]))
+
+/* What Ctrl+C turns into -- see kb_char() -- and what scan() answers with an
+*  abandoned line. */
+#define KB_CTRL_C 3
+
+/* The character one key press produces, for both keyboards.
+*
+*  Each driver looks the key up in its own two tables and hands both answers
+*  in, with the modifiers it saw and the key's code in its own alphabet
+*  (KB_USAGE in flags says which); this decides between them. It is one
+*  function rather than a rule each driver follows, because the ORDER of the
+*  decisions below is exactly what two copies get subtly different, and a
+*  Ctrl+AltGr+Q that depends on which bus the keyboard is on is the asymmetry
+*  usbhid.c's layout notes exist to prevent.
+*
+*  The order, and why:
+*
+*    - AltGr first. Under AltGr a key is its row in kb_altgr_keys[] or nothing
+*      at all, with Shift ignored (the German layout puts nothing CP437 has on
+*      Shift+AltGr) and Ctrl ignored as well. The second is a decision, not a
+*      tie broken at random: Windows builds AltGr out of Ctrl+Alt, and a
+*      virtual machine on a Windows host or a remote desktop may hand the
+*      guest a left Ctrl along with every AltGr. Letting Ctrl win would turn
+*      AltGr+Q into Ctrl+Q there and make '@' untypable.
+*    - Then Ctrl, which turns A..Z into the control codes 1..26 -- Ctrl+C is 3
+*      -- with or without Shift, and every other key into nothing. The letter
+*      comes from the UNSHIFTED layer, so it is the one on the key cap and
+*      QWERTZ is respected: Ctrl+Z is 26 on the key that says Z. Three of the
+*      codes are keys of their own as well: Ctrl+H is 8, Ctrl+I is 9 and
+*      Ctrl+J is 10, the bytes Backspace, Tab and Enter deliver, and nothing
+*      after this point can tell them apart. That is how a Unix terminal has
+*      always done it, and it is accepted here for the same reason: the slot
+*      holds a byte, not an event.
+*    - Then Shift, then neither: the two layers there always were.
+*
+*  Left Alt is not a modifier here at all and has no flag. A key pressed with
+*  it delivers what it delivers without it, as it always has. */
+unsigned char kb_char(int flags, unsigned char code,
+                      unsigned char plain, unsigned char shifted)
+{
+	unsigned int i;
+
+	if(flags & KB_ALTGR)
+	{
+		for(i = 0; i < KB_ALTGR_KEYS; i++)
+		{
+			if(code == ((flags & KB_USAGE) ? kb_altgr_keys[i].usage
+			                               : kb_altgr_keys[i].scancode))
+				return kb_altgr_keys[i].ch;
+		}
+		return 0;
+	}
+
+	if(flags & KB_CTRL)
+	{
+		if(plain >= 'a' && plain <= 'z')
+			return (unsigned char)(plain - 'a' + 1);
+		return 0;
+	}
+
+	if(flags & KB_SHIFT)
+		return shifted;
+
+	return plain;
+}
+
 
 volatile unsigned char last_key;
 volatile unsigned char special_key = EOS;
-int shift = 0;
+
+/* The modifiers that are held down right now, one bit per KEY rather than
+*  one per modifier.
+*
+*  This replaces a single 'shift' flag that either shift key's release
+*  cleared, so holding both and letting go of one dropped shift while a finger
+*  was still on it. With Ctrl and AltGr now meaning something that would have
+*  become three flags with the same flaw. A bit per key is what a USB keyboard
+*  reports anyway -- its modifier byte has left and right apart -- and the two
+*  keyboards should not disagree about a two-handed chord. kb_char() only asks
+*  "any shift", "any ctrl", "AltGr". */
+#define KB_HELD_LSHIFT 0x01
+#define KB_HELD_RSHIFT 0x02
+#define KB_HELD_LCTRL  0x04
+#define KB_HELD_RCTRL  0x08
+#define KB_HELD_ALTGR  0x10
+static unsigned char kb_held = 0;
+
+/* The prefix state of the scancode stream; see keyboard_handler(). */
+static int kb_e0 = 0;
+static int kb_pause_left = 0;
 
 /* The channel a task blocks on while it waits for a key.
 *
@@ -151,49 +279,157 @@ static void kb_irq_restore(unsigned long flags)
                           : : "r" (flags) : "memory", "cc");
 }
 
- void keyboard_handler(struct regs *r)
+/* IRQ1: one byte of scancode set 1 per interrupt.
+*
+*  A KEY IS NOT ALWAYS ONE BYTE, and this used to assume it was. The keys a
+*  PC/XT keyboard did not have -- right Ctrl, AltGr, the arrow block, keypad
+*  Enter and '/' -- arrive as 0xE0 followed by a code that the old keys
+*  already use: E0 1D is right Ctrl where 1D is left Ctrl, E0 38 is AltGr
+*  where 38 is left Alt, E0 35 is keypad '/' where 35 is the '-' key. Reading
+*  the second byte on its own, as before, made keypad '/' type '-'. So E0 is
+*  remembered and consumed by the very next byte, make OR break -- a release
+*  is prefixed exactly like the press, and a flag that only a press cleared
+*  would leave an arrow key's E0 hanging over the next key typed.
+*
+*  Of the E0 keys, these mean something here:
+*
+*    - E0 1D / E0 9D, right Ctrl, and E0 38 / E0 B8, AltGr, press and release.
+*      Left Ctrl (1D / 9D) is tracked the same way. Left Alt (38) is not:
+*      kb_char() has no use for it.
+*    - E0 1C, keypad Enter, which is '\n', and E0 35, keypad '/', which is '/'.
+*      The USB table in usbhid.c gives the same two keys the same two
+*      characters.
+*
+*  Everything else after an E0 delivers nothing, as the arrows, Home, Insert,
+*  the Windows keys and the rest always did. That includes E0 2A and E0 AA
+*  (and E0 36 / E0 B6 for the right shift), which are not keys at all: some
+*  keyboards wrap an arrow key in a fake shift press or release, so that the
+*  arrow means the same whatever Num Lock and the real shift are doing. Read
+*  without the prefix they are a shift press and a shift release, and the
+*  user's own shift would be dropped half way through a word. With it, they
+*  are unknown E0 keys like any other.
+*
+*  Pause is the one key with a prefix of its own: E1 1D 45 E1 9D C5, all on
+*  the press and nothing on the release. Read byte by byte that is a left Ctrl
+*  press, Num Lock and a left Ctrl release, which comes out even only because
+*  the release follows -- and would let go of a left Ctrl that is really held,
+*  if a keyboard ever sent the sequence with one down (a standard one sends
+*  Ctrl+Pause as Break, E0 46, instead). Rather than lean on that, each E1
+*  swallows the two bytes after it, which is what the sequence means.
+*
+*  special_key still gets every raw byte, prefixes included; getchs() hands
+*  out the scancode and that is all it ever did. */
+void keyboard_handler(struct regs *r)
 {
     unsigned char scancode;
-	
+    unsigned char code;
+    unsigned char bit;
+    unsigned char plain;
+    unsigned char shifted;
+    unsigned char ch;
+    int extended;
+    int flags;
+
     /* Read from the keyboard's data buffer */
     scancode = inportb(0x60);
-	special_key = scancode;
-    if (scancode == (42|0x80) || scancode == (54|0x80))
-    {
-      shift = 0;
-    }
-   else if (scancode == 42 || scancode == 54)
-   {
-      //then it was shift
-      shift = 1;
-   }
-    else if (scancode <= 127)
-    {
-      if (shift==1)
-      {
-         last_key = kbdde_b[scancode];
-      }
-      else
-      {
-         last_key = kbdde_s[scancode];
-      }
+    special_key = scancode;
 
-      /* A key is in the slot: wake whoever is waiting for one. This is
-      *  interrupt context, which is what task_wake() is built for -- it walks
-      *  the task table, stores states and returns. Nothing else may creep in
-      *  here: no printing, no drain, no switch.
-      *
-      *  Only when there really is a character. A scancode that maps to 0 -- a
-      *  modifier, a function key -- leaves last_key at EOS, so every waiter's
-      *  condition is still false and the wake would buy nothing but the walk
-      *  over the table. */
-      if (last_key != EOS)
-      {
-         task_wake(KB_WAIT_CHANNEL);
-      }
+    if(kb_pause_left > 0)
+    {
+        kb_pause_left--;
+        return;
     }
-	
 
+    if(scancode == 0xE1)
+    {
+        kb_pause_left = 2;
+        kb_e0 = 0;
+        return;
+    }
+
+    if(scancode == 0xE0)
+    {
+        kb_e0 = 1;
+        return;
+    }
+
+    extended = kb_e0;
+    kb_e0 = 0;
+    code = scancode & 0x7F;
+
+    /* The modifiers, on press and on release alike. The two shifts are only
+    *  shifts without the prefix -- see E0 2A above. */
+    bit = 0;
+    if(code == 0x1D)
+        bit = extended ? KB_HELD_RCTRL : KB_HELD_LCTRL;
+    else if(code == 0x38 && extended)
+        bit = KB_HELD_ALTGR;
+    else if(code == 0x2A && !extended)
+        bit = KB_HELD_LSHIFT;
+    else if(code == 0x36 && !extended)
+        bit = KB_HELD_RSHIFT;
+
+    if(bit != 0)
+    {
+        if(scancode & 0x80)
+            kb_held &= (unsigned char)~bit;
+        else
+            kb_held |= bit;
+        return;
+    }
+
+    /* Any other release: there is nothing to deliver for a key coming up. */
+    if(scancode & 0x80)
+        return;
+
+    if(extended)
+    {
+        /* Neither 0x1C nor 0x35 has a row in kb_altgr_keys[], so passing the
+        *  bare code on below cannot pick up an AltGr character meant for an
+        *  unprefixed key. Any other E0 code could -- E0 10 is a media key,
+        *  10 is Q -- which is why they stop here. */
+        if(code == 0x1C)
+            plain = '\n';
+        else if(code == 0x35)
+            plain = '/';
+        else
+            return;
+        shifted = plain;
+    }
+    else
+    {
+        plain = kbdde_s[code];
+        shifted = kbdde_b[code];
+    }
+
+    flags = 0;
+    if(kb_held & (KB_HELD_LSHIFT | KB_HELD_RSHIFT))
+        flags |= KB_SHIFT;
+    if(kb_held & (KB_HELD_LCTRL | KB_HELD_RCTRL))
+        flags |= KB_CTRL;
+    if(kb_held & KB_HELD_ALTGR)
+        flags |= KB_ALTGR;
+
+    ch = kb_char(flags, code, plain, shifted);
+
+    /* Only a real character goes into the slot. A key with none -- a
+    *  function key, an arrow, Ctrl+1 -- used to be stored as well, as the 0
+    *  its table entry holds, and 0 is EOS: pressing one of them while a
+    *  character was still unread quietly threw the character away. With
+    *  Ctrl and AltGr now pressed in the middle of typing, that would have
+    *  become a lost keystroke whenever a reader was a little slow, so the
+    *  slot is left alone instead -- which is what kb_inject() has always
+    *  done for the same 0.
+    *
+    *  And then wake whoever is waiting for one. This is interrupt context,
+    *  which is what task_wake() is built for -- it walks the task table,
+    *  stores states and returns. Nothing else may creep in here: no
+    *  printing, no drain, no switch. */
+    if(ch == EOS)
+        return;
+
+    last_key = ch;
+    task_wake(KB_WAIT_CHANNEL);
 }
 
 void keyboard_install()
@@ -554,6 +790,21 @@ int console_interrupted(void)
 *  bounded and the maximum copy length is thus known. */
 #define SCAN_BUFSZ 80
 
+/* The control codes, and the one that does something.
+*
+*  Since kb_char() turns Ctrl+A..Z into the bytes 1..26, the keyboard can now
+*  hand this every control code there is. Backspace (8) and Enter (10) are
+*  handled, and as kb_char() says, Ctrl+H and Ctrl+J are the same bytes and so
+*  do the same. Every other one is dropped by the "ky >= 32" test below, which
+*  was already there for Tab and Escape and is what keeps Ctrl+A and friends
+*  out of the line now: inserting them would put bytes into the command that
+*  the screen does not show.
+*
+*  The one new case is Ctrl+C, which abandons the line the way it does at a
+*  Unix shell: what was typed stays on the screen with ^C after it, and the
+*  caller gets an EMPTY line back. main() already answers an empty line with
+*  nothing but a fresh prompt, so there is no new case for it to learn.
+*  scan_h() below does the same, so a masked input can be backed out of too. */
 void scan(char* var)
   {
     unsigned char ky;
@@ -563,6 +814,13 @@ void scan(char* var)
     do
     {
       ky = getch();
+
+      if(ky == KB_CTRL_C)
+      {
+        printf("^C");
+        i = 0;
+        break;
+      }
 
       if(ky >= 32 && ky != 127)
       {
@@ -594,7 +852,7 @@ void scan(char* var)
   }
   
   /* Same restriction as for scan(): 'var' must hold at least SCAN_BUFSZ
-  *  bytes. */
+  *  bytes. Control codes as for scan(), Ctrl+C included. */
   void scan_h(char* var, int out)
   {
     unsigned char ky;
@@ -604,6 +862,13 @@ void scan(char* var)
     do
     {
       ky = getch();
+
+      if(ky == KB_CTRL_C)
+      {
+        printf("^C");
+        i = 0;
+        break;
+      }
 
       if(ky >= 32 && ky != 127)
       {

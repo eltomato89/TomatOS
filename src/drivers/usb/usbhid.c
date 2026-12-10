@@ -41,8 +41,6 @@
 *    - The LEDs. Setting Caps Lock's light is a SET_REPORT on the output
 *      report, and there is nothing to light it for: kb.c ignores Caps Lock
 *      entirely, so this driver ignores it too (see the layout notes).
-*    - AltGr. kb.c has no AltGr either, so the German layout here reaches the
-*      same characters the PS/2 keyboard reaches and no more; see below.
 *    - Hot plug. usb.c enumerates once at boot and has no port-change path, so
 *      a device plugged in later is not found. A device REMOVED, on the other
 *      hand, has to be survived, because this file is the only thing still
@@ -104,8 +102,10 @@
 #define HID_KBD_SLOT_FIRST  2
 #define HID_KBD_SLOT_LAST   7
 
-/* Modifier bits in byte 0. Left and right are separate, which is more than
-*  kb.c can tell apart and more than anything here needs. */
+/* Modifier bits in byte 0. Left and right are separate, and for once that
+*  matters: the right Alt is AltGr on a German keyboard and the left one is
+*  nothing at all, exactly as kb.c reads E0 38 and 38. Either Ctrl and either
+*  shift will do. */
 #define HID_MOD_LCTRL   0x01
 #define HID_MOD_LSHIFT  0x02
 #define HID_MOD_LALT    0x04
@@ -115,6 +115,8 @@
 #define HID_MOD_RALT    0x40
 #define HID_MOD_RGUI    0x80
 #define HID_MOD_SHIFT   (HID_MOD_LSHIFT | HID_MOD_RSHIFT)
+#define HID_MOD_CTRL    (HID_MOD_LCTRL | HID_MOD_RCTRL)
+#define HID_MOD_ALTGR   HID_MOD_RALT
 
 /* The first usage ID that names a real key. 0 is an empty slot and 1, 2 and 3
 *  are ErrorRollOver, POSTFail and ErrorUndefined -- error codes that live in
@@ -232,29 +234,32 @@
 *  pure data and is testable on the host without any hardware -- extract these
 *  four arrays and kb.c's two, walk the usage-to-scancode map, compare. It was.
 *
-*  Where the two tables deliberately disagree, and why:
+*  What is NOT in these two tables, and why:
 *
-*    - The '<' '>' '|' key next to the left shift (usage 0x64, scancode 0x56)
-*      is 0 here because it is 0 in kb.c. Parity wins over usefulness: a
-*      character that only one of the two keyboards can type is a worse bug
-*      than a key that does nothing on both.
-*    - AltGr is ignored, because kb.c ignores it. '@', '\', '{', '}', '[', ']'
-*      and '~' are therefore unreachable from either keyboard on this machine.
-*      Adding them here alone would be the same asymmetry.
+*    - AltGr and Ctrl. Both are decided by kb_char() in kb.c, which this
+*      driver hands the key's entries from the two tables below, its usage
+*      ID, and which modifier bits were set -- the very function the PS/2
+*      handler hands the same things in scancode terms. AltGr in particular is
+*      a table of its own there, ten rows that each name the key by scancode
+*      AND by usage, so it exists once and cannot drift from this file. The
+*      order of the decisions (AltGr, then Ctrl, then shift) lives there too,
+*      so the two keyboards cannot disagree about a chord either.
 *    - Caps Lock is ignored, because kb.c neither tracks it nor lights it.
-*    - Ctrl and Alt do not change the character, because they do not in kb.c.
-*      Ctrl+C is 'c' on both keyboards.
+*    - Left Alt does not change the character, because it does not in kb.c.
+*
+*  And where the content is an odd choice, made for parity:
+*
 *    - Shift+ß is 'ß' and not '?', and shift+´ is '`'. Both are what kb.c's
 *      table says, right or wrong; this file's job is to match it, not to
 *      correct it. Fixing them means fixing kbdde_b[] and this table together.
-*    - The keypad is where the correspondence genuinely runs out. Its '*', '-'
-*      and '+' have unprefixed scancodes and match. Its digits are 0 in kb.c
-*      (the scancodes are the ones the arrow keys share) and are 0 here. Its
-*      Enter and its '/' are E0-prefixed, and kb.c drops the E0 byte and then
-*      reads the second byte out of the ordinary table -- which turns keypad
-*      Enter into '\n' by luck and keypad '/' into '-' by accident. The luck is
-*      matched; the accident is not, and usage 0x54 is 0 rather than either a
-*      replicated bug or a '/' that only the USB keyboard could type.
+*    - The keypad is where the correspondence needs a second look. Its '*',
+*      '-' and '+' have unprefixed scancodes and match. Its digits are 0 in
+*      kb.c (the scancodes are the ones the arrow keys share) and are 0 here.
+*      Its Enter and its '/' are E0-prefixed, and kb.c recognises exactly
+*      those two E0 keys and gives them '\n' and '/', which is what usages
+*      0x58 and 0x54 give here. Until kb.c learned the prefix it dropped the
+*      E0 byte and typed '-' for keypad '/', and 0x54 was 0 here rather than a
+*      '/' only one of the two keyboards could type.
 *
 *  Everything from usage 0x68 upwards -- F13 and above, the international and
 *  media keys, and the modifiers at 0xE0..0xE7 -- is off the end of the table
@@ -301,12 +306,12 @@ static const unsigned char usbhid_de_plain[USBHID_USAGE_MAX] =
     /* 0x4C */ 0, 0, 0,                   /* Delete, End, PageDown          */
     /* 0x4F */ 0, 0, 0, 0,                /* Right, Left, Down, Up          */
     /* 0x53 */ 0,                         /* Num Lock                       */
-    /* 0x54 */ 0,                         /* keypad '/' -- see the note     */
+    /* 0x54 */ '/',                       /* keypad '/' -- see the note     */
     /* 0x55 */ '*',  '-',  '+',           /* keypad, as kb.c has them       */
     /* 0x58 */ '\n',                      /* keypad Enter                   */
     /* 0x59 */ 0, 0, 0, 0, 0, 0, 0, 0, 0, /* keypad 1..9, 0 in kb.c         */
     /* 0x62 */ 0, 0,                      /* keypad 0 and '.'               */
-    /* 0x64 */ 0,                         /* the '<' key -- 0 in kb.c       */
+    /* 0x64 */ '<',                       /* the 102nd key, scancode 0x56   */
     /* 0x65 */ 0, 0, 0                    /* Application, Power, keypad '=' */
 };
 
@@ -344,12 +349,12 @@ static const unsigned char usbhid_de_shift[USBHID_USAGE_MAX] =
     /* 0x4C */ 0, 0, 0,
     /* 0x4F */ 0, 0, 0, 0,
     /* 0x53 */ 0,
-    /* 0x54 */ 0,
+    /* 0x54 */ '/',
     /* 0x55 */ '*',  '-',  '+',
     /* 0x58 */ '\n',
     /* 0x59 */ 0, 0, 0, 0, 0, 0, 0, 0, 0,
     /* 0x62 */ 0, 0,
-    /* 0x64 */ 0,
+    /* 0x64 */ '>',
     /* 0x65 */ 0, 0, 0
 };
 
@@ -474,17 +479,28 @@ static int usbhid_put_uint(char *out, int at, int max, unsigned int value)
 
 /* The character a usage ID produces, given the modifier byte that came with
 *  it. 0 for every key that has none -- a function key, an arrow, a modifier
-*  that somehow reached a slot -- which is exactly what kb_inject() ignores, so
-*  the caller does not have to special case it. */
+*  that somehow reached a slot, Ctrl with anything but a letter -- which is
+*  exactly what kb_inject() ignores, so the caller does not have to special
+*  case it.
+*
+*  The modifier byte is turned into kb_char()'s flags and the decision is
+*  made there, for the reasons given above the tables. */
 static unsigned char usbhid_char(uint8_t usage, uint8_t modifiers)
 {
+    int flags;
+
     if(usage >= USBHID_USAGE_MAX)
         return 0;
 
+    flags = KB_USAGE;
     if((modifiers & HID_MOD_SHIFT) != 0)
-        return usbhid_de_shift[usage];
+        flags |= KB_SHIFT;
+    if((modifiers & HID_MOD_CTRL) != 0)
+        flags |= KB_CTRL;
+    if((modifiers & HID_MOD_ALTGR) != 0)
+        flags |= KB_ALTGR;
 
-    return usbhid_de_plain[usage];
+    return kb_char(flags, usage, usbhid_de_plain[usage], usbhid_de_shift[usage]);
 }
 
 /* Whether a usage ID appears in the six key slots of a report. This is the
