@@ -390,10 +390,10 @@ right rather than merely available: `exec.c` allocates a frame per page and
 zeroes everything past `p_filesz`, so it costs nothing on disk and arrives
 already cleared. QEMU gets 64 MB by default for this reason.
 
-#### Pixels, without a floating point unit
+#### Pixels, in integer arithmetic
 
-User programs are built with `-mgeneral-regs-only` and the kernel does not
-save FPU state, so everything here is integer arithmetic. The canvas is always
+This was written when user programs had no floating point at all, and it
+stays integer arithmetic because that is still the fast way per pixel. The canvas is always
 XRGB8888 whatever the screen is — one pixel format for every blending routine
 — and `gfx_blit()` is a plain copy on a 32-bit screen and converts row by row
 on a 15, 16 or 24 bit one. Blending does red and blue in one register and

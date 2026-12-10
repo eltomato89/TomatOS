@@ -19,9 +19,10 @@
 *  later in code that did nothing wrong.
 *
 *  The arithmetic is integer throughout. The kernel builds with
-*  -mgeneral-regs-only and never saves an FPU context on a task switch, so a
-*  single float in here would either fail to compile or, worse, quietly
-*  scramble another task's registers.
+*  -mgeneral-regs-only: the FPU and SSE registers belong to whichever program
+*  is running (the kernel saves them per task, but only at a task switch), so
+*  a single float in here would either fail to compile or, worse, quietly
+*  scramble a program's registers. The link step checks that none slipped in.
 */
 #include <system.h>
 #include <vga.h>

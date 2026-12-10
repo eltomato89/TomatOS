@@ -48,9 +48,9 @@
 *  order and to what happens at the edges. Coordinates outside the surface are
 *  clipped and drawn as far as they reach, never refused -- see the clipping
 *  note at hspan(). The arithmetic is integer throughout, because the kernel
-*  builds with -mgeneral-regs-only and never saves an FPU context on a task
-*  switch, so a single float in here would either fail to compile or quietly
-*  scramble another task's registers.
+*  builds with -mgeneral-regs-only: the FPU and SSE registers hold whatever
+*  program is running, saved only at a task switch, so a single float in here
+*  would either fail to compile or quietly scramble a program's registers.
 */
 #include <system.h>
 #include <fbcon.h>

@@ -5,9 +5,11 @@
 *  ------------------------------------------------------------------------
 *  Numbers without floating point
 *  ------------------------------------------------------------------------
-*  User code here is built -mgeneral-regs-only and the kernel does not save
-*  FPU state across task switches, so there is no double to compute with.
-*  That turns out to be an advantage: a calculator in binary floating point
+*  This was written when user code had no floating point at all -- built
+*  -mgeneral-regs-only, and the kernel did not save FPU state across task
+*  switches. Programs have SSE2 now, and the calculator still does not use
+*  it, because the constraint turned out to be an advantage: a calculator in
+*  binary floating point
 *  shows 0.1 + 0.2 as 0.30000000000000004 unless it is careful, and one in
 *  DECIMAL cannot. So a number is a decimal mantissa and a power of ten --
 *  m * 10^e, m a signed 64-bit integer -- and the arithmetic is the
@@ -23,8 +25,9 @@
 *
 *  Results keep fifteen significant digits and the display shows nine,
 *  rounded. 64-bit multiplication is an inline instruction sequence on
-*  i386, but 64-bit division is a call into libgcc that is not linked here,
-*  so every division goes through u64_divmod() in user/lib/lib.c.
+*  i386, but 64-bit division is a call into libgcc, which was not linked
+*  when this was written, so every division goes through u64_divmod() in
+*  user/lib/lib.c.
 *
 *  ------------------------------------------------------------------------
 *  What the keys do

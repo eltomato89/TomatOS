@@ -38,13 +38,15 @@
 /* Types                                                               */
 /* ------------------------------------------------------------------ */
 
-/* __SIZE_TYPE__ is what the compiler itself believes size_t to be, which on
-*  this 32-bit target is "unsigned int". Spelling it this way rather than
-*  hard coding "unsigned int" matters for one specific reason: GCC knows the
-*  prototypes of strlen(), memcpy() and the rest even under -fno-builtin, and
-*  warns when a declaration disagrees with them. Taking the type from the
-*  compiler means the declarations below cannot disagree. */
-typedef __SIZE_TYPE__ size_t;
+/* size_t comes from stddef.h, which takes it from the compiler -- see there
+*  for why that matters. It lives in one place because ported code includes
+*  <stddef.h> itself, and a type defined twice is an error in C89. The
+*  standard headers below declare the same functions this file documents,
+*  plus the ones ported code wanted; including them here means a program
+*  that includes lib.h has all of them. */
+#include "stddef.h"
+#include "string.h"
+#include "stdlib.h"
 
 /* Varargs. <stdarg.h> is off limits here: the kernel's copy
 *  (src/include/stdarg.h) is a DJGPP-era header that pulls in
@@ -109,10 +111,10 @@ int main(int argc, char **argv);
 *  entirely, so %-12s and %8u are the whole job.
 *
 *  What is deliberately NOT here: %o (nothing on this system speaks octal),
-*  %e %f %g (the programs are built -mgeneral-regs-only, so there is no
-*  floating point to print), %n (a security hole with no upside), the ' ',
-*  '+' and '#' flags, and any 64-bit conversion (a long long divide would
-*  drag in libgcc's __udivdi3, and we link -nostdlib).
+*  %e %f %g (programs have had floating point only since the kernel began
+*  saving the FPU per task, and nothing has needed to print a double yet),
+*  %n (a security hole with no upside), the ' ', '+' and '#' flags, and any
+*  64-bit conversion (u64_to_dec() below does that by hand).
 *
 *  AN UNSUPPORTED CONVERSION IS NOT IGNORED. The kernel's printf() has a
 *  default case that skips the character and consumes no argument, so one
@@ -214,11 +216,11 @@ int parse_int(const char *s, int *out);
 *  unless it is 0. Division by zero returns 0 with a remainder of 0.
 *
 *  WHY THIS EXISTS. On i386 GCC does not divide 64-bit integers inline: it
-*  calls __udivdi3 and __umoddi3 in libgcc, and these programs link with
-*  -nostdlib and no libgcc, so "a / b" on two unsigned long longs is an
-*  undefined symbol at link time. Multiplication, shifts and comparisons
-*  are inline and fine. Nothing needed a 64-bit division until the desktop's
-*  calculator, which keeps its numbers as 64-bit decimal mantissas.
+*  calls __udivdi3 and __umoddi3 in libgcc, and these programs used to link
+*  without libgcc, so "a / b" on two unsigned long longs was an undefined
+*  symbol at link time. They link libgcc now and "/" works; this stays for
+*  the desktop's calculator, which was written against it, and for anybody
+*  who wants the quotient and the remainder from one call.
 *
 *  Shift and subtract, one quotient bit per round: at most 64 rounds, which
 *  is nothing for a calculator and would be the wrong tool for anything in

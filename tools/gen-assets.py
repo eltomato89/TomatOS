@@ -6,8 +6,8 @@
 #
 #  The desktop draws anti-aliased text in a proportional typeface, icons with
 #  soft edges and gradients, a pointer with a shadow, and a wallpaper. A ring
-#  3 program here has no font file to open, no image decoder and no floating
-#  point (user code is built -mgeneral-regs-only), so every one of those
+#  3 program here has no font file to open and no image decoder (and had no
+#  floating point either when this was written), so every one of those
 #  arrives as initialised data: coverage bytes and premultiplied pixels in C
 #  arrays, linked into the program and loaded with it.
 #
