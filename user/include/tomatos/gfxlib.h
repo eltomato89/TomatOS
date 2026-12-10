@@ -610,4 +610,34 @@ extern int gfx_font_fit(const gfx_font *f, const char *utf8, int n,
 *  code that walks strings by character -- a text field's Backspace. */
 extern unsigned int gfx_utf8_next(const char **p);
 
+/* --- Faces and pictures from files (gfxload.c) ------------------------------
+*
+*  Since v0.9 the typefaces and the larger pictures are files on the volume
+*  (.TFN in /SHARE/FONTS, .BMP in /SHARE/IMAGES) rather than data compiled into
+*  every program that draws. These two are the only way to them, so that a
+*  program never names a compiled face or picture directly and does not
+*  care where one came from.
+*
+*  gfx_font_get() never fails: a face whose file is missing or broken is
+*  replaced by one compiled into libgfx, and the program draws on, in a
+*  plainer type. The first call for a face loads it; the face then stays
+*  for the life of the process. */
+#define GFX_FONT_UI          0     /* Inter 13: menus, window bodies        */
+#define GFX_FONT_UI_BOLD     1     /* Inter SemiBold 13: titles             */
+#define GFX_FONT_SMALL       2     /* Inter 11: status lines, captions      */
+#define GFX_FONT_LARGE       3     /* Inter SemiBold 22: headings           */
+#define GFX_FONT_BUTTON      4     /* Inter 24: the Calculator's keys       */
+#define GFX_FONT_OP          5     /* Inter Light 36: its operator keys     */
+#define GFX_FONT_DISPLAY     6     /* Inter Display Light 48: big numbers   */
+#define GFX_FONT_DISPLAY_S   7     /* Inter Display Light 30: when 48 is too wide */
+#define GFX_FONT_COUNT       8
+
+extern const gfx_font *gfx_font_get(int face);
+
+/* A picture from a BMP file, premultiplied like every gfx_image, or 0 when
+*  it is missing, too large or not a BMP this loader reads -- the caller
+*  then draws its own fallback. gfx_image_free() gives it back. */
+extern gfx_image *gfx_image_load(const char *path);
+extern void gfx_image_free(gfx_image *img);
+
 #endif

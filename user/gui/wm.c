@@ -800,8 +800,8 @@ static void paint_window(gfx_surface *c, int a, int active)
 		}
 		else if(!(d->flags & APPF_NO_TITLE))
 		{
-			tw = gfx_font_width(&font_ui_bold, app_title(a));
-			gfx_font_text_fit(c, &font_ui_bold,
+			tw = gfx_font_width(gfx_font_get(GFX_FONT_UI_BOLD), app_title(a));
+			gfx_font_text_fit(c, gfx_font_get(GFX_FONT_UI_BOLD),
 			                  bar.x + clampi((bar.w - tw) / 2,
 			                                 LIGHT_X0 + 3 * LIGHT_PITCH + 8,
 			                                 bar.w),

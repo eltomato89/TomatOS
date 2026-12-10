@@ -103,18 +103,18 @@ void menu_layout(void)
 	x += bar_w[MENU_TOMATO] + BAR_GAP;
 
 	bar_x[MENU_APP] = x;
-	bar_w[MENU_APP] = gfx_font_width(&font_ui_bold, front_name()) + 2 * BAR_PAD;
+	bar_w[MENU_APP] = gfx_font_width(gfx_font_get(GFX_FONT_UI_BOLD), front_name()) + 2 * BAR_PAD;
 	x += bar_w[MENU_APP] + BAR_GAP;
 
 	for(t = MENU_FILE; t <= MENU_HELP; t++)
 	{
 		bar_x[t] = x;
-		bar_w[t] = gfx_font_width(&font_ui, title_text(t)) + 2 * BAR_PAD;
+		bar_w[t] = gfx_font_width(gfx_font_get(GFX_FONT_UI), title_text(t)) + 2 * BAR_PAD;
 		x += bar_w[t] + BAR_GAP;
 	}
 
 	x = scr_w - 6;
-	bar_w[MENU_CLOCK] = gfx_font_width(&font_ui, desk_clock_text()) +
+	bar_w[MENU_CLOCK] = gfx_font_width(gfx_font_get(GFX_FONT_UI), desk_clock_text()) +
 	                    2 * BAR_PAD;
 	x -= bar_w[MENU_CLOCK];
 	bar_x[MENU_CLOCK] = x;
@@ -123,7 +123,7 @@ void menu_layout(void)
 	x -= bar_w[MENU_NET] + 2;
 	bar_x[MENU_NET] = x;
 
-	bar_w[MENU_INPUT] = gfx_font_width(&font_ui, "DE") + 2 * BAR_PAD;
+	bar_w[MENU_INPUT] = gfx_font_width(gfx_font_get(GFX_FONT_UI), "DE") + 2 * BAR_PAD;
 	x -= bar_w[MENU_INPUT] + 2;
 	bar_x[MENU_INPUT] = x;
 }
@@ -154,17 +154,17 @@ void menu_paint_bar(gfx_surface *c)
 		               MENUBAR_H - 4, 5, COL_BLACK, 32);
 
 	gfx_draw_mask(c, bar_x[MENU_TOMATO] + 11, 4, &mask_tomato, ink, 255);
-	gfx_font_text(c, &font_ui_bold, bar_x[MENU_APP] + BAR_PAD, base,
+	gfx_font_text(c, gfx_font_get(GFX_FONT_UI_BOLD), bar_x[MENU_APP] + BAR_PAD, base,
 	              front_name(), ink);
 	for(t = MENU_FILE; t <= MENU_HELP; t++)
-		gfx_font_text(c, &font_ui, bar_x[t] + BAR_PAD, base,
+		gfx_font_text(c, gfx_font_get(GFX_FONT_UI), bar_x[t] + BAR_PAD, base,
 		              title_text(t), ink);
 
-	gfx_font_text(c, &font_ui, bar_x[MENU_INPUT] + BAR_PAD, base, "DE", ink);
+	gfx_font_text(c, gfx_font_get(GFX_FONT_UI), bar_x[MENU_INPUT] + BAR_PAD, base, "DE", ink);
 	gfx_draw_mask(c, bar_x[MENU_NET] + BAR_PAD, 4,
 	              desk_net_state() == NET_UP ? &mask_net_up : &mask_net_down,
 	              ink, desk_net_state() == NET_NO_CARD ? 110 : 255);
-	gfx_font_text(c, &font_ui, bar_x[MENU_CLOCK] + BAR_PAD, base,
+	gfx_font_text(c, gfx_font_get(GFX_FONT_UI), bar_x[MENU_CLOCK] + BAR_PAD, base,
 	              desk_clock_text(), ink);
 }
 
@@ -355,8 +355,8 @@ static void open_title(int t)
 	for(i = 0; i < n_items; i++)
 	{
 		h += item_h(i);
-		lw = gfx_font_width((items[i].flags & MI_HEADER) ? &font_ui_bold :
-		                    &font_ui, items[i].label);
+		lw = gfx_font_width((items[i].flags & MI_HEADER) ? gfx_font_get(GFX_FONT_UI_BOLD) :
+		                    gfx_font_get(GFX_FONT_UI), items[i].label);
 		if(lw + MENU_TEXT_X + MENU_RIGHT_PAD > w)
 			w = lw + MENU_TEXT_X + MENU_RIGHT_PAD;
 	}
@@ -548,7 +548,7 @@ void menu_paint(gfx_surface *c)
 		if(flags & MI_CHECK)
 			gfx_draw_mask(c, panel.x + 8, iy + 6, &mask_check, ink, alpha);
 
-		gfx_font_text_a(c, (flags & MI_HEADER) ? &font_ui_bold : &font_ui,
+		gfx_font_text_a(c, (flags & MI_HEADER) ? gfx_font_get(GFX_FONT_UI_BOLD) : gfx_font_get(GFX_FONT_UI),
 		                panel.x + MENU_TEXT_X, iy + 15, items[i].label,
 		                ink, alpha);
 		iy += MENU_ITEM_H;

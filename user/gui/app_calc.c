@@ -829,11 +829,11 @@ void calc_paint(gfx_surface *c, const gfx_rect *b, int active)
 	else
 		format(st.shown, text, sizeof text);
 
-	f = &font_display;
+	f = gfx_font_get(GFX_FONT_DISPLAY);
 	w = gfx_font_width(f, text);
 	if(w > b->w - 2 * GAP - 6)
 	{
-		f = &font_display_s;
+		f = gfx_font_get(GFX_FONT_DISPLAY_S);
 		w = gfx_font_width(f, text);
 	}
 	gfx_font_text_fit(c, f, b->x + b->w - GAP - 6 - w, b->y + DISP_H - 22,
@@ -872,12 +872,12 @@ void calc_paint(gfx_surface *c, const gfx_rect *b, int active)
 			ch[0] = key_digit[k];
 			ch[1] = '\0';
 			label = ch;
-			f = &font_button;
+			f = gfx_font_get(GFX_FONT_BUTTON);
 		}
 		else
 		{
 			label = key_label(k);
-			f = (op || k == K_EQ) ? &font_op : &font_button;
+			f = (op || k == K_EQ) ? gfx_font_get(GFX_FONT_OP) : gfx_font_get(GFX_FONT_BUTTON);
 		}
 
 		/* Centred on the cap height, so that a digit and an operator sit

@@ -35,8 +35,7 @@
 #include <time.h>
 #include <tomatos/sys.h>
 #include <tomatos/gfxlib.h>
-#include <tomatos/gfxfonts.h>
-#include "assets.h"
+#include <tomatos/gfxassets.h>
 
 
 /* ------------------------------------------------------------------ */

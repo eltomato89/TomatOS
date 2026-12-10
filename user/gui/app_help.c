@@ -28,21 +28,21 @@ static int layout(gfx_surface *c, int x, int y, int w)
 	if(c)
 	{
 		gfx_draw_image(c, x, y, &img_tomato32, 255, 0);
-		gfx_font_text(c, &font_large, x + 44, y + 24, S(STR_WELCOME),
+		gfx_font_text(c, gfx_font_get(GFX_FONT_LARGE), x + 44, y + 24, S(STR_WELCOME),
 		              COL_TEXT);
 	}
 	y += 32 + 18;
 
-	y += text_wrap(c, &font_ui, x, y, w, S(STR_H_INTRO), COL_TEXT2, LINE);
+	y += text_wrap(c, gfx_font_get(GFX_FONT_UI), x, y, w, S(STR_H_INTRO), COL_TEXT2, LINE);
 
 	for(i = 0; i < N_SECTIONS; i++)
 	{
 		y += HEAD_GAP;
 		if(c)
-			gfx_font_text(c, &font_ui_bold, x, y + font_ui_bold.ascent,
+			gfx_font_text(c, gfx_font_get(GFX_FONT_UI_BOLD), x, y + gfx_font_get(GFX_FONT_UI_BOLD)->ascent,
 			              S(help_sections[i][0]), COL_TEXT);
 		y += LINE + 2;
-		y += text_wrap(c, &font_ui, x, y, w, S(help_sections[i][1]),
+		y += text_wrap(c, gfx_font_get(GFX_FONT_UI), x, y, w, S(help_sections[i][1]),
 		               COL_TEXT, LINE);
 	}
 

@@ -78,34 +78,34 @@ void activity_paint(gfx_surface *c, const gfx_rect *b, int active)
 	fmt_mem(a1, sizeof a1, (unsigned long long)used * 1024);
 	fmt_mem(a2, sizeof a2, (unsigned long long)si.mem_total_kib * 1024);
 	snprintf(buf, sizeof buf, S(STR_A_MEM_FMT), a1, a2);
-	gfx_font_text(c, &font_ui, b->x + LABEL_X, y, S(STR_A_MEMORY), COL_TEXT2);
-	gfx_font_text(c, &font_ui, vx, y, buf, COL_TEXT);
+	gfx_font_text(c, gfx_font_get(GFX_FONT_UI), b->x + LABEL_X, y, S(STR_A_MEMORY), COL_TEXT2);
+	gfx_font_text(c, gfx_font_get(GFX_FONT_UI), vx, y, buf, COL_TEXT);
 	bar(c, vx, y + 7, vw, used, si.mem_total_kib, 0x34C759);
 	y += ROW + 10;
 
 	fmt_mem(a1, sizeof a1, si.heap_used);
 	fmt_mem(a2, sizeof a2, si.heap_total);
 	snprintf(buf, sizeof buf, S(STR_A_MEM_FMT), a1, a2);
-	gfx_font_text(c, &font_ui, b->x + LABEL_X, y, S(STR_A_HEAP), COL_TEXT2);
-	gfx_font_text(c, &font_ui, vx, y, buf, COL_TEXT);
+	gfx_font_text(c, gfx_font_get(GFX_FONT_UI), b->x + LABEL_X, y, S(STR_A_HEAP), COL_TEXT2);
+	gfx_font_text(c, gfx_font_get(GFX_FONT_UI), vx, y, buf, COL_TEXT);
 	bar(c, vx, y + 7, vw, si.heap_used, si.heap_total, COL_ACCENT);
 	y += ROW + 10;
 
 	snprintf(buf, sizeof buf, S(STR_A_TASKS_FMT), (unsigned long)si.tasks,
 	         (unsigned long)si.tasks_blocked);
-	gfx_font_text(c, &font_ui, b->x + LABEL_X, y, S(STR_A_TASKS), COL_TEXT2);
-	gfx_font_text(c, &font_ui, vx, y, buf, COL_TEXT);
+	gfx_font_text(c, gfx_font_get(GFX_FONT_UI), b->x + LABEL_X, y, S(STR_A_TASKS), COL_TEXT2);
+	gfx_font_text(c, gfx_font_get(GFX_FONT_UI), vx, y, buf, COL_TEXT);
 	y += ROW;
 
 	fmt_duration(buf, sizeof buf, si.uptime_ms / 1000);
-	gfx_font_text(c, &font_ui, b->x + LABEL_X, y, S(STR_A_UPTIME), COL_TEXT2);
-	gfx_font_text(c, &font_ui, vx, y, buf, COL_TEXT);
+	gfx_font_text(c, gfx_font_get(GFX_FONT_UI), b->x + LABEL_X, y, S(STR_A_UPTIME), COL_TEXT2);
+	gfx_font_text(c, gfx_font_get(GFX_FONT_UI), vx, y, buf, COL_TEXT);
 	y += ROW;
 
 	snprintf(buf, sizeof buf, "%lu", (unsigned long)si.syscalls);
-	gfx_font_text(c, &font_ui, b->x + LABEL_X, y, S(STR_A_SYSCALLS),
+	gfx_font_text(c, gfx_font_get(GFX_FONT_UI), b->x + LABEL_X, y, S(STR_A_SYSCALLS),
 	              COL_TEXT2);
-	gfx_font_text(c, &font_ui, vx, y, buf, COL_TEXT);
+	gfx_font_text(c, gfx_font_get(GFX_FONT_UI), vx, y, buf, COL_TEXT);
 	y += ROW;
 
 	gfx_fill_rect_a(c, b->x + LABEL_X, y - 8, b->w - 2 * LABEL_X, 1,
@@ -114,21 +114,21 @@ void activity_paint(gfx_surface *c, const gfx_rect *b, int active)
 
 	fmt_size(a1, sizeof a1, gui_min_bytes == ~0ul ? 0 : gui_min_bytes);
 	snprintf(buf, sizeof buf, S(STR_A_FRAMES_FMT), gui_frames, a1);
-	gfx_font_text(c, &font_ui, b->x + LABEL_X, y, S(STR_A_FRAMES), COL_TEXT2);
-	gfx_font_text_fit(c, &font_ui, vx, y, buf, vw, COL_TEXT);
+	gfx_font_text(c, gfx_font_get(GFX_FONT_UI), b->x + LABEL_X, y, S(STR_A_FRAMES), COL_TEXT2);
+	gfx_font_text_fit(c, gfx_font_get(GFX_FONT_UI), vx, y, buf, vw, COL_TEXT);
 	y += ROW;
 
 	ms_text(a1, sizeof a1, gui_bench_blit_us);
 	ms_text(a2, sizeof a2, gui_bench_paint_us);
 	snprintf(buf, sizeof buf, S(STR_A_BENCH_FMT), a1, a2);
-	gfx_font_text(c, &font_ui, b->x + LABEL_X, y, S(STR_A_BENCH), COL_TEXT2);
-	gfx_font_text_fit(c, &font_ui, vx, y, buf, vw, COL_TEXT);
+	gfx_font_text(c, gfx_font_get(GFX_FONT_UI), b->x + LABEL_X, y, S(STR_A_BENCH), COL_TEXT2);
+	gfx_font_text_fit(c, gfx_font_get(GFX_FONT_UI), vx, y, buf, vw, COL_TEXT);
 	y += ROW;
 
 	snprintf(buf, sizeof buf, "%d, %d", ptr_x, ptr_y);
-	gfx_font_text(c, &font_ui, b->x + LABEL_X, y, S(STR_A_POINTER),
+	gfx_font_text(c, gfx_font_get(GFX_FONT_UI), b->x + LABEL_X, y, S(STR_A_POINTER),
 	              COL_TEXT2);
-	x = vx + gfx_font_text(c, &font_ui, vx, y, buf, COL_TEXT) + 14;
+	x = vx + gfx_font_text(c, gfx_font_get(GFX_FONT_UI), vx, y, buf, COL_TEXT) + 14;
 	for(i = 0; i < 3; i++)
 	{
 		static const char *const lrm[3] = { "L", "R", "M" };
@@ -136,7 +136,7 @@ void activity_paint(gfx_surface *c, const gfx_rect *b, int active)
 
 		gfx_fill_rrect(c, x + i * 26, y - 13, 22, 18, 5,
 		               on ? COL_ACCENT : COL_BLACK, on ? 255 : 18);
-		text_centre(c, &font_small, x + i * 26 + 11, y, lrm[i],
+		text_centre(c, gfx_font_get(GFX_FONT_SMALL), x + i * 26 + 11, y, lrm[i],
 		            on ? COL_WHITE : COL_TEXT2);
 	}
 }

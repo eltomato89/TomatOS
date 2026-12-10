@@ -114,7 +114,7 @@ static void set_tip(int i)
 	if(i < 0)
 		return;
 
-	w = gfx_font_width(&font_ui, name_of(i)) + 20;
+	w = gfx_font_width(gfx_font_get(GFX_FONT_UI), name_of(i)) + 20;
 	tip.x = clampi(icon_x[i] + DOCK_ICON / 2 - w / 2, 4, scr_w - w - 4);
 	tip.y = dock.y - TIP_GAP - TIP_H;
 	tip.w = w;
@@ -209,6 +209,6 @@ void dock_paint_tip(gfx_surface *c)
 	gfx_shadow(c, tip.x, tip.y, tip.w, tip.h, 6, 8, 3, 45);
 	gfx_fill_rrect(c, tip.x, tip.y, tip.w, tip.h, 6, COL_MENU_BG, 255);
 	gfx_stroke_rrect(c, tip.x, tip.y, tip.w, tip.h, 6, COL_BLACK, 30);
-	gfx_font_text(c, &font_ui, tip.x + 10, tip.y + 16, name_of(hover),
+	gfx_font_text(c, gfx_font_get(GFX_FONT_UI), tip.x + 10, tip.y + 16, name_of(hover),
 	              COL_TEXT);
 }

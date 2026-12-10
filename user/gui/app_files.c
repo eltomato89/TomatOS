@@ -402,7 +402,7 @@ void files_paint_bar(gfx_surface *c, const gfx_rect *bar, int active)
 		              i ? &mask_forward : &mask_back, ink, on ? 230 : 70);
 	}
 
-	gfx_font_text_fit(c, &font_ui_bold, bar->x + TITLE_X, cy + 5,
+	gfx_font_text_fit(c, gfx_font_get(GFX_FONT_UI_BOLD), bar->x + TITLE_X, cy + 5,
 	                  folder_title(), bar->w - TITLE_X - 16, ink);
 }
 
@@ -422,7 +422,7 @@ static void paint_sidebar(gfx_surface *c, const gfx_rect *b, int active)
 	gfx_fill_rect_a(c, b->x + SIDEBAR_W - 1, b->y, 1, b->h - STATUS_H,
 	                COL_BLACK, 22);
 
-	gfx_font_text(c, &font_small, b->x + 14, y + 11, S(STR_F_LOCATIONS),
+	gfx_font_text(c, gfx_font_get(GFX_FONT_SMALL), b->x + 14, y + 11, S(STR_F_LOCATIONS),
 	              COL_TEXT3);
 	y += 20;
 
@@ -441,7 +441,7 @@ static void paint_sidebar(gfx_surface *c, const gfx_rect *b, int active)
 			               active ? 26 : 16);
 		gfx_draw_image(c, b->x + 16, y + 5,
 		               i < 0 ? &img_disk16 : &img_folder16, 255, 0);
-		gfx_font_text_fit(c, &font_ui, b->x + 40, y + 17,
+		gfx_font_text_fit(c, gfx_font_get(GFX_FONT_UI), b->x + 40, y + 17,
 		                  i < 0 ? label : places[i].name,
 		                  SIDEBAR_W - 52, COL_TEXT);
 		y += 28;
@@ -473,11 +473,11 @@ static void paint_list(gfx_surface *c, const gfx_rect *b, int active)
 	/* The column headings. */
 	if(clip_hits(c, l.x, b->y, l.w, HEAD_H))
 	{
-		gfx_font_text(c, &font_small, l.x + 34, b->y + 18, S(STR_F_NAME),
+		gfx_font_text(c, gfx_font_get(GFX_FONT_SMALL), l.x + 34, b->y + 18, S(STR_F_NAME),
 		              COL_TEXT2);
-		text_right(c, &font_small, size_r, b->y + 18, S(STR_F_SIZE),
+		text_right(c, gfx_font_get(GFX_FONT_SMALL), size_r, b->y + 18, S(STR_F_SIZE),
 		           COL_TEXT2);
-		gfx_font_text(c, &font_small, kind_x, b->y + 18, S(STR_F_KIND),
+		gfx_font_text(c, gfx_font_get(GFX_FONT_SMALL), kind_x, b->y + 18, S(STR_F_KIND),
 		              COL_TEXT2);
 		gfx_fill_rect_a(c, l.x, b->y + HEAD_H - 1, l.w, 1, COL_BLACK, 22);
 		gfx_fill_rect_a(c, size_r + 10, b->y + 6, 1, HEAD_H - 12,
@@ -491,7 +491,7 @@ static void paint_list(gfx_surface *c, const gfx_rect *b, int active)
 
 	if(n_ents == 0)
 	{
-		text_centre(c, &font_ui, l.x + l.w / 2, l.y + l.h / 2,
+		text_centre(c, gfx_font_get(GFX_FONT_UI), l.x + l.w / 2, l.y + l.h / 2,
 		            S(read_error ? STR_F_UNREADABLE : STR_F_EMPTY),
 		            COL_TEXT3);
 	}
@@ -521,14 +521,14 @@ static void paint_list(gfx_surface *c, const gfx_rect *b, int active)
 		}
 
 		gfx_draw_image(c, l.x + 12, y + 4, icon_of(e), 255, 0);
-		gfx_font_text_fit(c, &font_ui, l.x + 34, y + 16, e->name, name_w,
+		gfx_font_text_fit(c, gfx_font_get(GFX_FONT_UI), l.x + 34, y + 16, e->name, name_w,
 		                  ink);
 		if(e->dir || e->size == SIZE_UNKNOWN)
 			strlcpy(size, "--", sizeof size);
 		else
 			fmt_size(size, sizeof size, e->size);
-		text_right(c, &font_ui, size_r, y + 16, size, ink2);
-		gfx_font_text_fit(c, &font_ui, kind_x, y + 16, kind_of(e),
+		text_right(c, gfx_font_get(GFX_FONT_UI), size_r, y + 16, size, ink2);
+		gfx_font_text_fit(c, gfx_font_get(GFX_FONT_UI), kind_x, y + 16, kind_of(e),
 		                  l.x + l.w - kind_x - 16, ink2);
 	}
 
@@ -559,7 +559,7 @@ void files_paint(gfx_surface *c, const gfx_rect *b, int active)
 			snprintf(text, sizeof text, S(STR_F_ITEM), free_text);
 		else
 			snprintf(text, sizeof text, S(STR_F_ITEMS), n_ents, free_text);
-		text_centre(c, &font_small, b->x + b->w / 2, sy + 17, text,
+		text_centre(c, gfx_font_get(GFX_FONT_SMALL), b->x + b->w / 2, sy + 17, text,
 		            COL_TEXT2);
 	}
 }

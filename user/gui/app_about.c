@@ -86,8 +86,8 @@ void about_open(void)
 static void row(gfx_surface *c, const gfx_rect *b, int y, int label,
                 const char *value)
 {
-	text_right(c, &font_small, b->x + LABEL_R, y, S(label), COL_TEXT);
-	gfx_font_text_fit(c, &font_small, b->x + VALUE_X, y, value,
+	text_right(c, gfx_font_get(GFX_FONT_SMALL), b->x + LABEL_R, y, S(label), COL_TEXT);
+	gfx_font_text_fit(c, gfx_font_get(GFX_FONT_SMALL), b->x + VALUE_X, y, value,
 	                  b->w - VALUE_X - 16, COL_TEXT2);
 }
 
@@ -104,11 +104,11 @@ void about_paint(gfx_surface *c, const gfx_rect *b, int active)
 	gfx_draw_image(c, cx - img_tomato96.w / 2, b->y + 22, &img_tomato96,
 	               255, 0);
 	y = b->y + 22 + 96 + 30;
-	text_centre(c, &font_large, cx, y, "TomatOS", COL_TEXT);
+	text_centre(c, gfx_font_get(GFX_FONT_LARGE), cx, y, "TomatOS", COL_TEXT);
 	y += 22;
-	text_centre(c, &font_ui, cx, y, version, COL_TEXT2);
+	text_centre(c, gfx_font_get(GFX_FONT_UI), cx, y, version, COL_TEXT2);
 	y += 22;
-	y += text_wrap(c, &font_small, b->x + 30, y - 11, b->w - 60,
+	y += text_wrap(c, gfx_font_get(GFX_FONT_SMALL), b->x + 30, y - 11, b->w - 60,
 	               S(STR_AB_TAGLINE), COL_TEXT2, 15) + 18;
 
 	if(desk_net_state() == NET_UP)

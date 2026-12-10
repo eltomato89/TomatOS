@@ -26,7 +26,8 @@
 #                               Latin-1 index, and the gfx_font itself
 #    user/include/tomatos/gfxfonts.h
 #                               the extern declarations for those faces
-#    user/gui/assets.c, .h      pointer, icons, masks and the wallpaper
+#    user/lib/gfxassets.c       pointer, icons, masks and the wallpaper, in
+#    user/include/tomatos/gfxassets.h   libgfx for the desktop and its programs
 #
 #  and, with --preview DIR, PNGs of all of it, for looking at before
 #  committing.
@@ -865,16 +866,16 @@ class Assets:
     def write(self, c_path, h_path):
         with open(h_path, "w") as f:
             f.write(HEADER)
-            f.write("/* The desktop's pictures. Images are premultiplied "
+            f.write("/* The pictures the desktop and its programs share (libgfx). Images are premultiplied "
                     "0xAARRGGBB; alpha maps are\n*  8-bit coverage, tinted "
                     "when drawn. */\n")
-            f.write("#ifndef __GUI_ASSETS_H\n#define __GUI_ASSETS_H\n\n")
+            f.write("#ifndef TOMATOS_GFXASSETS_H\n#define TOMATOS_GFXASSETS_H\n\n")
             f.write('#include <tomatos/gfxlib.h>\n\n')
             f.write("\n".join(self.h))
             f.write("\n\n#endif\n")
         with open(c_path, "w") as f:
             f.write(HEADER)
-            f.write('#include <tomatos/gfxlib.h>\n#include "assets.h"\n\n')
+            f.write('#include <tomatos/gfxlib.h>\n#include <tomatos/gfxassets.h>\n\n')
             f.write("\n".join(self.c))
 
 
@@ -1017,9 +1018,9 @@ def main():
     a.define("WALLPAPER_H", WP_H, "")
     shown.append(("wallpaper", wp.convert("RGBA")))
 
-    gui = os.path.join(REPO, "user", "gui")
-    a.write(os.path.join(gui, "assets.c"), os.path.join(gui, "assets.h"))
-    print("  IMG     user/gui/assets.c  (%d bytes of pictures)" % a.bytes)
+    a.write(os.path.join(REPO, "user", "lib", "gfxassets.c"),
+            os.path.join(REPO, "user", "include", "tomatos", "gfxassets.h"))
+    print("  IMG     user/lib/gfxassets.c  (%d bytes of pictures)" % a.bytes)
     print("  total   about %d KiB of initialised data" %
           ((total + a.bytes) // 1024))
 
