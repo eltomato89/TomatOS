@@ -28,7 +28,7 @@
 
 struct dirent
 {
-	ino_t         d_ino;     /* nonzero; unique within a directory listing */
+	ino_t         d_ino;     /* nonzero; 16 bits, so only a hint (st_ino) */
 	unsigned char d_type;    /* DT_DIR, DT_REG, or DT_UNKNOWN              */
 	char          d_name[__TOMATOS_NAME_MAX + 1];
 };

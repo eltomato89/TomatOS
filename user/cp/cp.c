@@ -334,7 +334,11 @@ static int copy_one(const char *src, const char *dst)
 	if(stat(dst, &d_st) == 0)
 	{
 		fflush(stdout);
-		if(d_st.st_dev == s_st.st_dev && d_st.st_ino == s_st.st_ino)
+		/* st_ino is 16 bits here and only a hint (see __tomatos_ino() in
+		*  libtomatos), so the size and the time have to agree as well
+		*  before two names are called one file. */
+		if(d_st.st_dev == s_st.st_dev && d_st.st_ino == s_st.st_ino &&
+		   d_st.st_size == s_st.st_size && d_st.st_mtime == s_st.st_mtime)
 		{
 			fiprintf(stderr, "cp: %s and %s are the same file.\n", src, dst);
 			fiprintf(stderr, "    Nothing was copied and nothing was touched.\n");

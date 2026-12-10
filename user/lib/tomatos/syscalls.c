@@ -48,17 +48,17 @@ int __tomatos_fail(int err)
 /* newlib's struct stat is older than large files and wide inode numbers:
 *  st_ino is 16 bits, st_dev and st_nlink too, st_size a 32-bit off_t. The
 *  kernel answers in fixed 32- and 64-bit fields (tos_stat), and this is
-*  where the two meet. A truncated inode number is harmless -- it is only
-*  ever compared for equality within one directory, and FAT has nothing
-*  better to offer anyway -- but a truncated size would make a 3 GB file
-*  look like a small one, so that is EOVERFLOW, as POSIX says. */
+*  where the two meet. The inode number is folded into 16 bits
+*  (__tomatos_ino() says how and what that costs), but a truncated size
+*  would make a 3 GB file look like a small one, so that is EOVERFLOW, as
+*  POSIX says. */
 int __tomatos_stat_from(struct stat *st, const tos_stat *t)
 {
 	if(t->size > LONG_MAX) return __tomatos_fail(EOVERFLOW);
 
 	memset(st, 0, sizeof *st);
 	st->st_dev     = (dev_t)t->dev;
-	st->st_ino     = (ino_t)t->ino;
+	st->st_ino     = (ino_t)__tomatos_ino(t->ino);
 	st->st_mode    = (mode_t)t->mode;
 	st->st_nlink   = (nlink_t)t->nlink;
 	st->st_uid     = (uid_t)t->uid;

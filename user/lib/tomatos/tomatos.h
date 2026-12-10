@@ -52,6 +52,22 @@ static inline int __tomatos_ret(int r)
 *  rather than by the kernel. */
 int __tomatos_fail(int err);
 
+/* newlib's ino_t is 16 bits; the kernel's inode numbers are 32, a
+*  directory entry's sector times 16 plus its slot (src/fs/fat.c). Cut to
+*  16 bits, entries 4096 sectors apart would share a number by construction
+*  and the first entry of every 4096th sector would be 0, which a directory
+*  entry must never be. Folded instead, the high half into the low, with 0
+*  moved to 0xFFFF. Two entries can still share a number -- 16 bits cannot
+*  name every entry of a large volume -- so a number is a hint, and a
+*  program that must know whether two names are one file compares more than
+*  st_ino. */
+static inline unsigned int __tomatos_ino(uint32_t ino)
+{
+	uint32_t f = (ino ^ (ino >> 16)) & 0xFFFFu;
+
+	return f != 0 ? f : 0xFFFFu;
+}
+
 /* The kernel's stat record into newlib's struct stat, field by field. -1
 *  with EOVERFLOW for a size newlib's 32-bit off_t cannot hold. */
 struct stat;

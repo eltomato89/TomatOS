@@ -114,7 +114,7 @@ struct dirent *readdir(DIR *dir)
 	}
 	dir->pos += rec->reclen;
 
-	dir->entry.d_ino  = (ino_t)rec->ino;
+	dir->entry.d_ino  = (ino_t)__tomatos_ino(rec->ino);
 	dir->entry.d_type = rec->type;
 	memcpy(dir->entry.d_name, rec->name, rec->namelen);
 	dir->entry.d_name[rec->namelen] = '\0';
