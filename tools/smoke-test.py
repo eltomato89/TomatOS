@@ -909,6 +909,17 @@ def main():
     sockdir = tempfile.mkdtemp(prefix="tomatos-smoke-")
     monitor_path = os.path.join(sockdir, "mon")
 
+    # QEMU boots a COPY of the image, in the same private directory. The
+    # steps write to the disk -- fstest leaves its directory, fetch -o its
+    # page -- and the image named on the command line is the one CI uploads
+    # and publishes as the release: the bytes that were built, which this
+    # test is here to vouch for, not those bytes plus a test run's leftovers.
+    # A second run on the same build would also find the first run's files
+    # and fail where it should pass. The after_exit checks read the copy,
+    # which is the disk the guest wrote.
+    boot_image = os.path.join(sockdir, "boot.img")
+    shutil.copyfile(args.image, boot_image)
+
     # The first nine arguments are, deliberately and exactly, the ones the
     # owner boots this image with in UTM on a Mac (the README's UTM section
     # has the same list). A smoke test that passed under a
@@ -941,7 +952,7 @@ def main():
         args.qemu,
         "-machine", "pc",
         "-accel", "tcg",
-        "-drive", "file=%s,format=raw,index=0,media=disk" % os.path.abspath(args.image),
+        "-drive", "file=%s,format=raw,index=0,media=disk" % boot_image,
         "-m", "64",
         "-vga", "std",
         "-global", "VGA.xres=%d" % WANTED_MODE[0],
@@ -1228,7 +1239,7 @@ def main():
                 qemu.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 fail("QEMU did not quit when asked", read_log(log_path))
-            context.image = args.image
+            context.image = boot_image
             for module in step_files:
                 if hasattr(module, "after_exit"):
                     module.after_exit(context)
