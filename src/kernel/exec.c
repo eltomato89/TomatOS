@@ -47,8 +47,9 @@
 *
 *    - a module is already in RAM, inside the direct mapping, so a read is a
 *      memcpy() from base + offset and costs nothing extra;
-*    - a file is read with fat_read() at that same offset, one page at a
-*      time, straight into the frame that page will be mapped from.
+*    - a file is read through an open FAT node at that same offset, one
+*      page at a time, straight into the frame that page will be mapped
+*      from.
 *
 *  The alternative - read the whole file into a heap buffer and run the
 *  existing module loader over it - would have been shorter still, but it
@@ -63,9 +64,13 @@
 *  of the same size would - in pmm_alloc_frame(), with "out of physical
 *  memory while loading a segment".
 *
-*  The price is one fat_read() per page instead of one memcpy() per segment.
-*  For a loader that runs once per program start this is the cheaper of the
-*  two prices.
+*  The price is one read per page instead of one memcpy() per segment. For a
+*  loader that runs once per program start this is the cheaper of the two
+*  prices - as long as a read does not start from the front of the file. A
+*  read by path would: it looks the name up again and walks the cluster
+*  chain from its first cluster to the page, so a program of n pages cost
+*  n * n / 2 FAT lookups to load. The node keeps its place in the chain
+*  between two reads, and the next page is one lookup further on.
 *
 *  A program also has to be told what it was started with, and that argument
 *  vector is built on the USER STACK, in the page the task manager already
@@ -249,7 +254,7 @@ typedef struct
 *          file. Only the first "hdr" bytes of the image may be reached
 *          through it, which for a module happens to be all of them.
 *    path  is the file the rest is read from, or 0 when base covers
-*          everything.
+*          everything; node is that file, open while the image is.
 *    noun  is what an error message calls the thing, "module" or "file". */
 typedef struct
 {
@@ -257,6 +262,7 @@ typedef struct
 	uint32_t    base;		/* virtual address of image byte 0   */
 	uint32_t    hdr;		/* bytes base really covers          */
 	const char *path;		/* file path, 0 for a module         */
+	fat_node   *node;		/* the open file, 0 for a module     */
 	const char *noun;
 } exec_image;
 
@@ -770,7 +776,7 @@ static int image_read(const exec_image *img, uint32_t off, uint32_t len,
 		return 0;
 	}
 
-	got = fat_read(img->path, off, len, dest);
+	got = fat_node_read(img->node, off, len, dest);
 	if (got < 0 || (uint32_t)got != len) return -1;
 
 	return 0;
@@ -1148,8 +1154,8 @@ static int load_image(addrspace_t space, const exec_image *img,
 
 /* --- Opening a file as an image ------------------------------------------- */
 
-/* Prepares img so that the loader can work on the file at path: the size
-*  comes from the directory entry, and the ELF header together with the
+/* Prepares img so that the loader can work on the file at path: the file is
+*  opened, its size comes from the open node, and the ELF header with the
 *  program header table is copied into the heap, because those are the only
 *  bytes the loader dereferences instead of reading.
 *
@@ -1158,31 +1164,28 @@ static int load_image(addrspace_t space, const exec_image *img,
 *  been established yet, so nothing is allocated on the strength of e_phoff
 *  before check_header() has passed over it.
 *
-*  On success the caller owns img->base and releases it with image_close();
-*  on failure nothing is left allocated and last_error says why. */
-static int image_open_file(exec_image *img, const char *path)
+*  The file is OPEN from here to image_close(), which is what lets the pages
+*  be read in one pass along the chain (see the top of this file), and it
+*  means a program cannot be deleted or replaced while it is being loaded:
+*  the FAT driver refuses with EBUSY. Not while it RUNS - the loader is done
+*  with the file before the program's first instruction.
+*
+*  On success the caller owns img->base and img->node and releases both with
+*  image_close(); on failure nothing is left open or allocated and
+*  last_error says why. This half has the node already, and image_open_file()
+*  below opens it and gives it back when this half fails. */
+static int image_open_file_node(exec_image *img)
 {
 	elf32_ehdr *eh;
 	uint32_t    hdr;
 	char       *buf;
 
-	img->size = 0;
-	img->base = 0;
-	img->hdr  = 0;
-	img->path = path;
-	img->noun = "file";
-
-	if (!fat_mounted())
+	if (fat_node_is_dir(img->node))
 	{
-		exec_set_error("no filesystem mounted");
+		exec_set_error("is a directory, not a program");
 		return -1;
 	}
-
-	if (fat_size(path, &img->size) != 0)
-	{
-		exec_set_error_2("no such file: ", fat_last_error());
-		return -1;
-	}
+	img->size = fat_node_size(img->node);
 
 	buf = (char *)malloc(sizeof(elf32_ehdr));
 	if (buf == 0)
@@ -1262,12 +1265,46 @@ static int image_open_file(exec_image *img, const char *path)
 	return 0;
 }
 
+static int image_open_file(exec_image *img, const char *path)
+{
+	img->size = 0;
+	img->base = 0;
+	img->hdr  = 0;
+	img->path = path;
+	img->node = 0;
+	img->noun = "file";
+
+	if (!fat_mounted())
+	{
+		exec_set_error("no filesystem mounted");
+		return -1;
+	}
+
+	if (fat_open_node(path, 0, &img->node) != 0)
+	{
+		img->node = 0;
+		exec_set_error_2("no such file: ", fat_last_error());
+		return -1;
+	}
+
+	if (image_open_file_node(img) != 0)
+	{
+		fat_node_put(img->node);
+		img->node = 0;
+		return -1;
+	}
+
+	return 0;
+}
+
 static void image_close(exec_image *img)
 {
 	if (img->path != 0 && img->base != 0) free((void *)img->base);
+	if (img->node != 0) fat_node_put(img->node);
 
 	img->base = 0;
 	img->hdr  = 0;
+	img->node = 0;
 }
 
 /* --- The initial user stack ----------------------------------------------- */
@@ -1754,6 +1791,7 @@ int exec_spawn(int index, const char *args, int prio)
 	img.base = (uint32_t)P2V(modules[index].start);
 	img.hdr  = modules[index].size;
 	img.path = 0;
+	img.node = 0;
 	img.noun = "module";
 
 	if (words_from_args(modules[index].name, args, words, &argc) != 0)
@@ -1876,6 +1914,7 @@ int exec_spawn_vec(const char *path, const char *const *argv, int argc,
 		img.base = (uint32_t)P2V(modules[index].start);
 		img.hdr  = modules[index].size;
 		img.path = 0;
+		img.node = 0;
 		img.noun = "module";
 
 		pid = spawn_image(&img, modules[index].name, words, argc, env,
