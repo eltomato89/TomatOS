@@ -474,6 +474,11 @@ enum
 
 extern void gui_action(int action, int arg);
 
+/* Whether the frontmost window changed, and if so the focus events and
+*  the menu bar that follow from it. The main loop calls it after every
+*  event; see gui.c for the one other caller. */
+extern void gui_check_focus(void);
+
 /* Milliseconds since boot, from the monotonic clock: what every timer in
 *  the desktop counts in. An int, which wraps after 24 days; every
 *  comparison is written as a difference ("now - then >= delay"), which

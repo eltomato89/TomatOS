@@ -318,8 +318,15 @@ static void move_pointer(int x, int y)
 
 /* The menu bar shows the frontmost app's name and menus, so it is laid
 *  out again whenever that changes -- checked after every event rather than
-*  signalled from every place that can change focus. */
-static void check_focus(void)
+*  signalled from every place that can change focus.
+*
+*  The check compares slots, so it cannot see one program's window close
+*  and another's open in the SAME slot between two checks: the slot would
+*  look as focused as before, the new window would never hear FOCUS_IN and
+*  the menu bar would keep the old window's name. clients.c, which is the
+*  only place that reuses a slot within one turn, calls this after a
+*  window closes and before the slot is given out again. */
+void gui_check_focus(void)
 {
 	int f = wm_focused();
 
@@ -389,7 +396,7 @@ void gui_action(int action, int arg)
 		default:
 			break;
 	}
-	check_focus();
+	gui_check_focus();
 }
 
 
@@ -481,7 +488,7 @@ static void on_event(const tos_input_event *ev)
 		if(!menu_is_open())
 			clients_hover(ptr_x, ptr_y, ptr_buttons);
 	}
-	check_focus();
+	gui_check_focus();
 }
 
 
@@ -628,7 +635,7 @@ int main(int argc, char **argv)
 	wm_open(APP_HELP);
 	if(with_term)
 		wm_open(APP_TERM);
-	check_focus();
+	gui_check_focus();
 
 	/* The first frame is the one case where the whole screen really is
 	*  new, so it is painted unclipped and blitted whole, and whatever the
@@ -662,7 +669,7 @@ int main(int argc, char **argv)
 		*  as prompt as the pointer. */
 		term_pump();
 		clients_pump();
-		check_focus();
+		gui_check_focus();
 
 		now = now_ms();
 		if(now - next_tick >= 0)

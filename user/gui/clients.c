@@ -44,6 +44,29 @@
 *  does not, and the window goes when the kernel says it has closed.
 *
 *  ------------------------------------------------------------------------
+*  More windows than slots
+*  ------------------------------------------------------------------------
+*  The desktop has APP_CLIENTS slots for programs' windows, the kernel more
+*  windows than that. The kernel says TOS_WM_NEW ONCE: the notice is
+*  cleared as it is reported, and the window counts as announced from then
+*  on. So a window that arrives while every slot is taken cannot be left
+*  for later and asked about again -- nobody would ever mention it again,
+*  and it would stay off the screen until the next desktop. It goes on a
+*  WAITING list instead, with its id, its owner and its title, and the
+*  oldest waiting window takes the first slot that frees up: it is mapped
+*  then, at whatever size it has by then, and comes to the front like any
+*  new window. Its program has drawn by then and may be waiting for the
+*  TOS_EV_FRAME that says its picture was shown, so it is owed one.
+*
+*  While it waits, what the kernel says about it is taken in: a new title
+*  replaces the old one, and if it closes it simply leaves the list. The
+*  rest -- what it drew, how big it is -- is found out when it is mapped.
+*  The list holds as many windows as the kernel has (SYSWIN_MAX in
+*  syswin.c), so in practice it cannot overflow; if it ever did, the
+*  window is reported as not shown, which is what happened to every such
+*  window before there was a list.
+*
+*  ------------------------------------------------------------------------
 *  When a program dies
 *  ------------------------------------------------------------------------
 *  However it dies, the kernel closes its window and the next wm_poll() says
@@ -62,6 +85,11 @@
 *  syswin.c makes immediate: tos_input() returns at once while anything is
 *  still pending. */
 #define CLIENT_NOTICES   8
+
+/* Windows that arrived while every slot was taken; see "More windows than
+*  slots" above. Sixteen is every window the kernel can have at once
+*  (SYSWIN_MAX in src/kernel/syswin.c, which the ABI does not export). */
+#define CLIENT_WAITING   16
 
 /* File menu, "New Demo Window". */
 #define DEMO_PATH        "/BIN/WDEMO.ELF"
@@ -89,6 +117,12 @@ typedef struct
 
 static client        cl[APP_CLIENTS];
 static tos_wm_notice notes[CLIENT_NOTICES];   /* 896 bytes: not the stack */
+
+/* Oldest first. Kept as the notice that announced the window, because
+*  that is what open_client() takes; only the id, the pid and the title in
+*  it are used. 1.8 KiB. */
+static tos_wm_notice waiting[CLIENT_WAITING];
+static int           n_waiting;
 
 /* How far in from the window's edge the bottom rows of a client's picture
 *  start, so that the picture follows the frame's rounded corners instead of
@@ -212,7 +246,11 @@ static void take_title(client *c, const tos_wm_notice *n)
 
 /* A window the desktop has not seen: a slot, a mapping, a place on the
 *  screen, in front and with the focus -- the program was just started, so
-*  the user is looking at it. */
+*  the user is looking at it. Answers the slot; NO_ROOM when every slot is
+*  taken, and -1 when the window cannot be mapped, which leaves it
+*  unshown for good. */
+#define NO_ROOM  (-2)
+
 static int open_client(const tos_wm_notice *n)
 {
 	client *c;
@@ -223,11 +261,7 @@ static int open_client(const tos_wm_notice *n)
 	for(i = 0; i < APP_CLIENTS && cl[i].used; i++)
 		;
 	if(i == APP_CLIENTS)
-	{
-		printf("gui: no room for window %u of pid %d\n",
-		       (unsigned)(n->id & 0xFF), (int)n->pid);
-		return -1;
-	}
+		return NO_ROOM;
 
 	a = APP_COUNT + i;
 	c = &cl[i];
@@ -258,6 +292,80 @@ static int open_client(const tos_wm_notice *n)
 	return a;
 }
 
+/* ------------------------------------------------------------------ */
+/* Waiting for a slot                                                  */
+/* ------------------------------------------------------------------ */
+
+static int waiting_of(uint32_t id)
+{
+	int i;
+
+	for(i = 0; i < n_waiting; i++)
+		if(waiting[i].id == id)
+			return i;
+	return -1;
+}
+
+static void unwait(int i)
+{
+	n_waiting--;
+	memmove(&waiting[i], &waiting[i + 1],
+	        (size_t)(n_waiting - i) * sizeof waiting[0]);
+}
+
+/* A window that is new and finds every slot taken. */
+static void wait_for_slot(const tos_wm_notice *n)
+{
+	unsigned no = (unsigned)(n->id & 0xFF);
+
+	if(n_waiting == CLIENT_WAITING)
+	{
+		printf("gui: no room for window %u of pid %d\n", no, (int)n->pid);
+		return;
+	}
+	waiting[n_waiting++] = *n;
+	printf("gui: no room for window %u of pid %d yet; it is shown when "
+	       "another closes\n", no, (int)n->pid);
+}
+
+/* What the kernel says about a window on the list: only a new title and
+*  the end matter until it has a slot. */
+static void update_waiting(int i, const tos_wm_notice *n)
+{
+	if(n->what & TOS_WM_CLOSED)
+	{
+		printf("gui: window %u closed before it was shown\n",
+		       (unsigned)(n->id & 0xFF));
+		unwait(i);
+		return;
+	}
+	if(n->what & TOS_WM_TITLE)
+		memcpy(waiting[i].title, n->title, TOS_WIN_TITLE_MAX);
+}
+
+/* A slot is free: the oldest waiting window gets it. A window that cannot
+*  be mapped (open_client() said why) leaves the list all the same, and
+*  the next one is tried, so one bad window cannot keep the rest out. */
+static void admit_waiting(void)
+{
+	int a;
+
+	while(n_waiting > 0)
+	{
+		a = open_client(&waiting[0]);
+		if(a == NO_ROOM)
+			return;
+		unwait(0);
+		if(a >= 0)
+		{
+			/* It drew long ago, and its program may be waiting to
+			*  hear that the picture is on the screen. */
+			slot(a)->want_frame = 1;
+			return;
+		}
+	}
+}
+
 static void close_client(int a)
 {
 	client *c = slot(a);
@@ -266,6 +374,13 @@ static void close_client(int a)
 	wm_close(a);
 	printf("gui: window %u closed\n", win_no(c));
 	c->used = 0;
+
+	/* The focus moves on to whatever is in front now, and is settled
+	*  before the slot is given out again: a window waiting for it, or a
+	*  new one later in this same batch of notices, would otherwise take
+	*  over a slot that already looks focused (gui_check_focus()). */
+	gui_check_focus();
+	admit_waiting();
 }
 
 /* The program changed its buffer's size: the old mapping goes, the new one
@@ -321,10 +436,24 @@ static void handle(const tos_wm_notice *n)
 {
 	client *c;
 	int a;
+	int w;
 
 	a = slot_of(n->id);
+	if(a < 0)
+	{
+		w = waiting_of(n->id);
+		if(w >= 0)
+		{
+			update_waiting(w, n);
+			return;
+		}
+	}
 	if(a < 0 && (n->what & TOS_WM_NEW) && !(n->what & TOS_WM_CLOSED))
+	{
 		a = open_client(n);
+		if(a == NO_ROOM)
+			wait_for_slot(n);
+	}
 	if(a < 0)
 		return;
 	c = slot(a);
