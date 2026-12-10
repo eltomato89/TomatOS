@@ -79,7 +79,8 @@ void _start(int argc, char **argv)
 *      window a hundred times narrower and costs nothing.
 *
 *  The chunk is deliberately smaller than the 1023 characters sys_write()
-*  accepts: it lives on the caller's stack, and a user stack is 8 KiB.
+*  accepts: it lives on the caller's stack, which is 64 KiB and belongs to
+*  the program rather than to printf().
 */
 #define LIB_CON_CHUNK  128
 

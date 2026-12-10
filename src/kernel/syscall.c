@@ -221,7 +221,7 @@ extern int exec_spawn_path(const char *path, const char *args, int prio);
 *  This is the first mapping this kernel places in a user half because ring 3
 *  asked for one, so the address is a decision rather than a detail -- and the
 *  question it has to answer is not "is anything there today" but "can anything
-*  ever be there". Three things live in a task's user half and all three are
+*  ever be there". Four things live in a task's user half and three of them are
 *  placed by somebody other than this file:
 *
 *    - THE PROGRAM IMAGE. user/user.ld links every program at 0x00400000 and
@@ -231,16 +231,19 @@ extern int exec_spawn_path(const char *path, const char *args, int prio);
 *      0xB0000000, on a machine this kernel runs with 32 MiB of RAM.
 *    - THE USER STACK. tasks.c parks the stacks directly under the kernel
 *      half: USER_STACK_REGION_TOP is 0xBFFFF000 and MAX_TASKS = 64 slots of
-*      8 KiB reach down to 0xBFF80000. That is the LOWEST address any stack
-*      page can have, with the task table full, and it is 255 MiB above the
+*      68 KiB reach down to 0xBFBBF000. That is the LOWEST address any stack
+*      page can have, with the task table full, and it is 251 MiB above the
 *      end of the largest mapping this call can make.
+*    - THE HEAP. SYS_BRK below grows it upwards from the end of the image,
+*      and SYS_BRK_LIMIT, which is this address, is as far as it may go. The
+*      heap and the framebuffer therefore meet at most edge to edge.
 *    - THE ARGUMENT BLOCK. exec.c writes argc, argv and the strings into the
 *      top of the stack page it already found -- inside the stack, not next
 *      to it -- so it adds no third region to keep clear of.
 *
 *  0xB0000000 therefore sits in the wide empty middle that user.ld's own
 *  comment describes as "almost 3 GiB of untouched address space", 704 MiB
-*  above the top of any image and 239 MiB below the lowest stack page even
+*  above the top of any image and 235 MiB below the lowest stack page even
 *  after the 16 MiB bound below. Both distances are checked against the numbers
 *  those two files state, not against what a program happens to do today.
 *
@@ -1172,13 +1175,19 @@ static void sysfb_unmap_pages(addrspace_t space, uint32_t bytes)
 *  fbcon_resume() repaints the entire console: three megabytes of writes to
 *  uncached device memory is not a thing to do with the timer masked.
 *
-*  THE UNMAP IS CONDITIONAL, THE REPAINT IS NOT. If the space is not the one
-*  that was mapped into, the mapping is already gone with the space it lived in
-*  and touching that directory would be a write into whatever the pmm has since
-*  handed the frames to. The console does not care either way: the screen is
-*  hardware and it has to be repainted whatever became of the task that was
-*  drawing on it. Getting that order wrong is the difference between a machine
-*  that comes back and one that sits at a black screen. */
+*  THE UNMAP IS CONDITIONAL, THE REPAINT IS NOT. The pages are taken out only
+*  when the owner itself is the caller -- its SYS_UNMAPFB, or its sys_exit()
+*  before the task manager is told -- because only then is its space certain
+*  to exist for the length of the walk. Anybody else is cleaning up after a
+*  task that has ended, and the reaper (tasks.c) frees an ended task's space
+*  as soon as it gets the processor: a check that the space still exists,
+*  followed by a walk with interrupts on, would be a write into a directory
+*  that may have been handed out in between. Leaving the pages is safe: they
+*  are mapped PAGE_NOFREE, so the space goes without taking the card's frames
+*  to the pmm. The console does not care either way: the screen is hardware
+*  and it has to be repainted whatever became of the task that was drawing on
+*  it. Getting that order wrong is the difference between a machine that
+*  comes back and one that sits at a black screen. */
 static void sysfb_drop(void)
 {
 	unsigned long flags;
@@ -1200,7 +1209,8 @@ static void sysfb_drop(void)
 
 	if(owner < 0) return;
 
-	if(space != 0 && taskmgr_task_space(owner) == space)
+	if(space != 0 && owner == taskmgr_get_currpid() &&
+	   taskmgr_task_space(owner) == space)
 		sysfb_unmap_pages(space, bytes);
 
 	fbcon_resume();
@@ -3111,7 +3121,10 @@ static int sys_mapfb(struct regs *r)
 		return SYS_EBUSY;
 	}
 
-	mapflags = PAGE_PRESENT | PAGE_WRITE | PAGE_USER | vmm_fb_flags();
+	/* PAGE_NOFREE because the frames are the card's: when the reaper takes
+	*  this space down, the mapping goes and the frames stay. */
+	mapflags = PAGE_PRESENT | PAGE_WRITE | PAGE_USER | PAGE_NOFREE |
+	           vmm_fb_flags();
 
 	for(off = 0; off < bytes; off += PAGE_SIZE)
 	{
@@ -3570,6 +3583,119 @@ static int sys_getrandom(struct regs *r)
 	return len;
 }
 
+/* brk(addr) -- the calling program's heap.
+*
+*  The heap is the run of pages between the end of the image (the loader
+*  records it, tasks.c keeps it) and the break. Growing maps fresh frames into
+*  the caller's space, which is the active one, so vmm_map() puts them in and
+*  takes care of the TLB; shrinking unmaps them and gives the frames back.
+*  Both happen at once, because nothing in this kernel maps on a page fault --
+*  a fault is the end of the program -- and because every call that takes a
+*  buffer checks that its pages are present.
+*
+*  TWO LIMITS, and neither is a quota:
+*    - the break stays below SYS_BRK_LIMIT, the framebuffer window, which is
+*      the next thing up in a user half (the comment at SYS_FB_VIRT has the
+*      whole map);
+*    - SYS_BRK_RESERVE frames stay free for the kernel. A program that asks
+*      for the machine's last megabyte gets SYS_ENOMEM, and the network, the
+*      disk cache and the next program's page tables still get their frames.
+*  Within those, one program may have all the memory there is. That is the
+*  whole of the policy, and it is enough for a machine that runs one large
+*  program at a time.
+*
+*  A failure part way gives back everything this call mapped, so the break
+*  and the mapping never disagree. */
+#define SYS_BRK_LIMIT    SYS_FB_VIRT
+#define SYS_BRK_RESERVE  512u            /* frames, i.e. 2 MiB */
+
+static uint32_t brk_page_up(uint32_t a)
+{
+	return (a + (PAGE_SIZE - 1)) & ~(uint32_t)(PAGE_SIZE - 1);
+}
+
+static void brk_unmap(uint32_t from, uint32_t to)
+{
+	uint32_t page;
+	uint32_t frame;
+
+	for(page = from; page < to; page += PAGE_SIZE)
+	{
+		frame = vmm_get_phys(page);
+		if(frame == 0) continue;
+
+		vmm_unmap(page);
+		pmm_free_frame((void *)(frame & ~(uint32_t)(PAGE_SIZE - 1)));
+	}
+}
+
+static int sys_brk(struct regs *r)
+{
+	uint32_t want;
+	uint32_t base;
+	uint32_t brk;
+	uint32_t old_end;
+	uint32_t new_end;
+	uint32_t page;
+	uint32_t frame;
+
+	want = (uint32_t)r->ebx;
+
+	if(taskmgr_brk_get(&base, &brk) != 0) return SYS_EINVAL;
+	if(want == 0) return (int)brk;
+	if(want < base) return SYS_EINVAL;
+	if(want > SYS_BRK_LIMIT) return SYS_ENOMEM;
+
+	old_end = brk_page_up(brk);
+	new_end = brk_page_up(want);
+
+	if(new_end > old_end)
+	{
+		if(pmm_free_frames_count() < ((new_end - old_end) >> 12) + SYS_BRK_RESERVE)
+			return SYS_ENOMEM;
+
+		for(page = old_end; page < new_end; page += PAGE_SIZE)
+		{
+			/* Nothing should be there -- the loader maps the image below
+			*  base and nothing else in a user half lies below the limit --
+			*  but vmm_map() would replace a mapping without a word, and the
+			*  frame behind it would be lost. */
+			if(vmm_is_mapped(page)) break;
+
+			frame = (uint32_t)pmm_alloc_frame();
+			if(frame == 0) break;
+			if(frame > (uint32_t)DIRECT_MAP_LIMIT)
+			{
+				pmm_free_frame((void *)frame);
+				break;
+			}
+
+			/* The pmm hands frames out as their last owner left them, and
+			*  this one may have been another program's. */
+			memset(P2V(frame), 0, PAGE_SIZE);
+
+			if(vmm_map(page, frame, PAGE_PRESENT | PAGE_WRITE | PAGE_USER) != 0)
+			{
+				pmm_free_frame((void *)frame);
+				break;
+			}
+		}
+
+		if(page < new_end)
+		{
+			brk_unmap(old_end, page);
+			return SYS_ENOMEM;
+		}
+	}
+	else if(new_end < old_end)
+	{
+		brk_unmap(new_end, old_end);
+	}
+
+	taskmgr_brk_set(want);
+	return (int)want;
+}
+
 
 /* ------------------------------------------------------------------ */
 /* Dispatch                                                            */
@@ -3613,7 +3739,8 @@ static syscall_fn syscall_table[SYSCALL_MAX] =
 	sys_input,     /* SYS_INPUT    26 */
 	sys_time,      /* SYS_TIME     27 */
 	sys_sysinfo_call, /* SYS_SYSINFO 28 */
-	sys_getrandom  /* SYS_GETRANDOM 29 */
+	sys_getrandom, /* SYS_GETRANDOM 29 */
+	sys_brk        /* SYS_BRK      30 */
 };
 
 /* Returns THE FRAME TO RETURN INTO: the one it was given, or the incoming

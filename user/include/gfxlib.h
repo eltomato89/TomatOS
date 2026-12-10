@@ -565,7 +565,7 @@ extern void gfx_draw_image(gfx_surface *s, int x, int y,
 *
 *  The _n variants take a length in BYTES (a negative one means "to the
 *  NUL"), which is how a caller draws or measures part of a string without
-*  copying it -- the 4 KiB stack does not want copies of strings.
+*  copying it -- a string copy for every measurement is waste on any stack.
 *
 *  gfx_font_fit() says how many bytes of the string, whole characters only,
 *  fit in max_w pixels: what line wrapping is built on.

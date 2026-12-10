@@ -96,13 +96,13 @@
 #define CAT_FAILED       1
 #define CAT_USAGE        2
 
-/* Both buffers are at file scope, i.e. in .bss, and that is not a style
-*  choice. The user stack is ONE 4 KiB page (see user/user.ld and the task
-*  manager's stack region); a 4 KiB local array would run straight off the
-*  bottom of it into an unmapped guard page and the kernel would kill the
-*  task before main() printed anything. .bss costs nothing in the file on
-*  disk either -- the loader zeroes the difference between p_filesz and
-*  p_memsz -- and only this task ever reaches them. */
+/* Both buffers are at file scope, i.e. in .bss. When this was written that
+*  was not a style choice: the user stack was ONE 4 KiB page, and a 4 KiB
+*  local array would have run straight off the bottom of it into the guard
+*  page. The stack is 64 KiB now (src/kernel/tasks.c) and the buffers stay
+*  where they are, because .bss is still the cheapest place for them -- it
+*  costs nothing in the file on disk, the loader zeroes the difference
+*  between p_filesz and p_memsz, and only this task ever reaches them. */
 static char in_buf[CAT_CHUNK];
 static char out_buf[CAT_OUT + 1];   /* +1 for the NUL sys_write() wants */
 static int  out_held = 0;
