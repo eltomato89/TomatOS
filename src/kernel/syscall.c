@@ -1428,10 +1428,11 @@ static int sys_spawn(struct regs *r)
 
 /* The task manager's reaper calls this whenever a task has ended, so what a
 *  program held through its descriptors -- files, sockets, windows -- goes
-*  back then rather than when its slot is next given out. It is also what
-*  resets an aborted program's connections: the release runs in the reaper,
-*  a kernel task, and sock_release() takes that as the sign (proc.h, rule
-*  3). */
+*  back then rather than when its slot is next given out. That the release
+*  runs in the reaper says nothing about how the program ended: proc.c reads
+*  that from the program's exit record and hands it to each descriptor
+*  (kfile.aborted, proc.h, rule 3), which is how an aborted program's
+*  connections are reset wherever the release happens. */
 void syscall_reap_tasks(void)
 {
 	proc_reap_dead();

@@ -198,11 +198,13 @@ A program that **exits** without closing its sockets gets the same
 graceful close, so a program can write its answer and exit, as POSIX
 allows. A program that is **aborted** (a fault, `kill()`, Ctrl+C) has its
 connections **reset**, because a FIN would tell the peer that the transfer
-went well when it was cut off. The kernel tells the two apart by who
-releases the descriptor: an aborted program's descriptors are released by
-the reaper, a kernel task (rule 3 in `src/include/proc.h`). What counts is
-who drops the **last** reference. A socket a parent shares with an aborted
-child is still closed gracefully when the parent closes it.
+went well when it was cut off. The kernel tells the two apart by how the
+program ended: one that called `exit()` (or returned from `main`) recorded
+a status, and an aborted one did not. Which task happens to release the
+descriptors makes no difference (rule 3 in `src/include/proc.h`). What
+counts is the program that drops the **last** reference. A socket a parent
+shares with an aborted child is still closed gracefully when the parent
+closes it.
 
 ## Options
 

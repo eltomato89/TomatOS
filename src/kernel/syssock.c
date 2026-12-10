@@ -413,9 +413,11 @@ static int sysnet_resolve(const char *name, uint32_t *result)
 *  that exits without closing gets the same, which is what POSIX does and
 *  what lets a program write its answer and exit. Only a program that was
 *  aborted -- a fault, kill(), Ctrl+C -- has its connections reset, because
-*  a FIN would tell the peer that the transfer went well. The reaper, a
-*  kernel task, is what releases an aborted program's descriptors, so a
-*  release in a kernel task is the sign of that (rule 3 in proc.h). */
+*  a FIN would tell the peer that the transfer went well. proc.c says which
+*  it was in kfile.aborted, from how the program ended. Which task runs the
+*  release is no sign of it (rule 3 in proc.h): usually the reaper, a kernel
+*  task, releases an aborted program's descriptors, but a spawn that reuses
+*  the slot first releases them in the spawning program. */
 
 #define SOCK_NEW         0
 #define SOCK_CONNECTING  1
@@ -849,15 +851,13 @@ static int sock_poll(kfile *f, int events, const void **chan)
 static void sock_release(kfile *f)
 {
 	ksock *s;
-	int pid;
 
 	s = (ksock *)f->obj;
 	if(s == 0) return;
 
 	if(s->khandle >= 0)
 	{
-		pid = taskmgr_get_currpid();
-		if(pid < 0 || taskmgr_task_space(pid) == 0)
+		if(f->aborted)
 			tcp_abort(s->khandle);
 		else
 			tcp_disown(s->khandle);

@@ -86,12 +86,13 @@ kfile *kfile_new(int kind, const kfile_ops *ops, void *obj, uint32_t flags)
 		return 0;
 	}
 
-	f->refs  = 1;
-	f->kind  = kind;
-	f->flags = flags;
-	f->pos   = 0;
-	f->ops   = ops;
-	f->obj   = obj;
+	f->refs    = 1;
+	f->kind    = kind;
+	f->flags   = flags;
+	f->pos     = 0;
+	f->ops     = ops;
+	f->obj     = obj;
+	f->aborted = 0;
 	return f;
 }
 
@@ -104,7 +105,10 @@ void kfile_ref(kfile *f)
 	irq_restore(irq);
 }
 
-void kfile_put(kfile *f)
+/* kfile_put(), saying whether the reference goes with a program that was
+*  aborted. Only the last reference's say counts: a socket a parent shares
+*  with a child that faulted is still the parent's to close as it likes. */
+static void kfile_drop(kfile *f, int aborted)
 {
 	unsigned long irq;
 	int last;
@@ -119,6 +123,7 @@ void kfile_put(kfile *f)
 	/* With interrupts on: a release may sleep on the FAT lock or wait for
 	*  the network. Nobody else can reach f any more -- the last descriptor
 	*  that named it is gone -- so there is nothing to race with. */
+	f->aborted = aborted;
 	if (f->ops != 0 && f->ops->release != 0)
 		f->ops->release(f);
 
@@ -127,6 +132,11 @@ void kfile_put(kfile *f)
 	irq_restore(irq);
 
 	free(f);
+}
+
+void kfile_put(kfile *f)
+{
+	kfile_drop(f, 0);
 }
 
 /* lseek() for every kind that has a position and a size. */
@@ -311,6 +321,7 @@ void proc_release(int pid)
 	unsigned long irq;
 	kfile *f;
 	proc  *p;
+	int    aborted;
 	int    i;
 
 	if (pid < 0 || pid >= MAX_TASKS) return;
@@ -327,11 +338,19 @@ void proc_release(int pid)
 	tty_task_gone(pid);
 	syswin_task_gone(pid);
 
+	/* How it ended decides how its descriptors end (kfile.aborted), and
+	*  the proc is the one place that knows: sys_exit() records a status
+	*  before it releases, and every other way out -- a fault, kill(),
+	*  Ctrl+C -- leaves exit_wstatus at -1. Not the task this runs in:
+	*  the reaper is a kernel task, but a spawn that finds the dead
+	*  program's slot first releases it from the spawning program. */
+	aborted = (p->exit_wstatus < 0);
+
 	for (i = 0; i < TOS_OPEN_MAX; i++)
 	{
 		f = p->fd[i];
 		p->fd[i] = 0;
-		if (f != 0) kfile_put(f);
+		if (f != 0) kfile_drop(f, aborted);
 	}
 
 	free(p);

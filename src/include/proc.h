@@ -40,6 +40,10 @@
 *       then in the kernel's address space. It must not touch user memory,
 *       and it must not map or unmap pages in any address space but the
 *       CURRENT one. It may sleep (take the FAT lock, wait for the network).
+*       Which task it runs in says nothing about how the program ended --
+*       a spawn that reuses a dead program's slot releases it in the
+*       spawning program -- so a kind that ends differently after an abort
+*       asks f->aborted.
 *    4. poll() never blocks. It answers the TOS_POLL* bits that are true
 *       right now and stores a WAIT CHANNEL in *chan: the address that
 *       somebody passes to task_wake() when the answer may have changed.
@@ -97,6 +101,11 @@ struct kfile
 	int64_t          pos;       /* the shared offset, where there is one */
 	const kfile_ops *ops;
 	void            *obj;       /* the kind's own object                 */
+
+	/* Set just before release() when the last reference went with a
+	*  program that was aborted -- a fault, kill(), Ctrl+C -- rather than
+	*  closed or exited (proc_release()). 0 for every other last close. */
+	int              aborted;
 };
 
 /* Descriptor flags, per descriptor rather than per kfile. */
