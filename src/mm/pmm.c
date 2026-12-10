@@ -47,6 +47,20 @@ extern char kernel_end[];
 
 /* --- State ---------------------------------------------------------------- */
 
+/* THE BITMAP IS A STATIC ARRAY, sized for every frame the direct mapping can
+*  ever reach (DIRECT_MAP_LIMIT is just under 1 GiB, so 0x3F000 frames, 31.5
+*  KiB of .bss). It used to be placed at run time behind the kernel image and
+*  behind every multiboot module, because QEMU's -kernel loader puts modules
+*  exactly where the bitmap would otherwise go. That stopped being safe the
+*  day a module could be megabytes long: the boot RAM disk pushes "behind the
+*  modules" past the first 4 MiB, the only memory start.asm maps before
+*  vmm_init(), and the first write to the bitmap faults. In .bss it lies inside
+*  the kernel image, is covered by the image's own lock, and cannot collide
+*  with anything a bootloader put anywhere. 31.5 KiB of a 64 MiB machine is
+*  the price of never having to think about it again. */
+#define PMM_MAX_FRAMES  ((DIRECT_MAP_LIMIT >> 12) + 1)
+static uint32_t  pmm_bitmap_store[(PMM_MAX_FRAMES + 31) / 32];
+
 static uint32_t *pmm_bitmap = 0;        /* base of the bitmap                 */
 static uint32_t  pmm_bitmap_bytes = 0;  /* its size in bytes                  */
 static uint32_t  pmm_frames = 0;        /* number of managed frames           */
@@ -307,7 +321,6 @@ void pmm_init(multiboot_info *mbi)
 	uint32_t bmp_virt;	/* where the bitmap is written        */
 	uint32_t bmp_phys;	/* which frames it occupies           */
 	int src;
-	uint32_t bmp_after;
 
 	pmm_bitmap       = 0;
 	pmm_bitmap_bytes = 0;
@@ -370,57 +383,20 @@ void pmm_init(multiboot_info *mbi)
 	*  virtual value it would be off by KERNEL_VIRTUAL_BASE and always fail.
 	*  Since pmm_top_incl is capped at DIRECT_MAP_LIMIT, that same test also
 	*  proves the whole bitmap is reachable through the direct mapping. */
-	/* ...and behind the bootloader's modules, if it put any there. QEMU's
-	*  multiboot loader places its module buffer at the page-aligned end of
-	*  the kernel image - exactly where the bitmap would otherwise go. The
-	*  bitmap is written before anything reads the modules, so the module
-	*  list and the programs would be gone by the time exec_init() looks.
-	*  (GRUB places modules elsewhere, which is why only the -kernel path
-	*  showed this.) Start behind whichever ends last. */
-	bmp_after = V2P((uint32_t)kernel_end);
-	if (mbi != 0 && (mbi->flags & MULTIBOOT_INFO_MODS) &&
-	    mbi->mods_count > 0 && mbi->mods_addr != 0 &&
-	    mbi->mods_addr <= DIRECT_MAP_LIMIT)
-	{
-		multiboot_module *mods;
-		uint32_t i;
-		uint32_t list_end;
-
-		list_end = mbi->mods_addr +
-		           mbi->mods_count * (uint32_t)sizeof(multiboot_module);
-		if (list_end > bmp_after && list_end <= DIRECT_MAP_LIMIT)
-			bmp_after = list_end;
-
-		mods = (multiboot_module *)P2V(mbi->mods_addr);
-		for (i = 0; i < mbi->mods_count; i++)
-		{
-			if (mods[i].mod_end <= mods[i].mod_start) continue;
-			if (mods[i].mod_end > DIRECT_MAP_LIMIT) continue;
-			if (mods[i].mod_end > bmp_after) bmp_after = mods[i].mod_end;
-
-			/* The command line strings live in that buffer too, and
-			*  the descriptor does not say how long they are. Leave a
-			*  page of slack rather than guess. */
-			if (mods[i].cmdline > bmp_after &&
-			    mods[i].cmdline <= DIRECT_MAP_LIMIT - PMM_FRAME_SIZE)
-				bmp_after = mods[i].cmdline + PMM_FRAME_SIZE;
-		}
-	}
-
-	bmp_virt = ((uint32_t)P2V(bmp_after) + 3) & ~(uint32_t)3;
-	bmp_phys = V2P(bmp_virt);
-
-	if (bmp_virt < (uint32_t)P2V(bmp_after) || pmm_bitmap_bytes == 0 ||
-	    bmp_phys < kend ||
-	    bmp_phys > 0xFFFFFFFFUL - pmm_bitmap_bytes ||
-	    bmp_phys + pmm_bitmap_bytes - 1 > pmm_top_incl)
+	/* region_note() caps pmm_top_incl at DIRECT_MAP_LIMIT, so this cannot
+	*  fire -- it is here so that a change to either side fails loudly
+	*  instead of writing past the array. */
+	if (pmm_frames > PMM_MAX_FRAMES ||
+	    pmm_bitmap_bytes > (uint32_t)sizeof(pmm_bitmap_store))
 	{
 		pmm_frames = 0;
-		panic("PMM: no room for the frame bitmap");
+		panic("PMM: more frames than the bitmap was sized for");
 		return;
 	}
 
-	pmm_bitmap = (uint32_t *)bmp_virt;
+	bmp_virt   = (uint32_t)pmm_bitmap_store;
+	bmp_phys   = V2P(bmp_virt);
+	pmm_bitmap = pmm_bitmap_store;
 
 	/* At first everything counts as used. The padding bits in the last word
 	*  above pmm_frames thereby stay 1 permanently and can never be handed
@@ -436,8 +412,7 @@ void pmm_init(multiboot_info *mbi)
 	/* And finally lock everything again that must not be handed out. */
 	frame_mark_used(0);				/* address 0 stays invalid  */
 	region_mark_used(0, PMM_LOW_LIMIT);		/* BIOS, EBDA, VGA at 0xB8000 */
-	region_mark_used(kstart, kend - kstart);	/* the kernel image itself  */
-	region_mark_used(bmp_phys, pmm_bitmap_bytes);	/* the bitmap itself        */
+	region_mark_used(kstart, kend - kstart);	/* the kernel image, bitmap included */
 
 	/* The bootloader puts the multiboot structures somewhere in RAM -
 	*  usually below 1 MiB, but that is not guaranteed. Lock them, so they
@@ -670,6 +645,22 @@ void pmm_free_frames(void *frames, uint32_t count)
 
 	for (i = 0; i < count; i++)
 		frame_mark_free(idx + i);
+	pmm_unlock(flags);
+}
+
+/* Gives back memory the allocator never handed out but locked at boot: in
+*  practice the boot RAM disk, once the kernel has found that the real boot
+*  medium is readable and the copy is not needed. Rounds inward, like every
+*  release here, so a frame the region only partly covers stays locked. */
+void pmm_release(uint32_t phys, uint32_t len)
+{
+	uint32_t flags;
+
+	if (pmm_frames == 0 || len == 0) return;
+
+	flags = pmm_lock();
+	region_mark_free(phys, len);
+	if (((phys >> 12) >> 5) < pmm_hint) pmm_hint = (phys >> 12) >> 5;
 	pmm_unlock(flags);
 }
 

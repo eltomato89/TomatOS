@@ -31,6 +31,10 @@ extern void pmm_free_frame(void *frame);
 extern void *pmm_alloc_frames(uint32_t count);
 extern void pmm_free_frames(void *frames, uint32_t count);
 
+/* Releases a physical range that pmm_init() locked for the bootloader (a
+*  multiboot module). Frames only partly inside stay locked. */
+extern void pmm_release(uint32_t phys, uint32_t len);
+
 /* Statistics, in frames. Intended for the mem command and the status bar. */
 extern uint32_t pmm_total_frames(void);
 extern uint32_t pmm_used_frames(void);
