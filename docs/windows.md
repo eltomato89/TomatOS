@@ -11,6 +11,8 @@ calls only the desktop may make, and what happens when either side dies.
 The kernel side is `src/kernel/syswin.c`. The desktop's side is
 `user/gui/clients.c`. The small client library is `tomatos/twin.h` with
 `user/lib/tomatos/twin.c`, and `user/wdemo/wdemo.c` is the example program.
+Since v0.9 the desktop's own apps are such programs too; how they are
+built, started and put in the dock is in [desktop.md](desktop.md).
 The calls are numbers 96 to 101 in `abi/tomatos/abi.h`. Descriptors in
 general and `poll()` are in [processes.md](processes.md), files in
 [files.md](files.md), sockets in [sockets.md](sockets.md), and the C
@@ -78,13 +80,20 @@ granules, between the framebuffer window and the user stack. A
 | `poll()` | `POLLIN` when an event is waiting, `POLLHUP` once the window has closed. |
 | `close(fd)` | Closes the window. |
 
-**Creating.** `tos_win_create` has `w`, `h`, `flags` (must be 0) and a
+**Creating.** `tos_win_create` has `w`, `h`, `flags` and a
 title of up to 63 bytes of UTF-8. Control characters in the title become
 `?`. A size outside 16×16 to 1920×1080 (`TOS_WIN_MIN`, `TOS_WIN_MAX_W`,
 `TOS_WIN_MAX_H`) is `EINVAL`. `tos_win_info` comes back with `addr`,
 `size`, `w`, `h`, `pitch`, `format` (`TOS_PIXEL_XRGB8888`) and `id`, the
 number the desktop knows the window by. The buffer starts black and is not
 on the screen until the first damage.
+
+**Flags** are wishes about the frame, passed to the desktop in
+`tos_wm_notice.flags`; any other bit is `EINVAL`. `TOS_WIN_F_DARK` asks
+for dark chrome (the Calculator), `TOS_WIN_F_ZOOM` for a working zoom
+button, which the desktop answers with `TOS_EV_RESIZE` (Files), and
+`TOS_WIN_F_NO_TITLE` for a title bar without the title text. With twin,
+`twin_open_flags()` takes them; `twin_open()` is the same with 0.
 
 The descriptor is **close-on-exec**. The buffer is mapped into this
 program's address space only, and a child that inherited the descriptor
@@ -129,7 +138,7 @@ same buttons merge into one entry, so a moving pointer costs one slot.
 | `TOS_EV_SHOWN`, `TOS_EV_HIDDEN` | The window was restored or minimised. |
 | `TOS_EV_CLOSE_REQ` | The user clicked the close button or chose Close Window or Quit. Nothing is closed for the program: it decides. |
 | `TOS_EV_FRAME` | The damage reported last is on the screen now. |
-| `TOS_EV_RESIZE` | The desktop asks for a new size (`a` × `b`). Defined, but the current desktop never sends it. |
+| `TOS_EV_RESIZE` | The desktop asks for a new size (`a` × `b`): sent when the user zooms or unzooms a window created with `TOS_WIN_F_ZOOM`. The program answers with `TOS_WIN_RESIZE` (`twin_resize()`) and new damage; until then the frame shows its old picture. |
 | `TOS_EV_DESKTOP_GONE` | Nobody shows the window any more. |
 | `TOS_EV_DESKTOP_BACK` | A desktop shows it again. |
 
@@ -295,16 +304,16 @@ exists, and Ctrl+C in the Terminal no longer reaches that program. Typing
 ## Limits
 
 - 16 windows in the system, and 16 MiB of pixel buffers together.
-- The desktop shows at most 8 program windows at a time (`APP_CLIENTS` in
+- The desktop shows at most 16 program windows at a time (`APP_CLIENTS` in
   `user/gui/ui.h`). A further window waits, and the oldest waiting window
   appears as soon as a shown one closes (`user/gui/clients.c`). Until then
   its program gets no `TOS_EV_FRAME`.
 - One pixel format, XRGB8888. No alpha, no transparency.
-- No zoom: the green button and Window > Zoom are disabled for program
-  windows, and the desktop never asks a program to resize
-  (`TOS_EV_RESIZE`).
-- No dock icon. The dock lists the built-in apps only. Program windows are
-  listed in the Window menu.
+- Zoom only for a window that asks for it (`TOS_WIN_F_ZOOM`). There is no
+  resizing by dragging an edge.
+- A dock icon only for an app with an entry in `/ETC/DESKTOP.CFG` (see
+  [desktop.md](desktop.md)). Every program window is listed in the Window
+  menu.
 - Only the left mouse button reaches a program's window.
 - The title is at most 63 bytes.
 - No clipboard, no drag and drop, no cursor shapes.
