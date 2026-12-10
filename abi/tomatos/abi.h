@@ -649,7 +649,7 @@ typedef struct
 } tos_input_event;
 
 /* The mounted volume. Sizes in KIBIBYTES: a byte count in 32 bits stops at
-*  4 GiB. 40 bytes. */
+*  4 GiB. 36 bytes. */
 typedef struct
 {
 	char     type[8];      /* "FAT12" / "FAT16" / "FAT32", empty if none  */

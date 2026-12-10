@@ -1995,6 +1995,14 @@ typedef char abi_fsinfo_same[sizeof(tos_fsinfo) == sizeof(sys_fsinfo) ? 1 : -1];
 typedef char abi_sysinfo_same[sizeof(tos_sysinfo) == sizeof(sys_sysinfo) ? 1 : -1];
 typedef char abi_random_same[TOS_RANDOM_MAX == SYS_RANDOM_MAX ? 1 : -1];
 
+/* And the sizes abi.h states for them in words. The checks above would let
+*  both sides grow together, and a stated size that is wrong -- tos_fsinfo's
+*  said 40 bytes when it had 36 -- is what somebody writing the structure
+*  out in another language goes by. */
+typedef char abi_fbinfo_size[sizeof(tos_fbinfo) == 32 ? 1 : -1];
+typedef char abi_input_size[sizeof(tos_input_event) == 36 ? 1 : -1];
+typedef char abi_fsinfo_size[sizeof(tos_fsinfo) == 36 ? 1 : -1];
+
 /* A handler's result as a v0.8 one: each SYS_E* code has an errno of the
 *  same meaning, and anything else passes through. */
 static int legacy_errno(int rc)
