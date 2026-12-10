@@ -277,7 +277,7 @@ typedef struct
 /* Units -- (interface, LUN) pairs -- brought up at once. blockdev.h has room
 *  for exactly this many above the ATA drives, so a fifth would have nowhere to
 *  register and there is no point discovering it. */
-#define USBMSC_MAX_UNITS  (BLK_MAX_DEVICES - BLK_REMOVABLE_FIRST)
+#define USBMSC_MAX_UNITS  (BLK_REMOVABLE_END - BLK_REMOVABLE_FIRST)
 
 /* The highest LUN this file will probe, whatever GET_MAX_LUN says. The
 *  specification allows 15; a device claiming that many would fill the block
@@ -2089,7 +2089,7 @@ static int usbmsc_claim_lun(usbmsc_iface *bus, uint8_t lun)
     *  than a count: the ATA driver may have claimed fewer than four, and a
     *  second stick registers after the first without either of them knowing
     *  the other exists. */
-    for(number = BLK_REMOVABLE_FIRST; number < BLK_MAX_DEVICES; number++)
+    for(number = BLK_REMOVABLE_FIRST; number < BLK_REMOVABLE_END; number++)
     {
         if(blk_register(number, &usbmsc_blk_ops) == 0)
         {

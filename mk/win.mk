@@ -5,10 +5,10 @@
 # which every program links and which mk/newlib.mk builds from whatever is
 # in that directory. It needs no line here.
 #
-# wdemo is a program with a window of its own, on the disk only -- see
-# USER_DISK_PROGS in the Makefile. It draws with libgfx.a, which mk/gfx.mk
+# wdemo is a program with a window of its own, in /BIN like every
+# program. It draws with libgfx.a, which mk/gfx.mk
 # (read before this file) defines; the archive gives it gfxdraw.o and not
 # the desktop's back buffer, because wdemo never calls gfx_open().
 
-USER_DISK_PROGS += wdemo
+USER_PROGS += wdemo
 USER_LIBS_wdemo := $(LIBGFX_A)

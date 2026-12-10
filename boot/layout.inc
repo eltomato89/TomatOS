@@ -16,8 +16,8 @@
 ;                    MBR partition table at 446
 ;   LBA 1  .. 16     stage 2                       (8 KiB)
 ;   LBA 17 .. 1039   kernel image, raw             (511 KiB)
-;   LBA 1040 .. 5135 the user programs, as Multiboot modules  (2 MiB)
-;   LBA 5136 ..      the FAT16 filesystem proper
+;   LBA 1040 ..      the FAT16 filesystem proper: every program, font,
+;                    picture and setting
 ;
 ; mformat is told to reserve RESERVED_SECTORS, so nothing above ever overlaps
 ; the filesystem. The kernel is written as a flat image, not as ELF: stage 2
@@ -32,115 +32,58 @@ KERNEL_LBA          equ 17
 ; 236 KiB before them, and the rest would not have held even one of the four.
 ; Doubling it costs nothing at boot -- stage 2 reads only as many sectors as
 ; the Makefile patches into s2_kernel_sectors -- and the 0x100000 + 511 KiB
-; this allows still ends well below MODULES_PHYS, which the Makefile checks
+; this allows still ends well below RAMDISK_PHYS, which the Makefile checks
 ; against the kernel's real end, .bss included, on every build.
 KERNEL_MAX_SECTORS  equ 1023
-; --- Multiboot modules on the disk -----------------------------------------
+; --- The boot RAM disk -----------------------------------------------------
 ;
-; WHY THESE EXIST. On the machine this boot chain is aimed at -- a ThinkPad
+; WHY IT EXISTS. On the machine this boot chain is aimed at -- a ThinkPad
 ; T430, and anything else built after about 2010 -- the kernel cannot read the
-; stick it booted from. Its ATA driver speaks to IDE and SATA controllers
-; through port I/O and a USB stick is neither, and its USB mass storage driver
+; stick it booted from. Its ATA driver speaks to IDE controllers through the
+; legacy ports and a USB stick is not one, and its USB mass storage driver
 ; reaches the bus through UHCI, which Panther Point and everything after it
-; dropped in favour of EHCI and xHCI. So a kernel that expected to find /BIN on
-; the medium would come up with no commands at all.
+; dropped in favour of EHCI and xHCI. Every program lives on the FAT volume,
+; so a kernel left to itself would come up with nothing to run.
 ;
 ; The BIOS has no such problem: it reads the stick through int 13h, which is
-; how stage 1 and stage 2 got here in the first place. So stage 2 loads the
-; programs the same way it loads the kernel and hands them over as Multiboot
-; modules -- the mechanism the kernel already implements for the GRUB and the
-; "-kernel" paths, and the one pmm.c already protects from the frame
-; allocator.
+; how stage 1 and stage 2 got here in the first place. So stage 2 copies the
+; used part of the volume into memory and hands it over as one multiboot
+; module named "ramdisk" -- see s2_load_ramdisk for the format, which the
+; GRUB ISO and QEMU's -initrd deliver too. The kernel mounts the copy when it
+; cannot reach the real volume and gives the memory back when it can.
 ;
-; The region sits between the kernel and the filesystem, so the layout stays
-; one run of reserved sectors in front of a FAT volume that starts where the
-; BPB says it does.
+; Until v0.9 this area of the disk held the programs themselves, one module
+; each, and the volume started 4096 sectors later. Programs, fonts and
+; settings are files now, and the module area is gone.
 ;
-; HOW BIG. This was 512 sectors, 256 KiB for every program together, and that
-; was plenty while the largest one was a 20 KiB window system drawing with an
-; 8x8 font. The desktop that replaced it carries its own anti-aliased fonts,
-; its icons and the source of its wallpaper as initialised data -- a few
-; hundred kilobytes that are FILE bytes, not .bss, and file bytes are what this
-; area holds. A mebibyte leaves the rest of the programs room to grow beside
-; it. What it costs is stage 2 reading up to four times as many sectors
-; through int 13h, which is well under a second even from a USB stick, and the
-; FAT volume starting 1536 sectors later -- see RESERVED_SECTORS below.
-;
-; And then two: the programs moved onto newlib, a real C library, and each one
-; carries its stdio, printf with floating point and the rest of what it uses.
-; Stripped and with unused sections dropped that is tens of kilobytes per
-; program rather than the handful the old minimal library cost, and a
-; mebibyte stopped being room to grow. Stage 2 copies to MODULES_PHYS in
-; unreal mode, so 0x200000 .. 0x400000 is no harder for it than the first
-; mebibyte was, and pmm.c reserves whatever the module table says.
-MODULES_LBA         equ 1040
-MODULES_MAX_SECTORS equ 4096        ; 2 MiB for all of them together
+; WHERE. At 2 MiB: above the kernel's .bss with room (the Makefile checks the
+; kernel's real end against this on every build), and an address pmm.c no
+; longer has to place anything behind -- its frame bitmap is static.
+RAMDISK_PHYS        equ 0x00200000
 
-; Where they are loaded, physically.
-;
-; THIS WAS 0x140000 AND THAT WAS WRONG, in a way worth writing down because the
-; reasoning looked airtight. The argument was: the kernel starts at KERNEL_PHYS
-; and the image is at most KERNEL_MAX_SECTORS long, so it ends by 0x13FE00 and
-; the next page above that is safe "by construction rather than by checking".
-;
-; The image is not the kernel. .bss is NOBITS: it occupies no bytes on disk and
-; every one of them in RAM. It runs to physical 0x1516E4, so 0x140000 sat in
-; the middle of it, and the kernel wiped five of the seven modules the moment
-; it cleared its own .bss. QEMU hid it completely -- the shell found the same
-; programs on the FAT volume and ran them -- and on a machine that cannot read
-; its own medium, which is the entire reason this mechanism exists, it would
-; have been a shell with no commands and no clue why.
-;
-; So: above the .bss, with room, and NOT trusted. The Makefile computes the
-; kernel's real end from the ELF's program headers and refuses to build an
-; image whose modules would land below it. A constant picked from today's
-; measurement is the same mistake one size larger.
-MODULES_PHYS        equ 0x00200000
+; HOW BIG AT MOST: the whole 32 MB volume. The build refuses an image whose
+; compact form is larger than 8 MiB (that bounds how long a BIOS spends
+; reading it); this is the run-time ceiling for a stick somebody else filled.
+RAMDISK_MAX_BYTES   equ 0x02000000
 
-; The multiboot_module array and the command line strings it points at. Both
+; The multiboot_module array and the command line string it points at. Both
 ; live in low memory next to the rest of the multiboot structures, because the
 ; kernel reads them through the direct mapping and they must survive until
-; exec_init() looks. See the map above MB_INFO for what is where.
+; rd_init() looks. See the map above MB_INFO for what is where.
 ;
 ;   MB_INFO   0x7000 .. 0x7074   the structure itself
 ;   MB_MMAP   0x7200 .. 0x7500   32 entries of 24 bytes
-;   MB_MODS   0x7500 .. 0x7600   16 entries of 16 bytes
-;   MB_MODSTR 0x7600 .. 0x7700   the names, NUL terminated
+;   MB_MODS   0x7500 .. 0x7510   one entry of 16 bytes
+;   MB_MODSTR 0x7600 .. 0x7608   "ramdisk", NUL terminated
 ;                     .. 0x7C00  stack, growing down from STAGE2_STACK
 MB_MODS             equ 0x7500
-MB_MODS_MAX         equ 16
 MB_MOD_SIZE         equ 16          ; mod_start, mod_end, cmdline, reserved
 MB_MODSTR           equ 0x7600
-MB_MODSTR_MAX       equ 256
 
-; The table in stage 2 that says where the modules are. Written into the image
-; by the Makefile after the programs are built, exactly as s2_kernel_sectors
-; is, and read by stage 2 at run time. Both sides code to these offsets, so
-; they are stated once here rather than twice in two languages.
-;
-;   file offset 4  .. 11   'TOMATOS2'      the magic the Makefile asserts
-;               12 .. 15   kernel sectors
-;               16 .. 19   module count
-;               20 ..      MB_MODS_MAX entries of S2MOD_ENTRY_SIZE:
-;                            +0  dword  first LBA of this module
-;                            +4  dword  its length in bytes
-;                            +8  16     its name, NUL padded
-;
-; The name is what the kernel takes as the module's command line, and the
-; first word of that is what "ps" and the shell call the program. Sixteen
-; bytes is more than the eight a FAT 8.3 name allows, so nothing that fits on
-; the disk fails to fit here.
-S2HDR_MODCOUNT_OFF  equ 16
-S2HDR_MODTAB_OFF    equ 20
-S2MOD_ENTRY_SIZE    equ 24
-S2MOD_LBA_OFF       equ 0
-S2MOD_BYTES_OFF     equ 4
-S2MOD_NAME_OFF      equ 8
-S2MOD_NAME_MAX      equ 16
-
-; MODULES_LBA + MODULES_MAX_SECTORS. The 32 MB image keeps about 15000
-; clusters of 2 KiB after it, comfortably FAT16 (which needs at least 4085).
-RESERVED_SECTORS    equ 5136
+; KERNEL_LBA + KERNEL_MAX_SECTORS: the volume's reserved area is exactly the
+; boot chain. The 32 MB image keeps about 16100 clusters of 2 KiB after it,
+; comfortably FAT16 (which needs at least 4085).
+RESERVED_SECTORS    equ 1040
 
 ; Real mode load addresses. Everything below 0x7C00 up to 0x0500 is free,
 ; and 0x7E00 upward is free until the BIOS data at 0x9FC00.

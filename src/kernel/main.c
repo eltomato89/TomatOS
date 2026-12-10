@@ -231,17 +231,12 @@ extern char usertext_end[];
 /* Column widths of the tables "ps" prints. printf() has no field widths, so
 *  every column is padded by hand -- see mem_print_right() for the numbers and
 *  ps_print_left() for the names. A name column of 20 leaves room for the
-*  module names a "module" line in grub.cfg realistically carries and still
-*  keeps the whole row inside 80 columns. */
+*  program names /BIN realistically holds and still keeps the whole row
+*  inside 80 columns. */
 #define PS_NAME_WIDTH    20
 #define PS_SIZE_WIDTH    10
 #define PS_PID_WIDTH     3
 
-/* How many program starts the shell remembers. The list exists for one
-*  question only -- which pid and which address space every instance got --
-*  and that question is about the recent ones, so the oldest entry drops out
-*  when the table is full rather than the table growing without end. */
-#define PS_INSTANCES     8
 
 /* --- filesystem --------------------------------------------------------- */
 
@@ -301,6 +296,9 @@ extern char usertext_end[];
 /* The program the shell starts by itself when the machine came up with a
 *  framebuffer: the desktop. See run_autostart(). */
 #define AUTOSTART_PROGRAM "gui"
+
+/* Longest autostart line, the program and its arguments. */
+#define RUN_AUTOSTART_MAX 128
 
 /* What the shell prints before each command. Given to scan() as well,
 *  which prints it again when the screen comes back to the console with a
@@ -862,7 +860,6 @@ void memory(char *cmd);
 void paging(char *cmd);
 void usermode(char *cmd);
 void processes(char *cmd);
-void execute(char *cmd);
 void diskfree(char *cmd);
 void graphics(char *cmd);
 void listpci(char *cmd);
@@ -896,9 +893,6 @@ static void user_isolation(void);
 static void user_check(int ok);
 
 static void ps_print_left(const char *text, int width);
-static void ps_modules(void);
-static void ps_instances(void);
-static void exec_remember(int pid, addrspace_t space, const char *name);
 
 static void fs_print_right_text(const char *text, int width);
 static int  fs_drives_found(void);
@@ -912,7 +906,7 @@ static const char *run_arguments(char *cmd);
 static void run_wait(int pid, const char *name);
 static void run_not_found(const char *word, const char *path);
 static void run_program(const char *word, char *cmd);
-static void run_autostart(const char *word);
+static void run_autostart(const char *line);
 static void help_programs(void);
 
 static void gfx_statusbar_hold(void);
@@ -1143,7 +1137,6 @@ void main()
 		else if(strcmp(word, "page") == 0) paging(cmd);
 		else if(strcmp(word, "user") == 0) usermode(cmd);
 		else if(strcmp(word, "ps") == 0) processes(cmd);
-		else if(strcmp(word, "exec") == 0) execute(cmd);
 		else if(strcmp(word, "df") == 0) diskfree(cmd);
 		else if(strcmp(word, "gfx") == 0)
 		{
@@ -2950,7 +2943,7 @@ void usermode(char *cmd)
 	}
 }
 
-/* --- ps and exec --------------------------------------------------------- */
+/* --- ps ------------------------------------------------------------------- */
 
 /* Prints text left-aligned in a field of the given width, the counterpart to
 *  mem_print_right() for the name columns. At most width - 1 characters are
@@ -2973,251 +2966,22 @@ static void ps_print_left(const char *text, int width)
 	}
 }
 
-/* What "exec" has started, in the order it started it. Only the shell writes
-*  this, and only from the command it is running, so no locking is involved.
+/* "ps": the task table, printed by the task manager -- tasks.c owns the
+*  table and nothing exports it yet.
 *
-*  The address space is recorded rather than only looked up later, because it
-*  is the answer to "did this instance get one of its own": two rows naming
-*  the same program with two different directories say that outright. It is
-*  also what tells a slot that has been reused from the task that is still in
-*  it -- see ps_instances(). */
-static int      exec_inst_pid[PS_INSTANCES];
-static uint32_t exec_inst_space[PS_INSTANCES];
-static char     exec_inst_name[PS_INSTANCES][PS_NAME_WIDTH];
-static int      exec_inst_used = 0;
-
-static void exec_remember(int pid, addrspace_t space, const char *name)
-{
-	int i;
-	int j;
-
-	if(exec_inst_used == PS_INSTANCES)
-	{
-		/* The oldest entry drops out and the rest keeps its order, so the
-		   list still reads from top to bottom in the order things started. */
-		for(i = 1; i < PS_INSTANCES; i++)
-		{
-			exec_inst_pid[i - 1] = exec_inst_pid[i];
-			exec_inst_space[i - 1] = exec_inst_space[i];
-
-			for(j = 0; j < PS_NAME_WIDTH; j++)
-			{
-				exec_inst_name[i - 1][j] = exec_inst_name[i][j];
-			}
-		}
-
-		exec_inst_used--;
-	}
-
-	i = exec_inst_used;
-	exec_inst_pid[i] = pid;
-	exec_inst_space[i] = (uint32_t)space;
-
-	/* Bounded copy -- there is no strncpy() here, and a module name is not
-	   under this file's control. */
-	for(j = 0; j < PS_NAME_WIDTH - 1 && name[j] != EOS; j++)
-	{
-		exec_inst_name[i][j] = name[j];
-	}
-	exec_inst_name[i][j] = EOS;
-
-	exec_inst_used++;
-}
-
-/* The modules the bootloader handed over, i.e. what "exec" can be asked for.
-*  No modules is a normal state, not an error: "make run" boots the kernel on
-*  its own, and so does an ISO built before programs existed. exec_init() then
-*  simply recorded nothing and the table is empty. */
-static void ps_modules(void)
-{
-	int count;
-	int i;
-
-	count = exec_module_count();
-
-	printf("Modules the bootloader passed:\n");
-
-	if(count == 0)
-	{
-		printf("  None -- this kernel was booted without any, so there is\n");
-		printf("  nothing for \"exec\" to load.\n");
-		return;
-	}
-
-	/* The header is padded to the same widths as the rows below: two leading
-	   spaces, the number, two spaces, the name field, and the size field --
-	   the five spaces before "Bytes" are what right-aligns it over the
-	   numbers. */
-	printf("  Nr  ");
-	ps_print_left("Name", PS_NAME_WIDTH);
-	printf("     Bytes\n");
-
-	for(i = 0; i < count; i++)
-	{
-		printf("  ");
-		mem_print_right((uint32_t)i, 2);
-		printf("  ");
-		ps_print_left(exec_module_name(i), PS_NAME_WIDTH);
-		mem_print_right(exec_module_size(i), PS_SIZE_WIDTH);
-		printf("\n");
-	}
-}
-
-/* The instances "exec" has started, with the address space each one was given.
-*
-*  Whether an instance is still there is asked of the task manager rather than
-*  assumed: taskmgr_task_space() returns 0 once a task is gone and its
-*  directory has been reaped. Comparing the answer with what was recorded also
-*  covers the case that matters for a pid -- pids are slot numbers here, so a
-*  later task can inherit the number, and it will not inherit the directory. */
-static void ps_instances(void)
-{
-	addrspace_t space;
-	int i;
-
-	if(exec_inst_used == 0) return;
-
-	printf("Started with \"exec\":\n");
-	printf("  Pid  ");
-	ps_print_left("Program", PS_NAME_WIDTH);
-	printf("Address space\n");
-
-	for(i = 0; i < exec_inst_used; i++)
-	{
-		printf("  ");
-		mem_print_right((uint32_t)exec_inst_pid[i], PS_PID_WIDTH);
-		printf("  ");
-		ps_print_left(exec_inst_name[i], PS_NAME_WIDTH);
-		page_print_hex(exec_inst_space[i], 8);
-
-		space = taskmgr_task_space(exec_inst_pid[i]);
-		if(space == exec_inst_space[i])
-		{
-			printf("  live\n");
-		} else {
-			printf("  ended\n");
-		}
-	}
-}
-
-/* "ps": what is loaded, what has been started from it, and what is running.
-*
-*  The last of those three is left to taskmgr_list_tasks() instead of being
-*  printed here, and that is a deliberate choice rather than laziness. The task
-*  table lives in tasks.c and nothing exports it -- there is no call that hands
-*  out a pid, a name or a state for a slot, only the one that prints them. A
-*  listing written here could therefore not show anything that listing does not
-*  already show; it could only duplicate the walk over a table it cannot see,
-*  and drift from it the day a state is added.
-*
-*  What this file can add is the part tasks.c knows nothing about: which
-*  program a task came from, and which of the modules is which. Hence the two
-*  tables above and the task manager's own below. */
+*  Until v0.9 this also listed the boot modules and what "exec" had started
+*  from them. The modules are gone (every program is a file in /BIN), and
+*  "exec" went with them: typing a program's name runs it. */
 void processes(char *cmd)
 {
 	if(prmc(cmd) != 0)
 	{
 		printf("Syntax: ps\n");
-		printf("\t          List the loaded modules, the programs started\n");
-		printf("\t          from them and the running tasks\n");
+		printf("\t          List the running tasks\n");
 		return;
 	}
-
-	ps_modules();
-	printf("\n");
-	ps_instances();
-	if(exec_inst_used != 0) printf("\n");
 
 	taskmgr_list_tasks();
-}
-
-/* "exec NAME": load the module of that name into an address space of its own
-*  and run it.
-*
-*  Nothing here is shared with a previous run of the same program. exec_spawn()
-*  builds a fresh space, loads the segments into it and returns a task that is
-*  suspended -- so the same name can be started as often as there are free task
-*  slots and free frames, and every instance gets its own directory, its own
-*  copy of the segments and its own .bss. "ps" shows that as two rows with the
-*  same program name and two different address spaces.
-*
-*  The window between exec_spawn() and taskmgr_task_start() is what makes the
-*  space printable at all: the task exists, it has its directory, and it has
-*  not executed an instruction yet, so taskmgr_task_space() can simply be asked
-*  instead of sampling CR3 from the timer the way the ring 3 demo has to. */
-void execute(char *cmd)
-{
-	char name[100];
-	addrspace_t space;
-	int index;
-	int pid;
-
-	if(prmc(cmd) == 0)
-	{
-		printf("Syntax: exec NAME\n");
-		printf("\t          Load the module NAME and run it as a ring 3 task\n");
-		printf("\t          \"ps\" lists the names there are\n");
-		return;
-	}
-
-	/* prmv() hands back a pointer into one static buffer, so the name is
-	   copied out before anything else calls prmv() again. */
-	strcpy(name, prmv(1, cmd));
-
-	/* Programs can come from two places now: a bootloader module, or a file
-	   on the mounted filesystem. exec_module_find() looks in both, so this
-	   only gives up when neither source exists at all. */
-	if(exec_module_count() == 0 && !fat_mounted())
-	{
-		printf("exec: no modules were passed and no filesystem is mounted --\n");
-		printf("      there is nothing to run. \"ps\" and \"df\" say the same.\n");
-		return;
-	}
-
-	index = exec_module_find(name);
-	if(index < 0)
-	{
-		printf("exec: no module called \"%s\" -- \"ps\" lists what there is.\n",
-		       name);
-		return;
-	}
-
-	/* A program that cannot be loaded says why: exec_last_error() carries the
-	   reason the loader refused it -- not an ELF, wrong machine, no free
-	   frame -- which is a good deal more use than a bare failure. */
-	pid = exec_spawn(index, 0, TASK_PRIORITY_NORMAL);
-	if(pid < 0)
-	{
-		printf("exec: %s could not be loaded: %s\n", name, exec_last_error());
-		return;
-	}
-
-	space = taskmgr_task_space(pid);
-
-	printf("Loaded %s:\n", name);
-	printf("  Module:  %i, %u bytes\n", index, (int)exec_module_size(index));
-	printf("  Task:    pid %i, priority %i, suspended so far\n",
-	       pid, TASK_PRIORITY_NORMAL);
-	printf("  Space:   ");
-	page_print_hex((uint32_t)space, 8);
-
-	/* A user task without a directory of its own is a contradiction -- the
-	   loader wrote the segments into one, so there has to be one. If the task
-	   manager says otherwise, the task is taken back down rather than started
-	   into whatever it would be running in. */
-	if(space == 0)
-	{
-		printf("  no address space of its own -- not started\n");
-		taskmgr_task_abort(pid, 0, "no address space");
-		return;
-	}
-
-	printf("  private to pid %i, the program is loaded in it\n", pid);
-
-	exec_remember(pid, space, name);
-	taskmgr_task_start(pid);
-
-	printf("  Started. \"ps\" shows it for as long as it runs.\n");
 }
 
 /* --- df ------------------------------------------------------------------
@@ -3493,10 +3257,7 @@ static char run_path_buf[BIN_PATH_MAX];
 *  typed anyway gets no second one, so it does not become /BIN/CAT.ELF.ELF.
 *  It is not a name this shell would ever print -- "help"
 *  lists the programs without it -- but it is what somebody who has just read
-*  a module list or a directory listing will type, and the module lookup in
-*  exec.c ignores the extension for exactly the same reason. The two halves
-*  of "is there a program called this" have to agree on what the name is, or
-*  the same word finds a program on one machine and not on the next. */
+*  a directory listing will type. */
 static const char *run_path(const char *word)
 {
 	int len;
@@ -3705,67 +3466,24 @@ static void run_wait(int pid, const char *name)
 /* What the shell says when a word is neither a built-in command nor a program
 *  anywhere it looked.
 *
-*  The old wording described one machine: it said the word was not in BIN_DIR
-*  and, when nothing was mounted, went straight into the ATA driver's account
-*  of finding no drive. On a machine that boots off a USB stick that is not
-*  merely incomplete, it is untrue in the part that matters. Such a machine
-*  has its programs -- they came in as modules -- and it will never have a
-*  mounted volume, because the ATA driver speaks to IDE controllers through
-*  port I/O and a USB stick is not one. Explaining a missing command with "no
-*  drive was found" sends the user looking for a disk that was never going to
-*  be there, when the real answer is that this particular program was not
-*  built into the image.
-*
-*  So the message reports the machine it is printed on: both places that were
-*  searched, what each of them actually held, and the one thing that would
-*  make the command exist. The unmounted volume is still explained -- it is a
-*  fact about the machine -- but it is one of two lines rather than the whole
-*  answer, and it no longer stands where the reason should be.
-*
 *  path is the file this word would have named, or 0 when no file on a FAT
 *  volume could ever be called that. */
 static void run_not_found(const char *word, const char *path)
 {
-	int mods;
-
-	mods = exec_module_count();
-
 	printf("Unknown command: %s\n", word);
 	printf("      Not built in, and no program of that name was found.\n");
-	printf("      Two places were searched:\n");
-
-	if(mods == 0)
-	{
-		printf("      - modules: none were passed to this kernel, so nothing\n");
-		printf("        was built into the boot image to run.\n");
-	} else {
-		printf("      - modules: %i came with the boot image, none of them\n",
-		       mods);
-		printf("        called that. \"ps\" lists them by the name they answer to.\n");
-	}
 
 	if(!fat_mounted())
 	{
-		printf("      - disk: nothing is mounted, so there is no %s to look in.\n",
+		printf("      Nothing is mounted, so there is no %s to look in.\n",
 		       BIN_DIR);
 		fs_explain_unmounted();
 	} else if(path == 0) {
-		printf("      - disk: no file can be called that, so nothing in %s\n",
+		printf("      No file can be called that, so nothing in %s could\n",
 		       BIN_DIR);
-		printf("        could ever carry it.\n");
+		printf("      ever carry it.\n");
 	} else {
-		printf("      - disk: there is no %s on the mounted volume.\n", path);
-	}
-
-	/* The one line that says what to do about it, and it depends on which
-	   machine this is. With modules and no volume there is nowhere to put a
-	   program at runtime, so the answer is the build; with a volume there
-	   is, so the answer is the directory. */
-	if(mods > 0 && !fat_mounted())
-	{
-		printf("      Everything this machine can run came with its boot image,\n");
-		printf("      so a missing program is one that was not built into it.\n");
-	} else if(fat_mounted()) {
+		printf("      There is no %s on the mounted volume.\n", path);
 		printf("      Put the program in %s as a %s file to add it.\n",
 		       BIN_DIR, BIN_EXT);
 	}
@@ -3776,41 +3494,27 @@ static void run_not_found(const char *word, const char *path)
 /* A word the built-in list did not know: look for a program of that name and
 *  run it, and only say "Unknown command" when there is none.
 *
-*  Two places hold programs and they are asked in this order: the file
-*  run_path() names first, the bootloader module of the same name second --
-*  the order and the fallback spawnv() has too (exec_spawn_vec()), and the
-*  module is found the same way, by exec_module_for_path(), so a word and the
-*  path it stands for find the same program from the Terminal and from a
-*  program. That order is the one a machine with a disk already had, and it
-*  is kept deliberately -- a program copied onto the volume is the one
-*  somebody put there most recently, and a module is what the image was built
-*  with months ago, so the disk is the place an update can appear. A machine
-*  with no volume simply never gets a hit in the first place and falls
-*  through to the second, which is the whole point: the module path must not
-*  sit behind a "nothing is mounted" check that gives up before reaching it.
+*  Programs are files, and run_path() says which file a word names: /BIN/
+*  plus the word in upper case plus .ELF, or the word itself when it is a
+*  path. Until v0.9 a boot module of the same name was the fallback; the
+*  machine that needed it mounts the boot RAM disk now, where the same file
+*  is.
 *
 *  The file is looked up with fat_size() before exec_spawn_path() is asked to
 *  load it, and that is not a redundant walk of the directory. It separates
 *  the two answers the user needs to be able to tell apart: a name that is on
-*  no disk is not yet an error -- there may well be a module of that name --
-*  while a name that IS there and will not load is a broken program and
-*  deserves the loader's own reason for refusing it. Without the lookup a
-*  broken file would fall through to the modules and be reported as a missing
-*  command. */
+*  no disk is a missing command, while a name that IS there and will not load
+*  is a broken program and deserves the loader's own reason for refusing it. */
 static void run_program(const char *word, char *cmd)
 {
 	const char *path;
 	const char *args;
-	const char *from;
 	uint32_t size;
-	int index;
 	int len;
 	int pid;
 
 	/* Read before anything is spawned, because it points into the caller's
-	   own line and both sources are handed the very same string. Where the
-	   bytes of a program came from is not something the program should be
-	   able to tell from its own argv. */
+	   own line. */
 	args = run_arguments(cmd);
 
 	/* prmv() keeps 99 characters of a word and drops the rest without a
@@ -3821,35 +3525,25 @@ static void run_program(const char *word, char *cmd)
 	len  = (int)strlen(word);
 	path = (cmd[len] == EOS || cmd[len] == ' ') ? run_path(word) : 0;
 
-	if(path != 0 && fat_mounted() && fat_size(path, &size) == 0)
-	{
-		from = path;
-		pid  = exec_spawn_path(path, args, TASK_PRIORITY_NORMAL);
-	}
-	else if((index = (path != 0) ? exec_module_for_path(path)
-	                             : exec_module_lookup(word)) >= 0)
-	{
-		from = "the module of that name";
-		pid  = exec_spawn(index, args, TASK_PRIORITY_NORMAL);
-	}
-	else
+	if(path == 0 || !fat_mounted() || fat_size(path, &size) != 0)
 	{
 		run_not_found(word, path);
 		return;
 	}
+
+	pid = exec_spawn_path(path, args, TASK_PRIORITY_NORMAL);
 
 	/* Everything the loader can refuse -- a text file with the right name, a
 	   truncated ELF, a 64-bit binary, no free frame -- comes back here as one
 	   negative return with the reason in exec_last_error(). */
 	if(pid < 0)
 	{
-		printf("%s: %s could not be loaded: %s\n", word, from,
+		printf("%s: %s could not be loaded: %s\n", word, path,
 		       exec_last_error());
 		return;
 	}
 
-	/* The task comes back suspended, which is what let "exec" print the
-	   address space before anything ran. Nothing needs printing here: the
+	/* The task comes back suspended. Nothing needs printing here: the
 	   program's own output is the answer to the command, and a shell that
 	   announces every start would bury it. A Ctrl+C a program noted
 	   before this one (tty.c) was for that program and is forgotten
@@ -3875,8 +3569,11 @@ static void run_program(const char *word, char *cmd)
 *  A program that is not there is passed over in silence, and that is checked
 *  here rather than left to run_program(): its "Unknown command" is a fine
 *  answer to somebody who typed a word and a baffling first thing to see on a
-*  machine whose image was simply built without a desktop. The two places are
-*  the ones run_program() would look in, asked the same way.
+*  machine whose volume simply has no desktop on it.
+*
+*  line is a whole command line -- the program and its arguments -- because
+*  that is what /ETC/SYSTEM.CFG's "autostart" holds (config.c). An empty one
+*  starts nothing.
 *
 *  Then it is exactly the command typed by hand, through the same path, so it
 *  is treated the same way: once it has the screen it runs beside the shell
@@ -3886,22 +3583,28 @@ static void run_program(const char *word, char *cmd)
 *  The announcement goes to the console, which the serial port mirrors: it is
 *  the last line anybody sees in a text-only boot log before the desktop's own
 *  "gui: desktop up". */
-static void run_autostart(const char *word)
+static void run_autostart(const char *line)
 {
 	const char *path;
-	char cmd[16];
+	char cmd[RUN_AUTOSTART_MAX];
+	char word[RUN_AUTOSTART_MAX];
 	uint32_t size;
-	int found;
+	int i;
 
-	if(!fbcon_active() || !boot_gui_wanted())
+	if(line == 0 || !fbcon_active() || !boot_gui_wanted())
 		return;
 
-	found = (exec_module_lookup(word) >= 0);
-	path  = found ? 0 : run_path(word);
-	if(path != 0 && fat_mounted() && fat_size(path, &size) == 0)
-		found = 1;
+	while(*line == ' ') line++;
+	if((int)strlen(line) >= RUN_AUTOSTART_MAX || *line == EOS)
+		return;
 
-	if(!found)
+	strcpy(cmd, line);
+	for(i = 0; cmd[i] != EOS && cmd[i] != ' '; i++)
+		word[i] = cmd[i];
+	word[i] = EOS;
+
+	path = run_path(word);
+	if(path == 0 || !fat_mounted() || fat_size(path, &size) != 0)
 		return;
 
 	printf("Starting the desktop -- its Terminal is this shell, and Escape\n");
@@ -3909,9 +3612,6 @@ static void run_autostart(const char *word)
 	kb_flush();
 	getchn();
 
-	/* run_program() wants the whole line in a buffer of the caller's, the
-	   way scan() leaves it; for a bare program name that is the name. */
-	strcpy(cmd, word);
 	run_program(word, cmd);
 }
 
@@ -9656,19 +9356,15 @@ void netstat(char *cmd)
 	net_show_tcp();
 }
 
-/* The other half of what can be typed: the programs. There are two sources of
-*  them and both are listed, because both are typed the same way -- the ones
-*  the bootloader handed over as modules, and the ones sitting in BIN_DIR on
-*  the mounted volume. A machine usually has one or the other.
+/* The other half of what can be typed: the programs, which are the files in
+*  BIN_DIR on the mounted volume -- the disk, or the boot RAM disk on a
+*  machine that cannot read its disk.
 *
 *  Read off the disk rather than written out here, and that is worth the
 *  twenty lines it costs. A hardcoded list would be a promise this file cannot
-*  keep -- the programs are separate binaries now, added by dropping a name
-*  into the Makefile, and the day somebody does that the kernel would have to
-*  be edited too or "help" would start lying. Worse, it would go on listing
-*  "ls" on a machine that booted without a disk, which is precisely the
-*  situation where the difference between a built-in command and a program
-*  becomes visible and the user needs to be told about it.
+*  keep -- the programs are separate binaries, added by dropping a name into
+*  the Makefile, and the day somebody does that the kernel would have to be
+*  edited too or "help" would start lying.
 *
 *  So the listing is the directory, and when there is no directory it says so
 *  and why. The names lose their extension because that is how they are
@@ -9680,37 +9376,11 @@ static void help_programs(void)
 	char found[BIN_LIST_MAX + 5];
 	int index;
 	int shown;
-	int mods;
 	int upper;
 	int len;
 	int ext;
 	int i;
 	int rc;
-
-	/* The modules first, and they are listed here rather than only under
-	   "ps" because on a machine that boots off a medium the kernel cannot
-	   read afterwards -- a USB stick, where the ATA driver has nothing to
-	   talk to -- they are the ONLY programs there are. A "help" that showed
-	   nothing but an empty /BIN on such a machine would say the thing has no
-	   programs at all, which is exactly wrong. They are typed like any other
-	   command; where a program came from is not part of its name. */
-	mods = exec_module_count();
-
-	if(mods > 0)
-	{
-		printf("Programs the boot image brought along, typed by name:\n");
-
-		for(i = 0; i < mods; i++)
-		{
-			if((i % BIN_PER_LINE) == 0) printf("\t");
-			ps_print_left(exec_module_name(i), BIN_NAME_WIDTH);
-			if((i % BIN_PER_LINE) == BIN_PER_LINE - 1) printf("\n");
-		}
-
-		if((mods % BIN_PER_LINE) != 0) printf("\n");
-
-		printf("  %i module(s), run with their arguments as typed.\n", mods);
-	}
 
 	printf("Programs in %s, typed by name without the extension:\n", BIN_DIR);
 
@@ -9803,8 +9473,7 @@ void help(void)
 	printf("\tpage      Show paging state, page -t tests paging\n");
 	printf("\tuser      Ring 3 demo, user -t tests the system calls,\n");
 	printf("\t          user -i tests the address space isolation\n");
-	printf("\tps        List the loaded modules and the running tasks\n");
-	printf("\texec      exec NAME runs the module NAME as a ring 3 task\n");
+	printf("\tps        List the running tasks\n");
 	printf("\tdf        Show the mounted filesystem and the drives found\n");
 	printf("\tgfx       Draw the graphics demo, gfx -t tests the surface\n");
 	printf("\t          it draws on, gfx -i shows the mode booted into\n");

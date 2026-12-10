@@ -1,22 +1,18 @@
 /* TomatOS - v0.1 pre Alpha
 *  By:   Jens Köhler (eltomato@googlemail.com)
-*  Desc: Turns a bootloader module or a file on disk into a running ring 3 task.
+*  Desc: Turns a program file on the mounted volume into a running ring 3 task.
 *
-*  Two halves, and they meet only through the module table in the middle:
+*  exec_spawn_path() and exec_spawn_vec() load one program. They parse the
+*  ELF32 headers, allocate a frame for every page the PT_LOAD segments cover,
+*  copy the file contents in, leave the rest zero (that is .bss) and map the
+*  pages into the address space of a task that was created suspended for
+*  exactly this purpose. Only when the whole image is in place does the task
+*  learn its entry point; the caller then starts it.
 *
-*    - exec_init() records what GRUB loaded next to the kernel. Everything in
-*      the multiboot module list is PHYSICAL and comes from outside the
-*      kernel, so every address is range checked against DIRECT_MAP_LIMIT
-*      before a pointer is built from it with P2V(). The same discipline the
-*      pmm applies to the memory map applies here: a bootloader that hands us
-*      nonsense must produce "no modules", never a fault.
-*
-*    - exec_spawn() loads one of them. It parses the ELF32 headers, allocates
-*      a frame for every page the PT_LOAD segments cover, copies the file
-*      contents in, leaves the rest zero (that is .bss) and maps the pages
-*      into the address space of a task that was created suspended for exactly
-*      this purpose. Only when the whole image is in place does the task learn
-*      its entry point; the caller then starts it.
+*  Until v0.9 a program could also come from a multiboot module the
+*  bootloader put next to the kernel. Those are gone: every program is a file
+*  in /BIN, and the machine that cannot read its own disk mounts the boot RAM
+*  disk instead (src/fs/ramdisk.c), where the same files are.
 *
 *  Two details that decide whether a program runs or dies mysteriously:
 *
@@ -154,46 +150,16 @@
 /* Address part of a page aligned address; the low 12 bits are the offset. */
 #define PAGE_ADDR_MASK  0xFFFFF000UL
 
-/* Longest module name kept, including the terminator. Names come from the
-*  bootloader command line and are only ever compared and printed. */
+/* Longest task name kept, including the terminator: the last component of
+*  the program's path, which is only ever compared and printed. */
 #define EXEC_NAME_MAX   32
-
-/* What module_name_from_cmdline() was able to make of a command line.
-*
-*  Anything other than EXEC_NAME_OK means the name now in the table is not the
-*  one the bootloader wrote: it is a placeholder, or it is the front of a
-*  string that did not fit. That matters to somebody sitting in front of the
-*  machine, because a name the kernel had to invent or cut short is a name
-*  that cannot be typed - so exec_init() prints the reason rather than leaving
-*  a module that quietly answers to nothing. */
-#define EXEC_NAME_OK    0
-#define EXEC_NAME_NONE  1	/* no command line, or one outside the mapping */
-#define EXEC_NAME_BLANK 2	/* a command line of nothing but blanks        */
-#define EXEC_NAME_CUT   3	/* first word longer than the buffer holds     */
 
 /* Same size as task_settings.error, so an error can be handed to
 *  taskmgr_task_abort() without being truncated there. */
 #define EXEC_ERROR_MAX  128
 
-/* How far into a module command line the loader is willing to read before it
-*  gives up on finding a terminator. Protects against a string that the
-*  bootloader left unterminated. */
-#define EXEC_CMDLINE_MAX 256
-
 /* error_no a task aborted by the loader carries. The text says the rest. */
 #define EXEC_ABORT_ERRNO 1
-
-/* Longest path to a program file that can be remembered in the table below,
-*  including the terminator. exec_spawn_path() itself has no such limit - it
-*  reads through the caller's string. */
-#define EXEC_PATH_MAX   64
-
-/* How many files exec_module_find() keeps resolved at a time, and where
-*  their indices start. The gap to EXEC_MAX_MODULES is deliberate: an index
-*  is either a module or a file, never both, and a stale one is rejected
-*  rather than silently landing on the wrong program. */
-#define EXEC_MAX_FILES  4
-#define EXEC_FILE_INDEX_BASE 1000
 
 /* Everything in front of the last program header, i.e. e_phoff plus the
 *  table, is what a file image keeps in the heap. Real linkers put the table
@@ -250,25 +216,6 @@ static const char *const exec_default_env[] =
 };
 #define EXEC_DEFAULT_ENVC  ((int)(sizeof(exec_default_env) / sizeof(exec_default_env[0])))
 
-/* A module as the kernel keeps it: the bootloader's physical range, boiled
-*  down to start and size, plus the name taken from its command line. */
-typedef struct
-{
-	uint32_t start;			/* PHYSICAL address of the first byte */
-	uint32_t size;
-	char     name[EXEC_NAME_MAX];
-} exec_module;
-
-/* A file the name resolution below has found on the mounted volume. Only the
-*  path is authoritative; size and name are what the shell prints. */
-typedef struct
-{
-	char     path[EXEC_PATH_MAX];
-	char     name[EXEC_NAME_MAX];
-	uint32_t size;
-	int      used;
-} exec_file;
-
 /* Where the bytes of a program image come from. The loader below never
 *  touches a module or a file directly, it asks this:
 *
@@ -299,12 +246,6 @@ typedef struct
 	const char *text;
 	uint32_t    len;		/* without a terminator, there is none yet */
 } exec_word;
-
-static exec_module modules[EXEC_MAX_MODULES];
-static int         module_count = 0;
-
-static exec_file   files[EXEC_MAX_FILES];
-static int         file_next = 0;
 
 static char last_error[EXEC_ERROR_MAX] = "";
 
@@ -375,397 +316,6 @@ static void name_from_path(const char *path, char *dest, int max)
 		copy_bounded(dest, path, max);
 	else
 		copy_bounded(dest, path + last + 1, max);
-}
-
-/* --- What counts as the same program name --------------------------------
-*
-*  One program has two names on this machine, and they are not spelled the
-*  same. On a FAT volume it is HELLO.ELF, upper case with an extension,
-*  because the Makefile copies the programs into /BIN under 8.3 names -- a
-*  convention, since fat.c reads long names and ignores case, and the
-*  shell's run_path() finds a longer one just as well. As a module it is
-*  whatever word the bootloader's command line begins with, and both
-*  grub.cfg and our own stage 2 write that in lower case and without an
-*  extension. A user types neither of those. A user types "hello".
-*
-*  So names are compared by what they mean rather than by how they are
-*  spelled: case is folded, and a trailing ".elf" is not part of the name at
-*  all. The extension belongs to the mechanism that stores the program, and
-*  the mechanism is precisely what differs between the two places a program
-*  can come from - making it decide whether a command exists would be letting
-*  the boot medium rename the program.
-*
-*  This is what keeps the two lookups from disagreeing. The shell turns a
-*  typed word into /BIN/NAME.ELF for the file half; the module half now
-*  answers to the same four spellings - "hello", "HELLO", "hello.elf" and
-*  "HELLO.ELF" - so a machine that runs a program off the disk and a machine
-*  that runs the same program out of a module are typed at identically. */
-
-/* ASCII case folding, which is all these names need: everything outside
-*  A..Z is already what it has to be. */
-static char name_fold(char c)
-{
-	if (c >= 'A' && c <= 'Z') return (char)(c - 'A' + 'a');
-
-	return c;
-}
-
-/* Length of a name with a trailing ".elf" taken off, in any mixture of case.
-*  A name that is nothing BUT the extension keeps it: ".elf" is a strange
-*  thing to call a program, but it is a name, and stripping it would leave
-*  nothing left to compare. */
-static int name_len_bare(const char *name)
-{
-	int n;
-
-	n = (int)strlen(name);
-
-	if (n > 4 && name[n - 4] == '.' &&
-	    name_fold(name[n - 3]) == 'e' &&
-	    name_fold(name[n - 2]) == 'l' &&
-	    name_fold(name[n - 1]) == 'f')
-		n -= 4;
-
-	return n;
-}
-
-/* Non-zero if the two names stand for the same program under the rules
-*  above. An empty name matches nothing, not even another empty one - a word
-*  that is not there cannot name a program. */
-static int name_equal(const char *a, const char *b)
-{
-	int len;
-	int i;
-
-	len = name_len_bare(a);
-
-	if (len == 0 || len != name_len_bare(b)) return 0;
-
-	for (i = 0; i < len; i++)
-	{
-		if (name_fold(a[i]) != name_fold(b[i])) return 0;
-	}
-
-	return 1;
-}
-
-/* Non-zero if [phys, phys + len) lies inside the window P2V() describes.
-*  Written without an addition that could wrap: the length is compared
-*  against the room left above phys, not against phys + len. */
-static int phys_range_ok(uint32_t phys, uint32_t len)
-{
-	if (phys > DIRECT_MAP_LIMIT) return 0;
-	if (len == 0) return 1;
-	return len <= DIRECT_MAP_LIMIT - phys + 1;
-}
-
-/* --- The module list ------------------------------------------------------ */
-
-/* First word of a module command line, which is what the kernel uses as the
-*  module's name. The command line address is physical and may be absent,
-*  outside the direct mapping or not terminated at all - all three end up as
-*  "?" rather than as a fault.
-*
-*  The return value is one of the EXEC_NAME_* codes and says whether dest is
-*  the name the bootloader wrote or something this function had to invent. The
-*  caller is the one that can put a module number to it, so the complaining is
-*  done there and not here. */
-static int module_name_from_cmdline(uint32_t phys, char *dest)
-{
-	const char *cmd;
-	uint32_t    room;
-	int         limit;
-	int         start;
-	int         i;
-
-	copy_bounded(dest, "?", EXEC_NAME_MAX);
-
-	if (phys == 0 || phys > DIRECT_MAP_LIMIT) return EXEC_NAME_NONE;
-
-	/* Never read past the end of the direct mapping, however long the
-	*  string claims to be. */
-	room  = DIRECT_MAP_LIMIT - phys + 1;
-	limit = EXEC_CMDLINE_MAX;
-	if (room < (uint32_t)limit) limit = (int)room;
-
-	cmd = (const char *)P2V(phys);
-
-	start = 0;
-	while (start < limit && (cmd[start] == ' ' || cmd[start] == '\t'))
-		start++;
-
-	if (start >= limit || cmd[start] == '\0') return EXEC_NAME_BLANK;
-
-	for (i = 0; start + i < limit && i < EXEC_NAME_MAX - 1; i++)
-	{
-		if (cmd[start + i] == '\0' || cmd[start + i] == ' ' ||
-		    cmd[start + i] == '\t')
-			break;
-
-		dest[i] = cmd[start + i];
-	}
-
-	dest[i] = '\0';
-
-	/* The loop can stop for three reasons and only one of them leaves a
-	*  whole name behind: the word ended. If instead the buffer ran out, or
-	*  the readable window did, what is in dest is the front of a longer
-	*  name. Clamped rather than refused - the module is perfectly loadable
-	*  and a program nobody can name is still better than no program at all -
-	*  but the caller has to be able to say so, because what is now in the
-	*  table is not what anybody would type. */
-	if (start + i >= limit) return EXEC_NAME_CUT;
-
-	if (cmd[start + i] != '\0' && cmd[start + i] != ' ' &&
-	    cmd[start + i] != '\t')
-		return EXEC_NAME_CUT;
-
-	return EXEC_NAME_OK;
-}
-
-void exec_init(multiboot_info *mbi)
-{
-	multiboot_module *mods;
-	uint32_t          count;
-	uint32_t          bytes;
-	uint32_t          start;
-	uint32_t          end;
-	uint32_t          i;
-	int               named;
-
-	module_count = 0;
-	exec_set_error("");
-
-	if (mbi == 0) return;
-	if ((mbi->flags & MULTIBOOT_INFO_MODS) == 0) return;
-	if (mbi->mods_count == 0 || mbi->mods_addr == 0) return;
-
-	count = mbi->mods_count;
-	if (count > EXEC_MAX_MODULES)
-	{
-		printf("EXEC: %d modules loaded, only the first %d are used\n",
-		       (int)count, (int)EXEC_MAX_MODULES);
-		count = EXEC_MAX_MODULES;
-	}
-
-	/* The array itself has to be readable before a single field of it is
-	*  looked at. count is already clamped, so the multiplication cannot
-	*  overflow. */
-	bytes = count * (uint32_t)sizeof(multiboot_module);
-	if (!phys_range_ok(mbi->mods_addr, bytes))
-	{
-		printf("EXEC: module list at 0x%X is outside the direct mapping\n",
-		       (int)mbi->mods_addr);
-		return;
-	}
-
-	mods = (multiboot_module *)P2V(mbi->mods_addr);
-
-	for (i = 0; i < count; i++)
-	{
-		start = mods[i].mod_start;
-		end   = mods[i].mod_end;
-
-		/* mod_end is the address behind the last byte. Anything else -
-		*  an empty or a reversed range - is a broken entry. */
-		if (end <= start)
-		{
-			printf("EXEC: module %d has an empty range, ignored\n", (int)i);
-			continue;
-		}
-
-		if (!phys_range_ok(start, end - start))
-		{
-			printf("EXEC: module %d at 0x%X is outside the direct mapping\n",
-			       (int)i, (int)start);
-			continue;
-		}
-
-		/* Everything the kernel keeps is copied out here, and that is the
-		*  point of this loop. The descriptor array belongs to the
-		*  bootloader and nothing below promises it stays where it is, so
-		*  no pointer into it survives this function: start and size are
-		*  values, and the name is a copy in the table's own buffer rather
-		*  than a pointer to the command line. What the kernel cannot copy
-		*  is the module's contents - they are far too big to duplicate and
-		*  are used in place - which is why pmm_init() locks the module
-		*  list, every module's bytes and every command line before the
-		*  frame allocator ever hands anything out. */
-		modules[module_count].start = start;
-		modules[module_count].size  = end - start;
-
-		named = module_name_from_cmdline(mods[i].cmdline,
-		                                 modules[module_count].name);
-
-		/* A module with no usable name is loadable but not typable, so
-		*  the reason is printed rather than left to be discovered as
-		*  "no module called that". */
-		if (named == EXEC_NAME_NONE)
-			printf("EXEC: module %d has no readable command line, it is called \"?\"\n",
-			       (int)i);
-		else if (named == EXEC_NAME_BLANK)
-			printf("EXEC: module %d has a blank command line, it is called \"?\"\n",
-			       (int)i);
-		else if (named == EXEC_NAME_CUT)
-			printf("EXEC: module %d has a name longer than the %d characters kept, shortened to \"%s\"\n",
-			       (int)i, (int)(EXEC_NAME_MAX - 1),
-			       modules[module_count].name);
-
-		module_count++;
-	}
-}
-
-/* --- Files on the mounted volume ------------------------------------------ */
-
-/* The module list is what the bootloader handed over and never changes. A
-*  file is not part of it - it is looked up on demand and remembered just
-*  long enough for the caller to spawn it, in a table of its own with indices
-*  of its own. That is what lets exec_spawn() take a file without a second
-*  interface: an index either names a module or it names one of these. */
-
-/* The file behind an index, or 0 if the index does not name a live one. */
-static exec_file *file_at(int index)
-{
-	int i;
-
-	if (index < EXEC_FILE_INDEX_BASE) return 0;
-
-	i = index - EXEC_FILE_INDEX_BASE;
-	if (i >= EXEC_MAX_FILES) return 0;
-	if (!files[i].used) return 0;
-
-	return &files[i];
-}
-
-/* Puts a path into the table and returns its index, or -1 if the path is too
-*  long to be kept whole. Truncating one would be worse than refusing it: the
-*  shortened path could well name a different file that exists.
-*
-*  A path already in the table keeps its slot, so asking for the same program
-*  twice does not use two of them. Otherwise the oldest entry is overwritten;
-*  an index the caller kept from four lookups ago then names a different
-*  program, which is why nothing but the shell's "resolve, then immediately
-*  spawn" is promised here. */
-static int file_register(const char *path, uint32_t size)
-{
-	int i;
-
-	if (path == 0 || path[0] == '\0') return -1;
-	if ((int)strlen(path) >= EXEC_PATH_MAX) return -1;
-
-	for (i = 0; i < EXEC_MAX_FILES; i++)
-	{
-		if (files[i].used && strcmp(files[i].path, path) == 0)
-		{
-			files[i].size = size;
-			return EXEC_FILE_INDEX_BASE + i;
-		}
-	}
-
-	i = file_next;
-	file_next = (file_next + 1) % EXEC_MAX_FILES;
-
-	copy_bounded(files[i].path, path, EXEC_PATH_MAX);
-	name_from_path(path, files[i].name, EXEC_NAME_MAX);
-	files[i].size = size;
-	files[i].used = 1;
-
-	return EXEC_FILE_INDEX_BASE + i;
-}
-
-/* Looks a name up on the mounted volume, first as given and then below the
-*  root, so that both "hello.elf" and "/bin/hello.elf" work. Returns the
-*  index of the registered file, or -1. */
-static int file_lookup(const char *name)
-{
-	char     path[EXEC_PATH_MAX];
-	uint32_t size;
-
-	if (!fat_mounted()) return -1;
-	if (name[0] == '\0') return -1;
-
-	if (fat_size(name, &size) == 0) return file_register(name, size);
-
-	if (name[0] == '/' || (int)strlen(name) + 1 >= EXEC_PATH_MAX) return -1;
-
-	path[0] = '/';
-	copy_bounded(path + 1, name, EXEC_PATH_MAX - 1);
-
-	if (fat_size(path, &size) == 0) return file_register(path, size);
-
-	return -1;
-}
-
-/* --- Looking programs up -------------------------------------------------- */
-
-int exec_module_count(void)
-{
-	return module_count;
-}
-
-const char *exec_module_name(int index)
-{
-	exec_file *f;
-
-	f = file_at(index);
-	if (f != 0) return f->name;
-
-	if (index < 0 || index >= module_count) return "?";
-	return modules[index].name;
-}
-
-uint32_t exec_module_size(int index)
-{
-	exec_file *f;
-
-	f = file_at(index);
-	if (f != 0) return f->size;
-
-	if (index < 0 || index >= module_count) return 0;
-	return modules[index].size;
-}
-
-/* A module of that name, and nothing else. Separate from exec_module_find()
-*  because the shell already does its own, better, file lookup: it knows the
-*  /BIN convention and turns a typed word into the path of a program kept
-*  there, which this file deliberately does not know about. A caller
-*  that has already asked the disk and been told no wants the remaining half
-*  of the question answered, not the same half asked again in a weaker form.
-*
-*  Matching is by name_equal(), so case and a ".elf" extension do not decide
-*  whether a command exists. */
-int exec_module_lookup(const char *name)
-{
-	int i;
-
-	if (name == 0) return -1;
-
-	for (i = 0; i < module_count; i++)
-	{
-		if (name_equal(modules[i].name, name)) return i;
-	}
-
-	return -1;
-}
-
-/* A module of that name, or - since there is a filesystem - a file of that
-*  name on the mounted volume. Modules win, because they are the ones a
-*  "module" line in grub.cfg deliberately put there.
-*
-*  Resolving a file here rather than in a second lookup function is what
-*  keeps the caller free of the distinction: whatever comes back is an index
-*  exec_spawn() accepts, and exec_module_name() and exec_module_size()
-*  describe it either way. */
-int exec_module_find(const char *name)
-{
-	int index;
-
-	if (name == 0) return -1;
-
-	index = exec_module_lookup(name);
-	if (index >= 0) return index;
-
-	return file_lookup(name);
 }
 
 const char *exec_last_error(void)
@@ -1802,82 +1352,16 @@ static int spawn_path(const char *path, const char *args, int prio)
 	return pid;
 }
 
-static int spawn_index(int index, const char *args, int prio)
-{
-	exec_image  img;
-	exec_file  *f;
-	exec_word   words[EXEC_ARGV_MAX];
-	exec_word   env[EXEC_DEFAULT_ENVC];
-	int         argc;
-	int         envc;
-
-	exec_set_error("");
-
-	/* An index from exec_module_find() may name a file just as well as a
-	*  module. It is handed on rather than duplicated here - the loader is
-	*  the same one, only the source of the bytes differs. */
-	f = file_at(index);
-	if (f != 0) return spawn_path(f->path, args, prio);
-
-	if (index < 0 || index >= module_count)
-	{
-		exec_set_error("no module with that index");
-		return -1;
-	}
-
-	/* exec_init() has already established that the whole module lies inside
-	*  the direct mapping, so this pointer is good for size bytes - which is
-	*  why a module needs no heap copy of its headers and no read function:
-	*  base covers the whole image. */
-	img.size = modules[index].size;
-	img.base = (uint32_t)P2V(modules[index].start);
-	img.hdr  = modules[index].size;
-	img.path = 0;
-	img.node = 0;
-	img.noun = "module";
-
-	if (words_from_args(modules[index].name, args, words, &argc) != 0)
-		return -1;
-	envc = default_env_words(env);
-
-	return spawn_image(&img, modules[index].name, words, argc, env, envc,
-	                   0, prio);
-}
-
-/* The module a path names when the file is not there: its last component
-*  without ".ELF", so that "/BIN/HELLO.ELF" finds the module "hello" on the
-*  machine that cannot read its own disk. -1 when there is none.
-*
-*  The buffer holds a module's longest name with ".ELF" behind it and room
-*  to spare. A last component that fills it is longer than any module's
-*  name, and is refused rather than compared cut short: the front of a long
-*  name may well be a module's whole one. */
-int exec_module_for_path(const char *path)
-{
-	char name[EXEC_NAME_MAX + 8];
-	int  len;
-
-	if (path == 0) return -1;
-
-	name_from_path(path, name, (int)sizeof(name));
-	len = (int)strlen(name);
-	if (len >= (int)sizeof(name) - 1) return -1;
-
-	if (len > 4 && name_fold(name[len - 4]) == '.' &&
-	    name_fold(name[len - 3]) == 'e' && name_fold(name[len - 2]) == 'l' &&
-	    name_fold(name[len - 1]) == 'f')
-		name[len - 4] = '\0';
-
-	return exec_module_lookup(name);
-}
-
 /* What spawnv() calls: a program by path, with an argument vector and an
 *  environment the caller has already copied into kernel memory, and with
 *  0, 1 and 2 remapped as opts says (opts may be 0). argc 0 makes argv[0]
-*  the file's own name; envp 0 gives EXEC_DEFAULT_ENV. Falls back to the
-*  boot module of the same name when the file cannot be opened, so a
-*  program can start another on the machine whose disk the kernel cannot
-*  read. The task comes back suspended, like every other spawn. */
+*  the file's own name; envp 0 gives EXEC_DEFAULT_ENV. The task comes back
+*  suspended, like every other spawn.
+*
+*  Files only. Until v0.9 a path whose file could not be opened fell back to
+*  the boot module of the same name, for the machine whose disk the kernel
+*  cannot read; that machine now mounts the boot RAM disk, where the file is
+*  the same as on the disk, and the fallback went with the modules. */
 static int spawn_vec(const char *path, const char *const *argv, int argc,
                      const char *const *envp, int envc,
                      const tos_spawn_opts *opts, int prio)
@@ -1886,7 +1370,6 @@ static int spawn_vec(const char *path, const char *const *argv, int argc,
 	exec_word  *words;
 	exec_word  *env;
 	char        name[EXEC_NAME_MAX];
-	int         index;
 	int         pid;
 	int         i;
 
@@ -1946,31 +1429,13 @@ static int spawn_vec(const char *path, const char *const *argv, int argc,
 		}
 	}
 
-	if (image_open_file(&img, path) == 0)
+	if (image_open_file(&img, path) != 0)
 	{
-		pid = spawn_image(&img, name, words, argc, env, envc, opts, prio);
-		image_close(&img);
+		free(words);
+		return -1;                      /* image_open_file's reason stands */
 	}
-	else
-	{
-		index = exec_module_for_path(path);
-		if (index < 0)
-		{
-			free(words);
-			return -1;              /* image_open_file's reason stands */
-		}
-
-		exec_set_error("");
-		img.size = modules[index].size;
-		img.base = (uint32_t)P2V(modules[index].start);
-		img.hdr  = modules[index].size;
-		img.path = 0;
-		img.node = 0;
-		img.noun = "module";
-
-		pid = spawn_image(&img, modules[index].name, words, argc, env,
-		                  envc, opts, prio);
-	}
+	pid = spawn_image(&img, name, words, argc, env, envc, opts, prio);
+	image_close(&img);
 
 	free(words);
 	return pid;
@@ -1998,16 +1463,6 @@ int exec_spawn_path(const char *path, const char *args, int prio)
 
 	task_nokill_begin();
 	pid = spawn_path(path, args, prio);
-	task_nokill_end();
-	return pid;
-}
-
-int exec_spawn(int index, const char *args, int prio)
-{
-	int pid;
-
-	task_nokill_begin();
-	pid = spawn_index(index, args, prio);
 	task_nokill_end();
 	return pid;
 }

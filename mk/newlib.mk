@@ -2,7 +2,7 @@
 #  newlib -- the C library every program is built against
 #
 #  Included by the Makefile right after the program lists. Every program in
-#  USER_PROGS and USER_DISK_PROGS is compiled against newlib's headers and
+#  USER_PROGS is compiled against newlib's headers and
 #  linked with crt0, libtomatos.a and newlib; there is no other way to build
 #  one. The compile flags (USER_CFLAGS) and the link line are in the
 #  Makefile, with the rest of how a program is built; this file has what is
@@ -95,4 +95,4 @@ NEWLIB_LINK_LIBS = --start-group $(LIBTOMATOS_A) $(NEWLIB_LIBS) $(LIBGCC) --end-
 # the heap, the time zone, atexit -- and tools/smoke_steps/libc.py runs it at
 # the console prompt on every smoke test. A disk program: it is for testing,
 # and the boot image's module area is for commands.
-USER_DISK_PROGS += nltest
+USER_PROGS += nltest

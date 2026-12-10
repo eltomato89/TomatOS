@@ -1,6 +1,6 @@
 """Smoke steps for files, directories and long names (v0.8).
 
-fstest runs from /BIN (it is not a boot module) and prints "fstest: OK" when
+fstest runs from /BIN and prints "fstest: OK" when
 every check held; any "fstest: FAIL" line names the one that did not. It
 leaves four files in /fstest on purpose:
 
@@ -87,6 +87,11 @@ def _duplicate_short_names(listing):
             dups.append((where, name))
         seen[name] = True
     return dups
+
+
+# Reads back what the guest wrote, which booted from the USB stick went to the
+# RAM disk and is gone once QEMU quits.
+AFTER_EXIT_MODES = ("ide",)
 
 
 def after_exit(ctx):

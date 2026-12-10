@@ -203,19 +203,18 @@ LDFLAGS  := -m elf_i386 -T $(LINKER_SCRIPT) -nostdlib -no-pie
 # name just the same (run_path() in src/kernel/main.c), as spawnv() does.
 # "help" lists such a program by its 8.3 alias, which runs it too.
 #
-# USER_PROGS are ALSO carried in the boot image's reserved sectors as
-# Multiboot modules, for the machine that cannot read its own medium (see
-# boot/layout.inc). That area is finite and every program in it costs a
-# share, so it holds what a person types; USER_DISK_PROGS are the ones only
-# a test or a developer runs, and they live in /BIN alone.
-USER_PROGS      := hello ls cat fetch rm cp gui
-USER_DISK_PROGS := fputest
+# Every program lives in /BIN and nowhere else. Until v0.9 the ones a person
+# types were also carried in the boot image's reserved sectors as Multiboot
+# modules, for the machine that cannot read its own medium; that machine now
+# gets the whole volume as the boot RAM disk instead (boot/layout.inc), so
+# there is one list and one place a program can be.
+USER_PROGS      := hello ls cat fetch rm cp gui fputest
 
 # The pieces of the build that belong to one part of the work rather than to
 # all of it -- a subsystem's test programs, the libraries only its programs
 # link -- each in a file of its own under mk/. Read here, after the lists
 # above and before anything is derived from them, so a fragment can add a
-# program with "USER_DISK_PROGS += name" and set USER_LIBS_<name>. Sorted, so
+# program with "USER_PROGS += name" and set USER_LIBS_<name>. Sorted, so
 # the order does not depend on the directory.
 #
 # A fragment may define rules, and the first rule make reads is the one a
@@ -230,7 +229,7 @@ USER_DISK_PROGS := fputest
 .DEFAULT_GOAL := all
 include $(sort $(wildcard mk/*.mk))
 
-USER_ALL_PROGS  := $(USER_PROGS) $(USER_DISK_PROGS)
+USER_ALL_PROGS  := $(USER_PROGS)
 
 # The sources and the objects of one program, by name. Wildcarded, so adding
 # a second file to a program is dropping it in that program's directory.
@@ -623,7 +622,7 @@ STAGE2_LBA         := $(call layout_value,STAGE2_LBA,1)
 STAGE2_SECTORS     := $(call layout_value,STAGE2_SECTORS,16)
 KERNEL_LBA         := $(call layout_value,KERNEL_LBA,17)
 KERNEL_MAX_SECTORS := $(call layout_value,KERNEL_MAX_SECTORS,511)
-RESERVED_SECTORS   := $(call layout_value,RESERVED_SECTORS,528)
+RESERVED_SECTORS   := $(call layout_value,RESERVED_SECTORS,1040)
 
 KERNEL_MAX_BYTES   := $(shell expr $(KERNEL_MAX_SECTORS) \* 512)
 
@@ -671,62 +670,6 @@ S2HDR_MAGIC_DISK_OFF   := $(shell expr $(STAGE2_LBA) \* 512 + $(S2HDR_MAGIC_OFF)
 S2HDR_SECTORS_DISK_OFF := $(shell expr $(STAGE2_LBA) \* 512 + $(S2HDR_SECTORS_OFF))
 
 # ---------------------------------------------------------------------------
-#  >>> HOW THE USER PROGRAMS REACH STAGE 2 <<<
-#  >>> the second half of the same contract; boot/layout.inc states it, <<<
-#  >>> this file writes it, boot/stage2.asm reads it <<<
-#
-#  Same mechanism as the kernel's length above, for the same reason: stage 2
-#  cannot look a file up, so the build writes down where the bytes are.
-#
-#  Why the programs are on the disk TWICE -- once as /BIN/*.ELF in the FAT
-#  volume and once as raw sectors from LBA $(MODULES_LBA) -- is argued at
-#  length in boot/layout.inc, and it is not redundancy. On the machine this
-#  boot chain exists for, a ThinkPad T430, the kernel cannot read the stick it
-#  booted from: its ATA driver speaks port I/O to IDE and SATA, and its USB
-#  mass storage driver reaches the bus through UHCI, which Panther Point
-#  replaced with EHCI and xHCI. /BIN would be unreachable and the shell would
-#  come up with no commands at all. The BIOS has no such problem -- int 13h is
-#  how stage 1 and stage 2 got there -- so stage 2 reads the programs while
-#  int 13h is still available and hands them over as Multiboot modules, the
-#  path the kernel already implements for GRUB and for "-kernel". /BIN stays
-#  for the machines where the ATA driver does work.
-#
-#      stage2.bin +$(S2HDR_MODCOUNT_OFF) .. +19   dd, how many modules follow
-#      stage2.bin +$(S2HDR_MODTAB_OFF) ..        $(MB_MODS_MAX) entries of $(S2MOD_ENTRY_SIZE) bytes:
-#                              +0   dd   first LBA of this module
-#                              +4   dd   its length in bytes
-#                              +8   16   its name, NUL padded
-#
-#  The name is deliberately the SAME string the grub.cfg in the iso rule
-#  writes: the bare lower case program name. The kernel takes the first word
-#  of a module's command line as the program's name, so "hello" has to be
-#  called "hello" whichever of the three boot paths brought it in -- otherwise
-#  the set of commands the shell offers would depend on how the machine was
-#  started, which is the kind of difference nobody thinks to look for.
-#
-#  Unlike the kernel's sector count there is no useful non-zero default here:
-#  an unpatched stage2.bin must come up with NO modules, not with sixteen
-#  garbage LBAs. That is why the $(STAGE2_BIN) rule insists the whole area is
-#  zero in what nasm produced -- see the check there.
-S2HDR_MODCOUNT_OFF := $(call layout_value,S2HDR_MODCOUNT_OFF,16)
-S2HDR_MODTAB_OFF   := $(call layout_value,S2HDR_MODTAB_OFF,20)
-S2MOD_ENTRY_SIZE   := $(call layout_value,S2MOD_ENTRY_SIZE,24)
-S2MOD_NAME_MAX     := $(call layout_value,S2MOD_NAME_MAX,16)
-MB_MODS_MAX        := $(call layout_value,MB_MODS_MAX,16)
-
-S2MOD_TABLE_BYTES  := $(shell expr $(MB_MODS_MAX) \* $(S2MOD_ENTRY_SIZE))
-
-# The count and the table together, as one span starting at the count. That
-# is the region the build writes and the region stage 2 has to reserve, so it
-# is also the region the "is it really reserved" check measures.
-S2HDR_MODAREA_BYTES := $(shell expr $(S2HDR_MODTAB_OFF) + $(S2MOD_TABLE_BYTES) \
-                                    - $(S2HDR_MODCOUNT_OFF))
-
-# Where those two live in the finished image.
-S2HDR_MODCOUNT_DISK_OFF := $(shell expr $(STAGE2_LBA) \* 512 + $(S2HDR_MODCOUNT_OFF))
-S2HDR_MODTAB_DISK_OFF   := $(shell expr $(STAGE2_LBA) \* 512 + $(S2HDR_MODTAB_OFF))
-
-# ---------------------------------------------------------------------------
 #  How big stage 2 is allowed to get
 #
 #  Two ceilings, and the lower one wins:
@@ -761,29 +704,21 @@ STAGE2_MAX_BYTES   := $(shell if [ $(STAGE2_HEADROOM) -lt $(STAGE2_AREA_BYTES) ]
                               else echo $(STAGE2_AREA_BYTES); fi)
 
 # ---------------------------------------------------------------------------
-#  The sectors the modules live in, and the memory stage 2 reads them into
+#  The memory stage 2 copies the boot RAM disk into
 #
 #  Read out of boot/layout.inc for the same reason the kernel's numbers are:
-#  the sector map has exactly one owner and it is not this file.
-#
-#  KERNEL_PHYS and MODULES_PHYS are here because the recipe for $(BOOTIMG)
-#  turns the sentence layout.inc writes about them -- "chosen so it cannot
-#  collide with the kernel by construction rather than by checking" -- into an
-#  actual check. Construction is only as good as the next person's arithmetic.
-MODULES_LBA         := $(call layout_value,MODULES_LBA,528)
-MODULES_MAX_SECTORS := $(call layout_value,MODULES_MAX_SECTORS,512)
-MODULES_MAX_BYTES   := $(shell expr $(MODULES_MAX_SECTORS) \* 512)
-
+#  the map has exactly one owner and it is not this file. KERNEL_PHYS and
+#  RAMDISK_PHYS are here because the recipe for $(BOOTIMG) turns "the kernel
+#  ends below the RAM disk" into an actual check against the kernel's real
+#  end, .bss included -- stage 2 writes the copy before the kernel runs, and
+#  the kernel clearing its .bss over it would leave a filesystem with holes.
 KERNEL_PHYS         := $(or $(call layout_hex,KERNEL_PHYS),1048576)
-MODULES_PHYS        := $(or $(call layout_hex,MODULES_PHYS),1310720)
+RAMDISK_PHYS        := $(or $(call layout_hex,RAMDISK_PHYS),2097152)
 
-# Where the kernel's load image ends in physical memory if it ever grows to
-# the largest size the sector map allows. Not where it ends today: the point
-# of the check is that a kernel which is allowed to reach KERNEL_MAX_SECTORS
-# must not be able to reach MODULES_PHYS, because stage 2 loads the modules
-# before anything would notice the overlap and the symptom is a triple fault
-# with an empty screen.
-KERNEL_PHYS_END     := $(shell expr $(KERNEL_PHYS) + $(KERNEL_MAX_BYTES))
+# The largest compact image the build lets through. Every sector of it is one
+# BIOS read at boot, and BIOS reads from a USB stick run at a few MB/s; 8 MiB
+# keeps the worst case to a few seconds. Today's image is about a third of it.
+RAMDISK_BUDGET      := 8388608
 
 # ---------------------------------------------------------------------------
 #  The MBR partition table
@@ -807,40 +742,30 @@ MBR_PART_ACTIVE     := 128
 QEMU_BOOTDISK := -drive file=$(notdir $(BOOTIMG)),format=raw,index=0,media=disk -boot c
 
 # ---------------------------------------------------------------------------
-#  Multiboot modules under "-kernel"
+#  The boot RAM disk under "-kernel"
 #
-#  QEMU's own Multiboot loader takes modules through -initrd: a comma
-#  separated list, and within one entry the first space separates the file
-#  name from the command line. So this is a two module invocation with a
-#  command line on each:
+#  QEMU's own Multiboot loader takes modules through -initrd, and it passes
+#  each entry's text verbatim as the module's command line -- path and all,
+#  where GRUB passes only what follows the file name. The kernel finds the
+#  RAM disk by the first word of that command line being "ramdisk", so QEMU
+#  is started inside $(BUILD_DIR) and handed a file called plainly
+#  "ramdisk": $(RAMDISK_LINK), a symlink to $(RAMDISK_IMG).
 #
-#      -initrd "hello a b,shell"
+#  The image is the compact form of $(DISK), the same volume the run targets
+#  attach as IDE 0, so the kernel recognises the disk as its boot volume,
+#  mounts it and gives the copy's memory back -- the IDE path of a stick boot.
+#  RAMDISK=only leaves the disk out, and the kernel runs from the copy, which
+#  is what a T430 does:
 #
-#  There is one wrinkle, and it decides how the rest of this block looks.
-#  GRUB and QEMU do NOT agree on what a module's command line is:
-#
-#      grub.cfg   module /boot/hello.elf hello      ->  cmdline "hello"
-#      qemu       -initrd "build/hello.elf hello"   ->  cmdline
-#                                                       "build/hello.elf hello"
-#
-#  GRUB drops the file name and passes only what follows it; QEMU passes the
-#  entry verbatim, path and all. Since the kernel takes the first word of the
-#  command line as the module's name, the same program would be called
-#  "hello" after booting the ISO and "build/hello.elf" after "make run".
-#
-#  The fix is to give QEMU an entry that is nothing but the name. QEMU
-#  resolves it relative to its working directory, so the run targets start
-#  QEMU inside $(BUILD_DIR) -- where every file it opens lives anyway -- and
-#  $(USER_MODULES) provides, next to each <name>.elf, a symlink called plainly
-#  <name> for it to open. Both boot paths then report the same module name.
+#      make run RAMDISK=only
 QEMU_RUNDIR  := $(BUILD_DIR)
-USER_MODULES := $(patsubst %,$(BUILD_DIR)/%,$(USER_PROGS))
+RAMDISK_IMG  := $(BUILD_DIR)/ramdisk.img
+RAMDISK_LINK := $(BUILD_DIR)/ramdisk
+QEMU_INITRD  := -initrd ramdisk
+RAMDISK      ?=
 
-# "hello shell" -> "hello,shell"; empty if there are no programs at all.
 comma := ,
 space := $(subst ,, )
-QEMU_INITRD := $(if $(USER_PROGS), \
-                   -initrd $(subst $(space),$(comma),$(strip $(USER_PROGS))))
 
 # ---------------------------------------------------------------------------
 #  Display via VNC
@@ -964,7 +889,7 @@ endef
 # ===========================================================================
 #  Targets
 # ===========================================================================
-.PHONY: all user run iso run-iso floppy run-floppy disk bootdisk run-bootdisk \
+.PHONY: all user run iso run-iso floppy run-floppy disk bootdisk run-bootdisk run-usbboot \
         debug usb usb-boot clean help assets trust-anchors
 
 # A recipe that fails partway leaves no output behind. Without this, a
@@ -1044,7 +969,7 @@ $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
 
 # --- user space programs ---------------------------------------------------
-user: $(USER_ELFS) $(USER_MODULES) $(BEARSSL_A)
+user: $(USER_ELFS) $(BEARSSL_A)
 
 # Every program is linked the same way, in this order:
 #
@@ -1091,35 +1016,29 @@ $(USER_ELFS): $(BUILD_DIR)/%.elf: $(BUILD_DIR)/debug/%.elf | $(BUILD_DIR)
 	@echo "  STRIP   $@"
 	$(OBJCOPY) --strip-all $< $@
 
-# The bare-name alias QEMU loads (see the Multiboot module block at the top).
-# Relative symlink, so moving $(BUILD_DIR) does not break it.
-$(USER_MODULES): $(BUILD_DIR)/%: $(BUILD_DIR)/%.elf
-	@ln -sfn $(notdir $<) $@
-
 # --- run directly (fastest test cycle) -------------------------------------
-# QEMU understands Multiboot ELF kernels, so no bootloader is involved. It
-# loads no modules on its own though -- that is what -initrd is for.
-run: $(KERNEL) user $(DISK)
-	$(call run_qemu,-kernel $(notdir $(KERNEL)) $(QEMU_INITRD) $(QEMU_DISK))
+# QEMU understands Multiboot ELF kernels, so no bootloader is involved. The
+# boot RAM disk comes in through -initrd (see the block at the top), the disk
+# it was cut from as IDE 0 unless RAMDISK=only.
+run: $(KERNEL) user $(DISK) $(RAMDISK_LINK)
+	$(call run_qemu,-kernel $(notdir $(KERNEL)) $(QEMU_INITRD) $(if $(filter only,$(RAMDISK)),,$(QEMU_DISK)))
 
 # --- bootable ISO ----------------------------------------------------------
 iso: $(ISO)
 
-$(ISO): $(KERNEL) $(USER_ELFS)
+$(ISO): $(KERNEL) $(RAMDISK_IMG)
 	$(call need,$(GRUB_MKRESCUE),grub)
 	$(call need,xorriso,libisoburn)
 	@echo "  ISO     $@"
 	@rm -rf $(ISO_DIR)
 	@mkdir -p $(ISO_DIR)/boot/grub
 	@cp $(KERNEL) $(ISO_DIR)/boot/kernel.elf
-	@for p in $(USER_PROGS); do \
-		echo "  MOD     /boot/$$p.elf  (module name: $$p)"; \
-		cp $(BUILD_DIR)/$$p.elf $(ISO_DIR)/boot/$$p.elf; \
-	done
-	@# One "module" line per program. GRUB passes everything AFTER the file
-	@# name as the module command line, so "/boot/hello.elf hello" arrives in
-	@# the kernel as the command line "hello" -- and the kernel takes the
-	@# first word of that as the module's name.
+	@cp $(RAMDISK_IMG) $(ISO_DIR)/boot/ramdisk.img
+	@echo "  MOD     /boot/ramdisk.img  (`stat -c%s $(RAMDISK_IMG)` bytes, module name: ramdisk)"
+	@# GRUB passes everything AFTER the file name as the module command line,
+	@# so "/boot/ramdisk.img ramdisk" arrives in the kernel as "ramdisk" --
+	@# the name rd_init() looks for. The CD carries no filesystem the kernel
+	@# could read, so the copy is all a machine booted from it has.
 	@#
 	@# Two entries that differ only in the kernel's command line. The shell
 	@# starts the desktop by itself on a graphics boot; the second entry
@@ -1133,9 +1052,7 @@ $(ISO): $(KERNEL) $(USER_ELFS)
 			echo ''; \
 			echo "menuentry \"$$title\" {"; \
 			echo "    multiboot /boot/kernel.elf$$opts"; \
-			for p in $(USER_PROGS); do \
-				echo "    module /boot/$$p.elf $$p"; \
-			done; \
+			echo '    module /boot/ramdisk.img ramdisk'; \
 			echo '    boot'; \
 			echo '}'; \
 		done; \
@@ -1225,12 +1142,21 @@ disk: $(DISK)
 # is room for the reserved area to grow a great deal before that stops being
 # true. Confirm with "minfo -i <image> ::" -- it prints the reserved count and
 # the type.
+# THE VOLUME SERIAL IS NOT RANDOM, which mformat's would be. The kernel
+# decides whether a disk it can read IS the volume the boot RAM disk was cut
+# from by comparing serial, label and size (src/fs/ramdisk.c), so $(DISK) and
+# $(BOOTIMG) must carry the same one: they hold the same files and differ only
+# in their boot chain. It is a checksum of what the staging tree holds, so the
+# same sources give the same serial, and a changed program gives a new one.
+VOLUME_SERIAL := $(BUILD_DIR)/volume.serial
+
 define fat_format
 	$(call need,$(MFORMAT),mtools)
 	@rm -f $(1)
 	$(MTOOLS_ENV) $(MFORMAT) -C -i $(1) \
 		-t $(DISK_CYLS) -h $(DISK_HEADS) -s $(DISK_SECS) \
-		-c $(DISK_CLUSTER) -H 0 -m $(DISK_MEDIA) -R $(2) -v $(DISK_LABEL) ::
+		-c $(DISK_CLUSTER) -H 0 -m $(DISK_MEDIA) -R $(2) -v $(DISK_LABEL) \
+		-N `cat $(VOLUME_SERIAL)` ::
 endef
 
 # ---------------------------------------------------------------------------
@@ -1312,6 +1238,9 @@ $(STAGING_STAMP): $(USER_ELFS) $(SYSROOT_FILES) $(SYSROOT_DIRS) Makefile $(wildc
 		echo ''; \
 		echo 'If you can read this, directory traversal works.'; \
 	} > $(STAGING_DIR)/DOCS/DISK.TXT
+	@sum=`cd $(STAGING_DIR) && find . -type f | LC_ALL=C sort | \
+	      while read f; do printf '%s\n' "$$f"; cat "$$f"; done | cksum | cut -d' ' -f1`; \
+	 printf '%08X\n' "$$sum" > $(VOLUME_SERIAL)
 	@touch $@
 
 # Fill a formatted volume with the staging tree. Shared verbatim by $(DISK)
@@ -1336,6 +1265,18 @@ $(DISK): $(STAGING_STAMP) Makefile | $(BUILD_DIR)
 	$(call fat_format,$@,1)
 	$(call fat_populate,$@)
 	@echo "  Disk ready: $@"
+
+# The boot RAM disk for the paths that do not go through stage 2: GRUB's ISO
+# and QEMU's -initrd. Stage 2 cuts the same thing out of $(BOOTIMG) at boot;
+# with one reserved sector, as $(DISK) has, the compact form is simply the
+# volume's first N sectors (see tools/fat-extent.sh).
+$(RAMDISK_IMG): $(DISK) tools/fat-extent.sh
+	@n=`sh tools/fat-extent.sh $(DISK)`; \
+	 dd if=$(DISK) of=$@ bs=512 count=$$n status=none; \
+	 echo "  RAMDISK $@  ($$(( n / 2 )) KiB, volume `cat $(VOLUME_SERIAL)`)"
+
+$(RAMDISK_LINK): $(RAMDISK_IMG)
+	@ln -sfn $(notdir $<) $@
 
 # ===========================================================================
 #  The own boot chain
@@ -1396,36 +1337,7 @@ $(STAGE2_BIN): $(STAGE2_SRC) $(BOOT_INCS) | $(BUILD_DIR)
 		printf '       s2_kernel_sectors block at the top of %s.\n\n' '$<'; \
 		rm -f $@; exit 1; \
 	 fi; \
-	 if [ "$$sz" -lt "$(shell expr $(S2HDR_MODCOUNT_OFF) + $(S2HDR_MODAREA_BYTES))" ]; then \
-		printf '\nERROR: %s is %s bytes, too short to hold the module table.\n' '$@' "$$sz"; \
-		printf '       The table alone needs offsets %s..%s.\n\n' \
-		       '$(S2HDR_MODCOUNT_OFF)' \
-		       "`expr $(S2HDR_MODCOUNT_OFF) + $(S2HDR_MODAREA_BYTES) - 1`"; \
-		rm -f $@; exit 1; \
-	 fi; \
-	 area=`od -An -tx1 -j $(S2HDR_MODCOUNT_OFF) -N $(S2HDR_MODAREA_BYTES) -v $@ \
-	       | tr -d ' \n'`; \
-	 if [ "$$area" != "`printf '%0*d' $$(( $(S2HDR_MODAREA_BYTES) * 2 )) 0`" ]; then \
-		printf '\nERROR: offsets %s..%s of %s are not reserved.\n' \
-		       '$(S2HDR_MODCOUNT_OFF)' \
-		       "`expr $(S2HDR_MODCOUNT_OFF) + $(S2HDR_MODAREA_BYTES) - 1`" '$@'; \
-		printf '       The boot image rule is about to write a dword module count\n'; \
-		printf '       at %s and %s entries of %s bytes at %s over them. Those bytes\n' \
-		       '$(S2HDR_MODCOUNT_OFF)' '$(MB_MODS_MAX)' '$(S2MOD_ENTRY_SIZE)' \
-		       '$(S2HDR_MODTAB_OFF)'; \
-		printf '       are non-zero, which means they are still code or data that\n'; \
-		printf '       stage 2 needs -- patching them would replace instructions.\n'; \
-		printf '       boot/layout.inc defines the table; %s has to\n' '$<'; \
-		printf '       reserve it right behind s2_kernel_sectors, zero filled:\n'; \
-		printf '           s2_mod_count: dd 0\n'; \
-		printf '           s2_mod_table: times MB_MODS_MAX * S2MOD_ENTRY_SIZE db 0\n'; \
-		printf '       Zero and not a default: unlike the kernel sector count, an\n'; \
-		printf '       unpatched stage 2 must come up with NO modules rather than\n'; \
-		printf '       with sixteen garbage LBAs.\n\n'; \
-		rm -f $@; exit 1; \
-	 fi; \
-	 echo "  Stage 2: $$sz / $(STAGE2_MAX_BYTES) bytes used, header magic OK," \
-	      "$(S2HDR_MODAREA_BYTES) bytes reserved for $(MB_MODS_MAX) modules"
+	 echo "  Stage 2: $$sz / $(STAGE2_MAX_BYTES) bytes used, header magic OK"
 
 # --- the kernel as a flat image --------------------------------------------
 # objcopy -O binary walks the ALLOC sections and places each one at
@@ -1669,180 +1581,42 @@ $(BOOTIMG): $(STAGE1_BIN) $(STAGE2_BIN) $(KERNEL_BIN) $(STAGING_STAMP) Makefile 
 	@echo "  BOOT    LBA $(KERNEL_LBA)       kernel   (`stat -c%s $(KERNEL_BIN)` bytes, flat)"
 	@dd if=$(KERNEL_BIN) of=$@ bs=512 seek=$(KERNEL_LBA) conv=notrunc status=none
 	@# ---------------------------------------------------------------------
-	@#  Two things boot/layout.inc argues are true by construction, checked
-	@#  here so that a future edit to the layout trips over them.
+	@#  Something boot/layout.inc argues is true by construction, checked
+	@#  here so that a future edit to the layout trips over it.
 	@#
-	@#  The first one is asked of the LINKED KERNEL rather than of the sector
+	@#  It is asked of the LINKED KERNEL rather than of the sector
 	@#  budget, and that distinction is the whole value of the check. The
 	@#  obvious form -- KERNEL_PHYS plus KERNEL_MAX_SECTORS times 512 -- asks
 	@#  how long the IMAGE can be, and the image is not the kernel: .bss is
 	@#  NOBITS, it occupies no bytes on disk and every one of them in RAM.
-	@#  That version of this test passed while the modules sat inside .bss,
-	@#  and the kernel wiped five of seven of them clearing it. So the number
+	@#  That version of this test passed while the old program modules sat
+	@#  inside .bss, and the kernel wiped five of seven of them clearing it. So the number
 	@#  comes out of the ELF's program headers, where memsz is the field that
 	@#  knows the difference.
 	@#
 	@#  The failure mode this prevents is the worst kind on the machine this
-	@#  is aimed at. In QEMU it hides: the shell finds the same programs on
-	@#  the FAT volume and runs them, and everything looks right. On a laptop
-	@#  that cannot read its own stick it is a shell with no commands.
+	@#  is aimed at. In QEMU it hides: the kernel mounts the IDE disk and
+	@#  never looks at the copy. On a laptop that cannot read its own stick
+	@#  it is a filesystem with holes in it.
 	@kend=`readelf -lW $(KERNEL) | awk '$$1=="LOAD"{print $$4"+"$$6}' | \
 	       { m=0; while read p; do e=$$(( $$p )); [ $$e -gt $$m ] && m=$$e; done; echo $$m; }`; \
 	 if [ "$$kend" -le 0 ]; then \
 		printf '\nERROR: could not read the load segments of %s.\n' '$(KERNEL)'; \
-		printf '       This check is what keeps the modules out of the kernel\n'; \
-		printf '       .bss, so it refuses rather than assuming they are clear.\n\n'; \
+		printf '       This check is what keeps the RAM disk out of the kernel\n'; \
+		printf '       .bss, so it refuses rather than assuming it is clear.\n\n'; \
 		exit 1; \
 	 fi; \
-	 if [ "$$kend" -gt $(MODULES_PHYS) ]; then \
-		printf '\nERROR: the kernel and the modules overlap in memory.\n'; \
+	 if [ "$$kend" -gt $(RAMDISK_PHYS) ]; then \
+		printf '\nERROR: the kernel and the boot RAM disk overlap in memory.\n'; \
 		printf '       %s reaches physical %s (0x%X) once .bss is counted,\n' \
 		       '$(KERNEL)' "$$kend" "$$kend"; \
-		printf '       but MODULES_PHYS is %s.\n' '$(MODULES_PHYS)'; \
-		printf '       Raise MODULES_PHYS in boot/layout.inc above that, on a\n'; \
+		printf '       but RAMDISK_PHYS is %s.\n' '$(RAMDISK_PHYS)'; \
+		printf '       Raise RAMDISK_PHYS in boot/layout.inc above that, on a\n'; \
 		printf '       page boundary. Note this is the LINKED size including\n'; \
 		printf '       .bss, not the sector budget -- do not compare it against\n'; \
 		printf '       KERNEL_MAX_SECTORS.\n\n'; \
 		exit 1; \
 	 fi
-	@# The same statement about the disk rather than about memory: the module
-	@# region has to end at or before the first sector of the FAT16 volume,
-	@# because mformat has already written a filesystem there and dd would not
-	@# notice it was overwriting one.
-	@if [ `expr $(MODULES_LBA) + $(MODULES_MAX_SECTORS)` -gt $(RESERVED_SECTORS) ]; then \
-		printf '\nERROR: the module region runs into the filesystem.\n'; \
-		printf '       LBA %s plus %s sectors ends at %s, and the FAT16 volume\n' \
-		       '$(MODULES_LBA)' '$(MODULES_MAX_SECTORS)' \
-		       "`expr $(MODULES_LBA) + $(MODULES_MAX_SECTORS)`"; \
-		printf '       starts at LBA %s.\n' '$(RESERVED_SECTORS)'; \
-		printf '       Raise RESERVED_SECTORS in boot/layout.inc to match.\n\n'; \
-		exit 1; \
-	 fi
-	@# ---------------------------------------------------------------------
-	@#  The user programs, as raw sectors, plus the table in stage 2's header
-	@#  that finds them. See ">>> HOW THE USER PROGRAMS REACH STAGE 2 <<<" at
-	@#  the top of this file for why they are on the disk a second time.
-	@#
-	@#  Counted and measured before anything is written, because both of the
-	@#  ways this can go wrong go wrong LATE. A program past MB_MODS_MAX would
-	@#  simply not be in the table; a region past MODULES_MAX_SECTORS would be
-	@#  written straight through the filesystem. Either way the first symptom
-	@#  is exec_init() rejecting an ELF whose header turned out to be somebody
-	@#  else's data, one boot and several layers away from the cause.
-	@set -e; \
-	 n=0; secs=0; \
-	 for p in $(USER_PROGS); do \
-	   sz=`stat -c%s $(BUILD_DIR)/$$p.elf`; \
-	   n=$$((n + 1)); secs=$$((secs + (sz + 511) / 512)); \
-	   if [ $${#p} -ge $(S2MOD_NAME_MAX) ]; then \
-	     printf '\nERROR: module name "%s" is %s characters.\n' "$$p" "$${#p}"; \
-	     printf '       The name field is %s bytes and the kernel reads it as a\n' \
-	            '$(S2MOD_NAME_MAX)'; \
-	     printf '       command line, so it must end in a NUL: %s is the limit.\n\n' \
-	            "`expr $(S2MOD_NAME_MAX) - 1`"; \
-	     exit 1; \
-	   fi; \
-	 done; \
-	 if [ $$n -gt $(MB_MODS_MAX) ]; then \
-	   printf '\nERROR: %s programs in USER_PROGS, but the table holds %s.\n' \
-	          "$$n" '$(MB_MODS_MAX)'; \
-	   printf '       Truncating the list here would put a module on the disk\n'; \
-	   printf '       that nothing points at, and leave the shell missing a\n'; \
-	   printf '       command for reasons visible nowhere. Raise MB_MODS_MAX in\n'; \
-	   printf '       boot/layout.inc (MB_MODS at 0x7500 has room until 0x7600,\n'; \
-	   printf '       i.e. %s entries of MB_MOD_SIZE) or drop a program.\n\n' '16'; \
-	   exit 1; \
-	 fi; \
-	 if [ $$secs -gt $(MODULES_MAX_SECTORS) ]; then \
-	   printf '\nERROR: the modules need %s sectors, the region holds %s.\n' \
-	          "$$secs" '$(MODULES_MAX_SECTORS)'; \
-	   printf '       LBA %s .. %s in boot/layout.inc, %s bytes in total.\n' \
-	          '$(MODULES_LBA)' \
-	          "`expr $(MODULES_LBA) + $(MODULES_MAX_SECTORS) - 1`" \
-	          '$(MODULES_MAX_BYTES)'; \
-	   printf '       Raise MODULES_MAX_SECTORS and RESERVED_SECTORS together,\n'; \
-	   printf '       and check MODULES_PHYS still has that much room above it.\n\n'; \
-	   exit 1; \
-	 fi; \
-	 echo "  BOOT    LBA $(MODULES_LBA) ..    $$n modules, $$secs / $(MODULES_MAX_SECTORS) sectors"; \
-	 lba=$(MODULES_LBA); hex=''; \
-	 for p in $(USER_PROGS); do \
-	   sz=`stat -c%s $(BUILD_DIR)/$$p.elf`; \
-	   dd if=$(BUILD_DIR)/$$p.elf of=$@ bs=512 seek=$$lba conv=notrunc status=none; \
-	   dw=`printf '%02x%02x%02x%02x%02x%02x%02x%02x' \
-	       $$((lba & 255)) $$((lba >> 8 & 255)) \
-	       $$((lba >> 16 & 255)) $$((lba >> 24 & 255)) \
-	       $$((sz & 255)) $$((sz >> 8 & 255)) \
-	       $$((sz >> 16 & 255)) $$((sz >> 24 & 255))`; \
-	   nm=`printf '%s' "$$p" | od -An -tx1 -v | tr -d ' \n'`; \
-	   hex="$$hex$$dw$$nm"; \
-	   while [ $$(( $${#hex} % ($(S2MOD_ENTRY_SIZE) * 2) )) -ne 0 ]; do \
-	     hex="$${hex}00"; \
-	   done; \
-	   echo "  MOD     LBA $$lba   $$p  ($$sz bytes, name \"$$p\")"; \
-	   lba=$$((lba + (sz + 511) / 512)); \
-	 done; \
-	 while [ $${#hex} -lt $$(( $(S2MOD_TABLE_BYTES) * 2 )) ]; do hex="$${hex}00"; done; \
-	 magic=`dd if=$@ bs=1 skip=$(S2HDR_MAGIC_DISK_OFF) count=8 status=none`; \
-	 [ "$$magic" = '$(S2HDR_MAGIC)' ] || { \
-		printf '\nERROR: no "%s" magic at image offset %s.\n\n' \
-		       '$(S2HDR_MAGIC)' '$(S2HDR_MAGIC_DISK_OFF)'; \
-		exit 1; \
-	 }; \
-	 [ $$(( $(S2HDR_MODCOUNT_OFF) + 4 )) -eq $(S2HDR_MODTAB_OFF) ] || { \
-		printf '\nERROR: the module count at %s and the table at %s are not\n' \
-		       '$(S2HDR_MODCOUNT_OFF)' '$(S2HDR_MODTAB_OFF)'; \
-		printf '       adjacent, and this recipe writes them as one block.\n\n'; \
-		exit 1; \
-	 }; \
-	 printf '%02x%02x%02x%02x' \
-	        $$((n & 255)) $$((n >> 8 & 255)) \
-	        $$((n >> 16 & 255)) $$((n >> 24 & 255)) \
-	   | xxd -r -p > $@.mod; \
-	 printf '%s' "$$hex" | xxd -r -p >> $@.mod; \
-	 dd if=$@.mod of=$@ bs=1 seek=$(S2HDR_MODCOUNT_DISK_OFF) conv=notrunc status=none; \
-	 rm -f $@.mod; \
-	 echo "  BOOT    off $(S2HDR_MODCOUNT_DISK_OFF)   s2_mod_count = $$n," \
-	      "off $(S2HDR_MODTAB_DISK_OFF)  $(MB_MODS_MAX) x $(S2MOD_ENTRY_SIZE) byte table"
-	@# Read the table back OUT of the finished image and follow it, rather
-	@# than trusting the arithmetic that produced it. Cheap, and it is the
-	@# only place where "the table says LBA n" and "the program is at LBA n"
-	@# are ever compared -- stage 2 will believe the table without checking,
-	@# and by then the evidence is gone.
-	@set -e; \
-	 got=`od -An -tu4 -j $(S2HDR_MODCOUNT_DISK_OFF) -N 4 $@ | tr -d ' \n'`; \
-	 n=0; for p in $(USER_PROGS); do n=$$((n + 1)); done; \
-	 [ "$$got" = "$$n" ] || { \
-		printf '\nERROR: read back %s modules from image offset %s, wrote %s.\n\n' \
-		       "$$got" '$(S2HDR_MODCOUNT_DISK_OFF)' "$$n"; \
-		exit 1; \
-	 }; \
-	 i=0; \
-	 for p in $(USER_PROGS); do \
-	   e=$$(( $(S2HDR_MODTAB_DISK_OFF) + i * $(S2MOD_ENTRY_SIZE) )); \
-	   rlba=`od -An -tu4 -j $$e -N 4 $@ | tr -d ' \n'`; \
-	   rsz=`od -An -tu4 -j $$((e + 4)) -N 4 $@ | tr -d ' \n'`; \
-	   rnm=`dd if=$@ bs=1 skip=$$((e + 8)) count=$(S2MOD_NAME_MAX) status=none \
-	        | tr -d '\000'`; \
-	   sz=`stat -c%s $(BUILD_DIR)/$$p.elf`; \
-	   if [ "$$rsz" != "$$sz" ] || [ "$$rnm" != "$$p" ]; then \
-	     printf '\nERROR: entry %s of the module table says %s bytes named "%s",\n' \
-	            "$$i" "$$rsz" "$$rnm"; \
-	     printf '       expected %s bytes named "%s".\n\n' "$$sz" "$$p"; \
-	     exit 1; \
-	   fi; \
-	   dd if=$@ bs=512 skip=$$rlba count=$$(( (rsz + 511) / 512 )) status=none \
-	     | head -c $$rsz > $@.mod; \
-	   if ! cmp -s $@.mod $(BUILD_DIR)/$$p.elf; then \
-	     printf '\nERROR: the %s bytes at LBA %s are not %s.\n' \
-	            "$$rsz" "$$rlba" '$(BUILD_DIR)'/$$p.elf; \
-	     printf '       The table points somewhere the program is not.\n\n'; \
-	     rm -f $@.mod; exit 1; \
-	   fi; \
-	   rm -f $@.mod; \
-	   i=$$((i + 1)); \
-	 done; \
-	 echo "  BOOT    $$n modules verified against $(BUILD_DIR)/*.elf, byte for byte"
 	@# Prove the two-piece boot sector write did not break the BPB: if the
 	@# BPB were damaged mdir cannot locate the root directory and fails.
 	@$(MTOOLS_ENV) $(MDIR) -i $@ :: > /dev/null || { \
@@ -1855,6 +1629,19 @@ $(BOOTIMG): $(STAGE1_BIN) $(STAGE2_BIN) $(KERNEL_BIN) $(STAGING_STAMP) Makefile 
 		printf '\nERROR: boot signature at 0x1FE is %s, expected 55aa.\n\n' "$$sig"; \
 		exit 1; \
 	 }
+	@# The boot RAM disk stage 2 will build from this image, measured the
+	@# way stage 2 measures it. Bounded because every sector of it is a BIOS
+	@# read at boot, and from a USB stick those are slow.
+	@n=`sh tools/fat-extent.sh $@`; \
+	 if [ $$(( n * 512 )) -gt $(RAMDISK_BUDGET) ]; then \
+		printf '\nERROR: the boot RAM disk would be %s KiB, the budget is %s KiB.\n' \
+		       "$$(( (n + 1) / 2 ))" "$$(( $(RAMDISK_BUDGET) / 1024 ))"; \
+		printf '       Stage 2 reads all of it through int 13h on every boot.\n'; \
+		printf '       Ship less in sysroot/ and the programs, or raise\n'; \
+		printf '       RAMDISK_BUDGET knowing what it costs on a USB stick.\n\n'; \
+		exit 1; \
+	 fi; \
+	 echo "  BOOT    RAM disk $$(( (n + 1) / 2 )) KiB of $$(( $(RAMDISK_BUDGET) / 1024 )) KiB  (sector 0, FATs, root, used data)"
 	@echo "  Boot image ready: $@   (BPB intact, 0x55AA present)"
 
 # Boot it the way a real machine would: BIOS, LBA 0, stage 1. No -kernel,
@@ -1867,8 +1654,20 @@ $(BOOTIMG): $(STAGE1_BIN) $(STAGE2_BIN) $(KERNEL_BIN) $(STAGING_STAMP) Makefile 
 run-bootdisk: $(BOOTIMG)
 	$(call run_qemu,$(QEMU_BOOTDISK))
 
+# Boot the same image the way a T430 boots its stick: from a USB mass storage
+# device behind an xHCI controller, which the BIOS can read and this kernel
+# cannot. There is no IDE disk at all, so everything the kernel runs comes
+# from the boot RAM disk stage 2 built -- and nothing the session writes
+# reaches the image.
+QEMU_USBBOOT := -device qemu-xhci,id=xhci \
+                -drive if=none,id=stick,format=raw,file=$(notdir $(BOOTIMG)) \
+                -device usb-storage,bus=xhci.0,drive=stick,bootindex=0
+
+run-usbboot: $(BOOTIMG)
+	$(call run_qemu,$(QEMU_USBBOOT))
+
 # --- debugging -------------------------------------------------------------
-debug: $(KERNEL) user $(DISK)
+debug: $(KERNEL) user $(DISK) $(RAMDISK_LINK)
 	@echo ""
 	@echo "  QEMU is starting halted with a GDB stub on tcp:1234."
 	@echo "  In a second terminal:"
@@ -1976,7 +1775,6 @@ help:
 	@echo "                LBA 0        stage 1, sharing the sector with the BPB"
 	@echo "                LBA $(STAGE2_LBA) .. $(shell expr $(STAGE2_LBA) + $(STAGE2_SECTORS) - 1)   stage 2"
 	@echo "                LBA $(KERNEL_LBA) .. $(shell expr $(KERNEL_LBA) + $(KERNEL_MAX_SECTORS) - 1)  kernel, flat (objcopy -O binary)"
-	@echo "                LBA $(MODULES_LBA) .. $(shell expr $(MODULES_LBA) + $(MODULES_MAX_SECTORS) - 1) the user programs, as Multiboot modules"
 	@echo "                LBA $(RESERVED_SECTORS) ..   the filesystem proper"
 	@echo "              plus an MBR partition table at offset $(MBR_PART_OFF): one active"
 	@echo "              entry, type 0x0e, spanning the volume. Many BIOSes only"
@@ -1984,6 +1782,8 @@ help:
 	@echo "  run-bootdisk"
 	@echo "              Boot that image in QEMU as a hard disk. No -kernel,"
 	@echo "              no -initrd, no GRUB: the BIOS starts stage 1."
+	@echo "  run-usbboot Boot it from a USB stick behind xHCI, as a T430 does:"
+	@echo "              no IDE disk, everything from the boot RAM disk."
 	@echo "  debug       Start QEMU halted with a GDB stub on :1234"
 	@echo "  usb         dd the ISO onto a USB stick: make usb DEV=/dev/sdX"
 	@echo "  usb-boot    dd $(BOOTIMG) onto a USB stick:"
@@ -2048,15 +1848,12 @@ help:
 	@echo "      stage2.bin +0 .. +3    jmp s2_start"
 	@echo "      stage2.bin +$(S2HDR_MAGIC_OFF) .. +11   the magic \"$(S2HDR_MAGIC)\", checked, never written"
 	@echo "      stage2.bin +$(S2HDR_SECTORS_OFF) .. +15  dd, kernel size in sectors, patched"
-	@echo "      stage2.bin +$(S2HDR_MODCOUNT_OFF) .. +19  dd, how many modules follow, patched"
-	@echo "      stage2.bin +$(S2HDR_MODTAB_OFF) ..      $(MB_MODS_MAX) x $(S2MOD_ENTRY_SIZE) bytes: dd LBA, dd length,"
-	@echo "                             16 byte NUL padded name"
-	@echo "  The programs are on the disk twice: as /BIN/*.ELF for machines"
-	@echo "  whose disk the kernel can read, and as raw sectors from LBA"
-	@echo "  $(MODULES_LBA) for the ones where it cannot -- a T430 has no UHCI, so"
-	@echo "  the kernel cannot read the very stick it booted from, while the"
-	@echo "  BIOS can. Decode the table with:"
-	@echo "      xxd -s $(S2HDR_MODCOUNT_DISK_OFF) -l 64 $(BOOTIMG)"
+	@echo "  Stage 2 then copies the used part of the FAT volume into memory as"
+	@echo "  the boot RAM disk, for the machines whose disk the kernel cannot"
+	@echo "  read -- a T430 has no UHCI, so the kernel cannot read the very stick"
+	@echo "  it booted from, while the BIOS can. The kernel mounts the real disk"
+	@echo "  when it can and gives the copy back. Its size:"
+	@echo "      sh tools/fat-extent.sh $(BOOTIMG)    (sectors)"
 	@echo "  Patched at image offset $(S2HDR_SECTORS_DISK_OFF) (LBA $(STAGE2_LBA) + $(S2HDR_SECTORS_OFF)); $(STAGE2_BIN)"
 	@echo "  itself keeps its built-in default of $(KERNEL_MAX_SECTORS), so an unpatched"
 	@echo "  stage 2 still boots and just reads more than it needs."

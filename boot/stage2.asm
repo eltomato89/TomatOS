@@ -33,13 +33,13 @@
 ;      mem_upper      fallback if E820 was not available.
 ;
 ;   4. Kernel load    Needs A20 (step 1) and unreal mode. Deliberately BEFORE
-;      and modules    the graphics mode: disk reads are the longest and most
+;      and RAM disk   the graphics mode: disk reads are the longest and most
 ;                     failure-prone part of the boot, and we want to be able
 ;                     to see the progress messages while it happens. Once a
 ;                     VBE mode is set, int 10h teletype output goes nowhere.
-;                     The modules follow the kernel rather than preceding it
+;                     The RAM disk follows the kernel rather than preceding it
 ;                     because a machine that cannot read its own disk should
-;                     say so before it has spent time on the user programs.
+;                     say so before it has spent time on the filesystem.
 ;
 ;   5. Graphics mode  Last of the BIOS calls, for exactly that reason. It is
 ;                     also the only step that is allowed to fail without
@@ -115,30 +115,6 @@ s2_magic:
 ; reads more than it needs). Clamped at run time to KERNEL_MAX_SECTORS.
 s2_kernel_sectors:
         dd      KERNEL_MAX_SECTORS      ; file offset 12 .. 15
-
-; How many multiboot modules follow, and where each of them lives on the disk.
-; The Makefile patches both once it knows which programs were built and where
-; it wrote them; layout.inc states the offsets so that both sides can code to
-; the same numbers without either having to read the other.
-;
-; The default is a count of zero, which is the same courtesy s2_kernel_sectors
-; extends to an unpatched image: stage 2 then hands the kernel no modules at
-; all and boots exactly as it did before any of this existed. Zero is also the
-; honest answer for a disk built without programs, so the "unpatched" and the
-; "nothing to load" cases need no distinction.
-;
-; The table is padded out to MB_MODS_MAX entries whether they are used or not.
-; A fixed-size table means the Makefile can seek straight to entry n and the
-; layout does not depend on how many programs happen to exist, at a cost of
-; MB_MODS_MAX * S2MOD_ENTRY_SIZE bytes -- 384 of the 8 KiB budget, which is
-; cheap next to having two build steps disagree about where entry 3 begins.
-        times   S2HDR_MODCOUNT_OFF-($-$$) db 0
-s2_module_count:
-        dd      0                       ; file offset 16 .. 19
-
-        times   S2HDR_MODTAB_OFF-($-$$) db 0
-s2_module_table:
-        times   MB_MODS_MAX * S2MOD_ENTRY_SIZE db 0     ; file offset 20 ..
 
 ; ---------------------------------------------------------------------------
 s2_start:
@@ -273,19 +249,19 @@ s2_start:
         mov     si, s2_msg_ok
         call    s2_print
 
-        ; --- 4b. multiboot modules -------------------------------------------
-        ; The user programs, if the Makefile patched any into the table above.
-        ; "none" here is a perfectly good boot on a disk built without them,
-        ; and a diagnosis on a disk that was supposed to have them.
-        mov     si, s2_msg_mods
+        ; --- 4b. the boot RAM disk --------------------------------------------
+        ; The used part of the FAT volume this disk carries. A volume that is
+        ; not FAT16 or does not fit is reported and skipped, never fatal: the
+        ; kernel still boots, it just has no files unless it can reach a disk
+        ; by itself.
+        mov     si, s2_msg_rd
         call    s2_print
-        call    s2_load_modules         ; halts on its own on a bad table
-        mov     si, s2_msg_ok
+        call    s2_load_ramdisk         ; prints its own reason on a skip
         test    eax, eax
-        jnz     .mods_print
-        mov     si, s2_msg_skip
-.mods_print:
+        jz      .rd_done
+        mov     si, s2_msg_ok
         call    s2_print
+.rd_done:
 
         ; --- 5. graphics mode ------------------------------------------------
         ; Last thing that prints, because a successful mode set turns the
@@ -1137,181 +1113,214 @@ s2_copy_chunk:
         ret
 
 ; ---------------------------------------------------------------------------
-; s2_load_modules -- read the user programs off the disk and describe them to
-; the kernel as multiboot modules. Returns the number loaded in eax.
+; s2_load_ramdisk -- copy the used part of the FAT16 volume into memory and
+; describe it to the kernel as one multiboot module named "ramdisk". Returns 1
+; in eax when the module was handed over, 0 when it was skipped (after
+; printing why).
 ;
 ; WHY STAGE 2 DOES THIS AT ALL. The kernel cannot read the medium it booted
 ; from on the machine this is aimed at: a USB stick is not an IDE or a SATA
 ; controller, so the ATA driver's port I/O does not reach it, and the USB mass
 ; storage driver talks UHCI, which every chipset since Panther Point replaced
 ; with EHCI and xHCI. The BIOS has no such trouble -- int 13h is how stage 1
-; and stage 2 got into memory in the first place -- so the programs are read
-; here, while int 13h is still callable, and handed over through the same
-; mechanism GRUB uses. Without this the machine boots to a shell with no
-; commands in it.
+; and stage 2 got into memory in the first place -- so the filesystem is read
+; here, while int 13h is still callable. Every program, font and setting lives
+; on that volume, so without this the machine boots to a shell that has
+; nothing to run. Where the kernel CAN reach the disk (QEMU's IDE, a machine
+; with a legacy-mode controller) it mounts the disk instead and gives this
+; copy's memory back; reading it here costs a few hundred milliseconds.
 ;
-; WHAT IS BUILT. Three things, in low memory where the kernel's direct mapping
-; can see them (layout.inc has the map):
+; WHAT IS COPIED. The "compact image", the format the GRUB and QEMU -initrd
+; paths deliver too (the Makefile builds it with tools/fat-extent.sh):
 ;
-;   MODULES_PHYS  the module images themselves, back to back, each one
-;                 starting on a 4 KiB boundary
-;   MB_MODS       one 16-byte multiboot_module per module: mod_start, mod_end
-;                 (exclusive), cmdline, reserved
-;   MB_MODSTR     the names, NUL terminated and packed, which the entries'
-;                 cmdline fields point at
+;   byte 0 .. 511   LBA 0 of the volume, the BPB
+;   then            LBA RsvdSecCnt onward -- both FATs, the root directory,
+;                   and the data area up to the last sector of the highest
+;                   cluster in use
 ;
-; The page alignment is not required by multiboot; it is a kindness to the
-; other end. The kernel's ELF loader copies out of the module and its pmm
-; reserves the frames a module covers, and both of those are simpler when a
-; module neither begins nor ends in the middle of a frame that another module
-; also lives in. It costs at most 4 KiB of RAM per program.
+; The reserved sectors in between are this boot chain (stage 2 and the
+; kernel); nobody needs a second copy of them, and the kernel's RAM disk reads
+; them as zeros. Nothing past the last used cluster is copied either: it is
+; free space, and the kernel supplies zeros for it and memory for whatever is
+; written there later. "Last used" comes from scanning FAT #1 downward for the
+; first non-zero entry, so a file copied onto the stick by another machine
+; after the build is inside the copy just the same.
 ;
-; WHY IT REFUSES RATHER THAN TRUNCATES. Every limit below is one that could be
-; silently exceeded instead: read a sector too many and the filesystem's first
-; FAT ends up inside a program, write a byte too many and the module lands on
-; whatever the kernel put above MODULES_PHYS, drop a name that did not fit and
-; the module keeps a cmdline pointing at the previous module's name. All three
-; surface much later as a program that fails to parse as an ELF, or as a file
-; that reads back as garbage -- symptoms with no path back to this routine. A
-; named halt here costs a boot and explains itself.
+; WHY IT SKIPS RATHER THAN TRUNCATES. A truncated copy is a volume whose FAT
+; promises clusters that read back as zeros -- files that are there and are
+; garbage. The kernel cannot tell that from a real file. A copy that is
+; missing altogether is a boot message and an empty filesystem, which can.
 ; ---------------------------------------------------------------------------
-s2_load_modules:
-        mov     eax, [s2_module_count]
-        test    eax, eax
-        jz      .none                   ; nothing patched in: not a failure,
-                                        ; and the flag stays clear
-        cmp     eax, MB_MODS_MAX
-        ja      .too_many
-        mov     [s2_mod_left], eax
-
-        ; Four cursors, all kept in memory rather than in registers: the loop
-        ; body calls the BIOS by way of s2_read_run, and this file has already
-        ; been bitten once (see s2_e820) by BIOSes that return with registers
-        ; they had no business touching.
-        mov     word  [s2_mod_entry], s2_module_table
-        mov     word  [s2_mod_arr], MB_MODS
-        mov     word  [s2_mod_str], MB_MODSTR
-        mov     dword [s2_mod_dest], MODULES_PHYS
-
+s2_load_ramdisk:
         call    s2_disk_probe
 
-.next:
-        mov     bx, [s2_mod_entry]
+        ; --- sector 0, straight into the image -------------------------------
+        ; It lands in DISK_BUFFER on the way, and that is where the BPB fields
+        ; are read from below: ds is 0 and the buffer is below 64 KiB.
+        mov     dword [s2_lba], 0
+        mov     dword [s2_remaining], 1
+        mov     dword [s2_dest], RAMDISK_PHYS
+        call    s2_read_run
 
-        ; --- how much of the disk this module claims ------------------------
-        mov     eax, [bx + S2MOD_BYTES_OFF]
-        mov     [s2_mod_bytes], eax
-        add     eax, 511                ; a partial last sector is still read
-        jc      .bad_disk               ; a length near 4 GiB is not a program
-        shr     eax, 9
+        mov     si, s2_msg_rd_fat
+        cmp     word [DISK_BUFFER + 510], 0xAA55
+        jne     .skip
+        cmp     word [DISK_BUFFER + 0x0B], 512      ; BytsPerSec
+        jne     .skip
+        movzx   eax, byte [DISK_BUFFER + 0x0D]      ; SecPerClus
+        test    eax, eax
+        jz      .skip
+        mov     [s2_rd_spc], eax
+        movzx   eax, word [DISK_BUFFER + 0x0E]      ; RsvdSecCnt
+        test    eax, eax
+        jz      .skip
+        mov     [s2_rd_rsvd], eax
+        movzx   ecx, byte [DISK_BUFFER + 0x10]      ; NumFATs
+        cmp     ecx, 1
+        jb      .skip
+        cmp     ecx, 2
+        ja      .skip
+        movzx   edx, word [DISK_BUFFER + 0x16]      ; FATSz16, 0 on FAT32
+        test    edx, edx
+        jz      .skip
+        mov     [s2_rd_fatsz], edx
+        imul    edx, ecx
+        add     eax, edx                            ; + the FATs
+        movzx   ecx, word [DISK_BUFFER + 0x11]      ; RootEntCnt
+        add     ecx, 15
+        shr     ecx, 4                              ; 32-byte entries -> sectors
+        add     eax, ecx
+        mov     [s2_rd_first], eax                  ; first data sector
+
+        movzx   ecx, word [DISK_BUFFER + 0x13]      ; TotSec16
+        test    ecx, ecx
+        jnz     .have_total
+        mov     ecx, [DISK_BUFFER + 0x20]           ; TotSec32
+.have_total:
+        sub     ecx, eax
+        jbe     .skip                               ; no data area at all
+        mov     eax, ecx
+        xor     edx, edx
+        div     dword [s2_rd_spc]                   ; eax = clusters
+        cmp     eax, 4085                           ; FAT16 is 4085 .. 65524
+        jb      .skip
+        cmp     eax, 65524
+        ja      .skip
+        add     eax, 2                              ; entries 0 and 1 are not clusters
+        mov     [s2_rd_entries], eax
+
+        ; --- FATs and root directory ------------------------------------------
+        mov     eax, [s2_rd_first]
+        sub     eax, [s2_rd_rsvd]
+        mov     [s2_rd_meta], eax
+        call    .fits
+        jc      .too_big
+        mov     eax, [s2_rd_rsvd]
+        mov     [s2_lba], eax
+        mov     eax, [s2_rd_meta]
         mov     [s2_remaining], eax
+        mov     dword [s2_dest], RAMDISK_PHYS + 512
+        call    s2_read_run             ; leaves s2_dest behind the root dir
 
-        mov     edx, [bx + S2MOD_LBA_OFF]
-        mov     [s2_lba], edx
-        cmp     edx, MODULES_LBA        ; below the region is the kernel image
-        jb      .bad_disk
-        add     eax, edx                ; first sector behind this module
-        jc      .bad_disk
-        cmp     eax, MODULES_LBA + MODULES_MAX_SECTORS
-        ja      .bad_disk               ; above it is the FAT16 volume
+        ; --- the last cluster in use ------------------------------------------
+        ; FAT #1 now sits at RAMDISK_PHYS + 512. Start at the highest entry
+        ; that both the FAT's size and the cluster count allow, walk down, and
+        ; stop at the first non-zero word. Every value but 0 means "taken" --
+        ; a chain link, an end marker, or a bad cluster, all of which the
+        ; kernel must see as they are.
+        mov     eax, [s2_rd_fatsz]
+        shl     eax, 8                  ; 256 entries per FAT sector
+        cmp     eax, [s2_rd_entries]
+        jbe     .have_top
+        mov     eax, [s2_rd_entries]
+.have_top:
+        dec     eax                     ; highest valid entry index
+        mov     edi, eax
+        shl     edi, 1
+        add     edi, RAMDISK_PHYS + 512
+.scan:
+        cmp     eax, 2
+        jb      .scanned                ; nothing in use: eax = 1
+        cmp     word [fs:edi], 0
+        jne     .scanned
+        sub     edi, 2
+        dec     eax
+        jmp     .scan
+.scanned:
+        ; eax = last cluster in use, or 1 for none. Clusters 2 .. eax are
+        ; (eax - 1) clusters of data.
+        dec     eax
+        mul     dword [s2_rd_spc]
+        mov     [s2_rd_data], eax
+        add     eax, [s2_rd_meta]
+        call    .fits
+        jc      .too_big
 
-        ; --- and how much memory it needs -----------------------------------
-        ; Against the rounded-up length, not the byte count: whole sectors are
-        ; what s2_read_run actually writes, so those are what has to fit.
-        mov     eax, [s2_remaining]
-        shl     eax, 9
-        add     eax, [s2_mod_dest]
-        cmp     eax, MODULES_PHYS + MODULES_MAX_SECTORS * 512
-        ja      .bad_mem
+        mov     eax, [s2_rd_first]
+        mov     [s2_lba], eax
+        mov     eax, [s2_rd_data]
+        mov     [s2_remaining], eax
+        call    s2_read_run             ; s2_dest still points behind the root
 
-        ; --- the name, and room for it among the strings --------------------
-        ; S2MOD_NAME_MAX bytes, NUL padded -- so a name that fills the field
-        ; has no terminator in it and the length is the field width.
-        lea     si, [bx + S2MOD_NAME_OFF]
-        xor     cx, cx
-.name_len:
-        cmp     cx, S2MOD_NAME_MAX
-        jae     .name_end
-        cmp     byte [si], 0
-        je      .name_end
-        inc     si
-        inc     cx
-        jmp     .name_len
-.name_end:
-        sub     si, cx                  ; back to the first byte for the copy
-
-        mov     di, [s2_mod_str]
-        mov     [s2_mod_name], di       ; where this module's cmdline points
-        mov     ax, di
-        add     ax, cx
-        inc     ax                      ; the NUL the kernel reads up to
-        cmp     ax, MB_MODSTR + MB_MODSTR_MAX
-        ja      .bad_name
-        mov     [s2_mod_str], ax
-
-        ; movsb writes through es, and int 13h's CHS path sets es for its own
-        ; purposes, so it is loaded here rather than assumed.
+        ; --- the module ---------------------------------------------------------
+        mov     dword [MB_MODS], RAMDISK_PHYS
+        mov     eax, [s2_dest]
+        mov     [MB_MODS + 4], eax              ; mod_end, one past the last byte
+        mov     dword [MB_MODS + 8], MB_MODSTR  ; cmdline
+        mov     dword [MB_MODS + 12], 0
+        mov     si, s2_rd_name
+        mov     di, MB_MODSTR
         xor     ax, ax
-        mov     es, ax
+        mov     es, ax                  ; movsb writes through es; see s2_load_kernel
+        mov     cx, s2_rd_name_len
         rep     movsb
-        mov     byte [es:di], 0
 
-        ; --- the multiboot_module entry -------------------------------------
-        mov     bx, [s2_mod_arr]
-        mov     eax, [s2_mod_dest]
-        mov     [bx], eax                       ; mod_start
-        add     eax, [s2_mod_bytes]
-        mov     [bx + 4], eax                   ; mod_end, one past the last
-                                                ; byte, and the true length --
-                                                ; not the sector padding
-        movzx   eax, word [s2_mod_name]
-        mov     [bx + 8], eax                   ; cmdline
-        mov     dword [bx + 12], 0              ; reserved
-
-        ; --- read it in ------------------------------------------------------
-        ; s2_lba and s2_remaining are already set from the range checks above.
-        mov     eax, [s2_mod_dest]
-        mov     [s2_dest], eax
-        call    s2_read_run             ; halts itself on a hard disk error
-
-        ; --- on to the next --------------------------------------------------
-        ; Round the destination up to the next page. Rounding the byte count
-        ; rather than the sector count is safe and not an oversight: 4 KiB is
-        ; a multiple of 512, so the page boundary above a length is never
-        ; below the sector boundary above it, and the padding sector cannot
-        ; reach into the next module.
-        mov     eax, [s2_mod_dest]
-        add     eax, [s2_mod_bytes]
-        add     eax, 0xFFF
-        and     eax, 0xFFFFF000
-        mov     [s2_mod_dest], eax
-
-        add     word [s2_mod_arr], MB_MOD_SIZE
-        add     word [s2_mod_entry], S2MOD_ENTRY_SIZE
-
-        dec     dword [s2_mod_left]
-        jnz     .next
-
-        ; --- and tell the kernel where it all is ------------------------------
-        mov     eax, [s2_module_count]
-        mov     [MB_INFO + MBI_MODS_COUNT], eax
+        mov     dword [MB_INFO + MBI_MODS_COUNT], 1
         mov     dword [MB_INFO + MBI_MODS_ADDR], MB_MODS
         or      dword [MB_INFO + MBI_FLAGS], MB_FLAG_MODS
-.none:
-        ret                             ; eax = the count, zero on the .none path
+        mov     eax, 1
+        ret
 
-.too_many:
-        mov     si, s2_msg_mod_many
-        jmp     s2_die
-.bad_disk:
-        mov     si, s2_msg_mod_disk
-        jmp     s2_die
-.bad_mem:
-        mov     si, s2_msg_mod_mem
-        jmp     s2_die
-.bad_name:
-        mov     si, s2_msg_mod_name
-        jmp     s2_die
+.too_big:
+        mov     si, s2_msg_rd_big
+.skip:
+        call    s2_print
+        xor     eax, eax
+        ret
+
+; .fits -- would eax sectors behind sector 0 fit? CF set if not. Two limits:
+; the RAMDISK_MAX_BYTES the layout allows, and the machine's RAM less 16 MiB
+; for the kernel to live in (mem_upper counts KiB above 1 MiB; it is capped so
+; the multiplication cannot overflow on a machine with 4 GiB). The sector
+; count is checked on its own first, because a FAT16 volume can name more
+; sectors than 512 * eax can hold.
+.fits:
+        push    eax
+        push    edx
+        cmp     eax, (RAMDISK_MAX_BYTES / 512) - 1
+        ja      .no
+        shl     eax, 9
+        add     eax, RAMDISK_PHYS + 512         ; eax = end of the copy
+        mov     edx, [MB_INFO + MBI_MEM_UPPER]
+        cmp     edx, 0x3F0000
+        jbe     .mem_ok
+        mov     edx, 0x3F0000
+.mem_ok:
+        shl     edx, 10
+        add     edx, 0x100000                   ; first byte above RAM
+        sub     edx, 0x1000000                  ; less 16 MiB
+        jc      .no                             ; a machine with under 16 MiB
+        cmp     eax, edx
+        ja      .no
+        clc
+        pop     edx
+        pop     eax
+        ret
+.no:
+        stc
+        pop     edx
+        pop     eax
+        ret
 
 ; ===========================================================================
 ; 5. Graphics mode -- provided by vbe.inc
@@ -1464,15 +1473,19 @@ s2_dest:        dd      0               ; next physical destination
 s2_remaining:   dd      0               ; sectors still to read
 s2_chs_lba:     dd      0
 
-; Module loader state. In memory rather than in registers because the loop it
-; belongs to makes BIOS calls; see the comment in s2_load_modules.
-s2_mod_left:    dd      0               ; modules still to load
-s2_mod_bytes:   dd      0               ; length of the current one
-s2_mod_dest:    dd      0               ; next page-aligned physical address
-s2_mod_entry:   dw      0               ; -> its entry in s2_module_table
-s2_mod_arr:     dw      0               ; -> its multiboot_module at MB_MODS
-s2_mod_str:     dw      0               ; next free byte of MB_MODSTR
-s2_mod_name:    dw      0               ; where its name was written
+; RAM disk loader state. In memory rather than in registers because the
+; routine makes BIOS calls between using them, and this file has been bitten
+; before (see s2_e820) by BIOSes that return with registers they had no
+; business touching.
+s2_rd_spc:      dd      0               ; sectors per cluster
+s2_rd_rsvd:     dd      0               ; reserved sectors: where the FATs start
+s2_rd_fatsz:    dd      0               ; sectors per FAT
+s2_rd_first:    dd      0               ; first data sector
+s2_rd_entries:  dd      0               ; clusters + 2: FAT entries that mean something
+s2_rd_meta:     dd      0               ; FAT + root directory sectors
+s2_rd_data:     dd      0               ; data sectors copied
+s2_rd_name:     db      "ramdisk", 0
+s2_rd_name_len  equ     $ - s2_rd_name
 
 s2_chunk:       dw      0               ; sectors in the current chunk
 s2_mmap_count:  dw      0               ; E820 entries recorded
@@ -1499,7 +1512,7 @@ s2_msg_banner:  db      13, 10, "TomatOS stage2 (hold shift for text mode)"
 s2_msg_a20:     db      "a20 ", 0
 s2_msg_e820:    db      "e820 ", 0
 s2_msg_load:    db      "load ", 0
-s2_msg_mods:    db      "mods ", 0
+s2_msg_rd:      db      "ramdisk ", 0
 s2_msg_vbe:     db      "vbe ", 0
 s2_msg_ok:      db      "ok", 13, 10, 0
 s2_msg_no:      db      "text", 13, 10, 0
@@ -1516,13 +1529,12 @@ s2_msg_fail:    db      "FAILED", 13, 10, 0
 s2_msg_disk:    db      "disk error", 13, 10, 0
 s2_msg_unreal:  db      "unreal/a20 check failed", 13, 10, 0
 
-; The four ways the patched-in module table can be wrong. Each names the limit
-; it broke, because the fix is a different one in each case: fewer programs, a
-; smaller one, a bigger MODULES_MAX_SECTORS, or a shorter name.
-s2_msg_mod_many: db     "too many modules", 13, 10, 0
-s2_msg_mod_disk: db     "module outside the module area", 13, 10, 0
-s2_msg_mod_mem:  db     "modules too big for memory", 13, 10, 0
-s2_msg_mod_name: db     "module names too long", 13, 10, 0
+; The two ways the RAM disk is skipped. Neither halts: the kernel boots on and
+; says what it can and cannot reach. "too big" is almost always junk another
+; operating system wrote onto the stick (an index, a recycle bin) pushing the
+; last used cluster far up the volume; see docs/booting-from-usb.md.
+s2_msg_rd_fat:  db      "skipped, not FAT16", 13, 10, 0
+s2_msg_rd_big:  db      "skipped, too big", 13, 10, 0
 s2_msg_halt:    db      "halted", 13, 10, 0
 
 ; ===========================================================================

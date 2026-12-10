@@ -21,6 +21,7 @@
 #include <exec.h>
 #include <ata.h>
 #include <blockdev.h>
+#include <ramdisk.h>
 #include <fat.h>
 #include <pci.h>
 #include <rtl8139.h>
@@ -386,7 +387,7 @@ static void print_memory_map(multiboot_info *mbi)
 /* --- The kernel command line ----------------------------------------------
 *
 *  The string a Multiboot loader passes to the kernel itself, as opposed to
-*  the per-module command lines exec.c reads. QEMU supplies it with -append,
+*  the module command line ramdisk.c reads. QEMU supplies it with -append,
 *  GRUB with whatever follows the file name on the "multiboot" line. Our own
 *  stage 2 supplies none at all: boot/stage2.asm never sets MB_FLAG_CMDLINE,
 *  so on the bootdisk every option below is simply absent, which is exactly
@@ -395,7 +396,7 @@ static void print_memory_map(multiboot_info *mbi)
 *  Two options exist so far: "text" -- see cmdline_text_mode() -- and
 *  "nogui", see boot_gui_wanted().
 *
-*  The reading follows what exec.c's module_name_from_cmdline() already does,
+*  The reading follows what ramdisk.c's rd_is_named() does with a module's,
 *  and for the same reasons: the address is PHYSICAL, it may be zero, it may
 *  point outside the direct mapping, and the string may not be terminated at
 *  all. All three are answered by refusing to read rather than by faulting,
@@ -784,58 +785,6 @@ static void framebuffer_init(multiboot_info *mbi)
 		printf("  \"text\" ignored: the loader set this mode, ask it instead\n");
 }
 
-/* Reports the modules the bootloader loaded alongside the kernel, in exactly
-*  one line - the boot output has to fit into 25 rows, and the names are the
-*  only thing one cannot look up again later with the shell.
-*
-*  Without modules nothing is printed at all: a kernel booted without a
-*  single program is the normal case while there is no filesystem, and a
-*  line saying "none" would cost a row for saying nothing. The shell reports
-*  an empty list itself when someone actually asks for one.
-*
-*  The names are cut off once the line gets close to the 80 column width,
-*  because a wrapped line costs a second row - exactly what we are avoiding. */
-static void print_modules(void)
-{
-	int count;
-	int i;
-	int len;
-	int used;
-	const char *name;
-
-	count = exec_module_count();
-	if(count <= 0) return;
-
-	printf("Modules: %i (", count);
-
-	used = 0;
-	for(i = 0; i < count; i++)
-	{
-		name = exec_module_name(i);
-		if(name == 0) name = "?";
-		len = (int)strlen(name);
-
-		/* The first name is always printed, however long it is - a line
-		*  that only says "(...)" would be worse than a long one. */
-		if(i > 0 && used + 2 + len > 48)
-		{
-			printf(", ...");
-			break;
-		}
-
-		if(i > 0)
-		{
-			printf(", ");
-			used += 2;
-		}
-
-		printf("%s", name);
-		used += len;
-	}
-
-	printf(")\n");
-}
-
 /* At most max characters of s. printf() knows no precision, and both strings
 *  that end up on the disk lines below come from somewhere else - a model
 *  string out of the drive's IDENTIFY data, an error text out of the
@@ -866,11 +815,25 @@ static void print_capped(const char *s, int max)
 *
 *  No disk at all is a normal case, not a failure: "make run" without an image
 *  boots exactly like this, and so does hardware with nothing attached. It
-*  prints nothing at all then, for the same reason print_modules() says
-*  nothing about an empty module list - a row spent on "no disk" is a row
+*  prints nothing at all then: a row spent on "no disk" is a row
 *  taken away from something that has news. Whatever the outcome, this returns
 *  and the shell comes up: ata_init() is documented as safe with no controller
 *  present, and a drive that answers nothing simply is not present(). */
+/* The block device the filesystem was mounted from, or -1. rd_settle()
+*  needs it to say which disk made the boot RAM disk unnecessary. */
+static int boot_fs_dev = -1;
+
+/* Whether drive may be mounted at all. Without a boot RAM disk, any FAT
+*  volume will do, as it always did. With one, only the volume the copy was
+*  cut from: that disk IS the boot medium, readable after all, and mounting
+*  anything else -- a stray FAT partition on a laptop's internal disk, the
+*  wrong stick -- would hide the system the machine just booted behind a
+*  volume that has none of its programs. */
+static int disk_is_candidate(int dev)
+{
+	return !rd_present() || rd_same_volume(dev);
+}
+
 static void disk_init(void)
 {
 	uint32_t sectors;
@@ -900,9 +863,10 @@ static void disk_init(void)
 
 		if(first < 0) first = drive;
 
-		if(fat_mount(drive) == 0)
+		if(disk_is_candidate(drive) && fat_mount(drive) == 0)
 		{
 			mounted = drive;
+			boot_fs_dev = drive;
 			break;
 		}
 	}
@@ -924,6 +888,9 @@ static void disk_init(void)
 	print_capped(ata_model(drive), 40);
 	printf("\n");
 
+	if(mounted < 0 && rd_present())
+		return;		/* not the boot volume; rd_settle() says what is used */
+
 	if(mounted < 0)
 	{
 		/* One line, and it names the reason: a disk that is there but
@@ -939,6 +906,44 @@ static void disk_init(void)
 		fat_type(), drive,
 		(int)fat_free_kib(),
 		(int)fat_total_kib());
+}
+
+/* The boot RAM disk's fate, once every disk the kernel can reach has been
+*  looked at. Either the real boot volume was mounted, and the copy's memory
+*  goes back to the allocator, or it was not, and the copy becomes the
+*  filesystem. Two lines at most, and none when there is no copy. */
+static void rd_settle(void)
+{
+	uint32_t kib;
+
+	if(!rd_present())
+		return;
+
+	if(fat_mounted())
+	{
+		kib = (rd_loaded_bytes() + 1023) / 1024;
+		rd_release();
+		if(boot_fs_dev >= BLK_ATA_FIRST && boot_fs_dev < BLK_ATA_FIRST + BLK_ATA_COUNT)
+			printf("Boot RAM disk: hd%i is the boot volume -- %i KiB given back\n",
+			       boot_fs_dev, (int)kib);
+		else
+			printf("Boot RAM disk: %s is the boot volume -- %i KiB given back\n",
+			       blk_describe(boot_fs_dev), (int)kib);
+		return;
+	}
+
+	if(rd_register() != 0 || fat_mount(BLK_RAM) != 0)
+	{
+		printf("Filesystem: none (the boot RAM disk would not mount: ");
+		print_capped(fat_last_error(), 30);
+		printf(")\n");
+		return;
+	}
+
+	boot_fs_dev = BLK_RAM;
+	printf("Filesystem: %s on ram0 (boot RAM disk), %i KiB of %i KiB free\n",
+		fat_type(), (int)fat_free_kib(), (int)fat_total_kib());
+	printf("  The boot medium is out of reach: changes are lost at reboot\n");
 }
 
 /* Tries to mount whatever removable block device turned up after disk_init()
@@ -958,14 +963,15 @@ static void removable_init(void)
 {
 	int dev;
 
-	for(dev = BLK_REMOVABLE_FIRST; dev < BLK_MAX_DEVICES; dev++)
+	for(dev = BLK_REMOVABLE_FIRST; dev < BLK_REMOVABLE_END; dev++)
 	{
 		if(!blk_present(dev))
 			continue;
 
-		if(fat_mount(dev) != 0)
+		if(!disk_is_candidate(dev) || fat_mount(dev) != 0)
 			continue;
 
+		boot_fs_dev = dev;
 		printf("Filesystem: %s on %s (%s), %i KiB of %i KiB free\n",
 			fat_type(), blk_describe(dev), blk_bus(dev),
 			(int)fat_free_kib(),
@@ -1196,28 +1202,25 @@ int kernel(uint32_t magic, multiboot_info *mbi_phys)
 	*  itself needs nothing but a ready pmm and the direct mapping, both of
 	*  which are in place well before the first task exists.
 	*
-	*  The programs hang off the end of that same chain. exec_init() reads the
-	*  module list out of the multiboot info, so it needs the converted mbi
-	*  just like pmm_init() does, and it reads the module command lines
-	*  through P2V() - which means the direct mapping vmm_init() built has to
-	*  be live. It only writes down addresses, names and sizes; the ELF
-	*  parsing, the frames and the address space all come later, in
-	*  exec_spawn(), on demand from the shell. Hence its place: behind
-	*  heap_init(), where memory management is complete and nothing moves
-	*  around any more, and in front of mt_install(), because from the console
-	*  task onwards someone may ask for the list at any time. It adds no
-	*  kernel mapping of its own, so the rule above about page tables and
-	*  task spaces does not concern it.
+	*  The boot RAM disk hangs off the end of that same chain. rd_init() reads
+	*  the module list out of the multiboot info, so it needs the converted
+	*  mbi just like pmm_init() does, and it reads the module's command line
+	*  and BPB through P2V() - which means the direct mapping vmm_init() built
+	*  has to be live. It only writes down where the copy is; registering it
+	*  as a block device and mounting it come much later, once every real disk
+	*  has had its chance (rd_settle()). It adds no kernel mapping of its own,
+	*  so the rule above about page tables and task spaces does not concern
+	*  it.
 	*
-	*  exec_init() records where the modules are and does not copy their
-	*  contents, which is safe because pmm_init() has already locked them:
+	*  rd_init() records where the boot RAM disk is and does not copy it,
+	*  which is safe because pmm_init() has already locked every module:
 	*  region_mark_used() is called for the descriptor array at mods_addr,
 	*  then once per module for mod_start..mod_end and once for its command
 	*  line. Without that the frames would sit inside a region the memory map
 	*  reports as available, the allocator would hand them out, and the first
-	*  heap growth or task page directory would overwrite a program long
-	*  before anybody tried to load it - a failure that looks like a broken
-	*  ELF header rather than like what it is. That was a real hole once and
+	*  heap growth or task page directory would overwrite the filesystem long
+	*  before anybody mounted it - a failure that looks like a corrupt volume
+	*  rather than like what it is. That was a real hole once and
 	*  this comment described it; it is closed, and the code that closes it is
 	*  in pmm_init() rather than here, because recording an address here would
 	*  not have made the memory behind it any safer.
@@ -1345,8 +1348,7 @@ int kernel(uint32_t magic, multiboot_info *mbi_phys)
 		(pmm_total_bytes() / (1024u * 1024u)),
 		(pmm_total_bytes() / 1024u),
 		pmm_total_frames());
-	exec_init(mbi);
-	print_modules();
+	rd_init(mbi);
 
 	printf("\n\nLoading TomatOS/x86\n");
 	printf("Loading Driver Components.\n");
@@ -1411,6 +1413,10 @@ int kernel(uint32_t magic, multiboot_info *mbi_phys)
 	*  chain itself came from. */
 	if(!fat_mounted())
 		removable_init();
+
+	/* Last of all, the boot RAM disk: mounted if nothing above found the
+	*  volume it was cut from, given back if something did. */
+	rd_settle();
 
 	task_console = taskmgr_add_task( main, "CONSOLE", TASK_PRIORITY_REALTIME );
 	taskmgr_task_start(task_console);

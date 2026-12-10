@@ -21,7 +21,7 @@ gcc-multilib        # "gcc -m32" and the 32-bit libgcc the Makefile links
 nasm                # the boot chain and the interrupt stubs
 mtools              # writes the FAT volume without root or a loop device
 gawk                # the Makefile's awk uses strtonum(); mawk has none
-xxd                 # writes the module table into stage 2
+xxd                 # writes the partition entry and the stage 2 header
 grub-common         # grub-mkrescue, for "make iso"
 grub-pc-bin         # the i386-pc modules grub-mkrescue puts on the ISO
 xorriso             # what grub-mkrescue writes the ISO with

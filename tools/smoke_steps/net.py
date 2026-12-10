@@ -54,6 +54,11 @@ def console_session(ctx):
     ctx.report("fetch key", "a key stopped the transfer")
 
 
+# Reads back what the guest wrote, which booted from the USB stick went to the
+# RAM disk and is gone once QEMU quits.
+AFTER_EXIT_MODES = ("ide",)
+
+
 def after_exit(ctx):
     mtype = shutil.which("mtype")
     if mtype is None:

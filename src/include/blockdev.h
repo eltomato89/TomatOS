@@ -32,12 +32,17 @@
 
 #define BLK_SECTOR_SIZE  512
 
-/* Numbers 0..3 are the ATA drives, 4 and up are whatever else registers.
-*  Eight is two IDE channels' worth plus room for a few sticks. */
-#define BLK_MAX_DEVICES  8
+/* Numbers 0..3 are the ATA drives, 4..7 whatever else registers -- USB
+*  sticks, in practice -- and 8 is the boot RAM disk (src/fs/ramdisk.c).
+*  Eight was two IDE channels' worth plus room for a few sticks; the RAM disk
+*  got a number of its own above them rather than one of theirs, so that a
+*  stick never answers to "ram0" and the copy never takes a stick's place. */
+#define BLK_MAX_DEVICES  9
 #define BLK_ATA_FIRST    0
 #define BLK_ATA_COUNT    4
 #define BLK_REMOVABLE_FIRST (BLK_ATA_FIRST + BLK_ATA_COUNT)
+#define BLK_REMOVABLE_END   8       /* one past the last removable number */
+#define BLK_RAM             8
 
 /* What a driver provides. read and write take a device NUMBER, because a
 *  driver typically speaks for several -- ata for four, a USB driver for one

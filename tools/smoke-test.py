@@ -9,10 +9,10 @@ image out of a push. An image that was built but never booted is a guess: the
 compiler was happy, the linker was happy, mtools wrote 32 MB of something, and
 nobody has any evidence that a BIOS jumping to LBA 0 of it ends up at a shell
 prompt. Everything this project can get wrong that a compiler cannot see lives
-below that line -- a stage 2 that outgrew its sectors, a module table written
-at the wrong offset, a kernel whose .bss now overlaps where the modules get
-loaded, a filesystem whose reserved sector count no longer matches the boot
-chain. All of those produce a clean build and a dead machine.
+below that line -- a stage 2 that outgrew its sectors, a RAM disk loader
+that stops one cluster short, a kernel whose .bss now overlaps where the RAM
+disk gets loaded, a filesystem whose reserved sector count no longer matches
+the boot chain. All of those produce a clean build and a dead machine.
 
 So the image is booted here, in the same configuration the owner boots it in,
 and the boot is read back and asserted on. The workflow only publishes an
@@ -55,6 +55,7 @@ a test that only exists inside a YAML file is one nobody runs before pushing.
 """
 
 import argparse
+import hashlib
 import http.server
 import importlib.util
 import os
@@ -83,16 +84,19 @@ import time
 #    every way of breaking the boot chain stops before this.
 BANNER = "TomatOS/x86 boot v0.2"
 
-# 2. The module line, "Modules: 7 (hello, ls, cat, fetch, rm, cp, gui)".
-#    The programs are not on the filesystem at boot; they are written into the
-#    image's reserved sectors and handed to the kernel as Multiboot modules by
-#    our own stage 2, through a table at a hard-coded offset inside stage2.bin
-#    that the Makefile patches after assembling it. If that table's offset, its
-#    entry size or its count ever drift apart from what stage2.asm reads, this
-#    line is where it shows -- as a wrong count, as garbage names, or as
-#    nothing at all. Checked against the Makefile's own list, see
-#    expected_modules().
-MODULE_LINE = re.compile(r"^Modules: (\d+) \(([^)\n]*)\)", re.M)
+# 2. The boot RAM disk. Stage 2 loads the volume into memory up to its last
+#    used cluster and hands it over as a Multiboot module (boot/stage2.asm,
+#    s2_load_ramdisk); the kernel prints its size. The harness works the same
+#    size out of the image on its own -- ramdisk_kib() below, the rule of
+#    tools/fat-extent.sh -- so a loader that scans the FAT wrongly, stops
+#    early or reads one cluster too many shows here as two different numbers.
+RAMDISK_LINE = re.compile(r"^Boot RAM disk: (\d+) KiB, volume", re.M)
+
+#    And what became of it. Booted from the IDE disk the kernel finds the
+#    same volume on hd0, mounts that and gives the RAM copy back; booted from
+#    a USB stick it cannot reach (xHCI), it mounts the copy as ram0.
+RAMDISK_GIVEN_BACK = re.compile(r"^Boot RAM disk: (\S+) is the boot volume -- "
+                                r"(\d+) KiB given back", re.M)
 
 # 3. The filesystem. The boot chain and the FAT16 volume share one disk: the
 #    boot chain lives in the volume's reserved sectors, which only works while
@@ -178,8 +182,8 @@ PANIC_MARKERS = ("The kernel made a boo-boo", "CPU HALT")
 # --- and what it has to be able to DO --------------------------------------
 #
 # A boot that reaches a prompt but cannot run a program is still a build worth
-# failing, and it is a failure the five checks above cannot see: the module
-# table can be perfect and the ELF loader still broken. So two commands are
+# failing, and it is a failure the five checks above cannot see: the RAM
+# disk can be perfect and the ELF loader still broken. So two commands are
 # typed at the prompt and their output is asserted on.
 #
 # Both are words the shell does not know, so both go through run_program(),
@@ -194,12 +198,6 @@ PANIC_MARKERS = ("The kernel made a boo-boo", "CPU HALT")
 # that has to travel from a "return" in main() through _start() and sys_exit()
 # back to the shell, so asserting on the number checks the way out of a
 # program as well as the way in.
-#
-# The other half of the picture, the programs carried in the image's reserved
-# sectors as Multiboot modules, is covered by the module line above rather than
-# by running one: the Makefile already verifies those bytes against build/*.elf
-# when it writes the image, and the kernel printing their names back proves
-# stage 2 delivered the table.
 #
 # Both are matched against the LAST thing typed, not against the whole log, so
 # a string that happened to appear during boot cannot satisfy a command check.
@@ -535,7 +533,9 @@ class StepContext(object):
     report    report(label, detail="") prints one "  ok      :" line
     servers   the TestServers, for their ports
     outdir    where screenshots and the log go
-    image     the disk image (after_exit only; None before)
+    image     the disk image QEMU boots: a private copy, which prepare()
+              may still change (mtools) and after_exit() reads back
+    mode      "ide" or "usb", the --boot the test runs with
     prompt    the shell's prompt text
     failure   StepFailure, to raise without importing this script
     """
@@ -550,6 +550,7 @@ class StepContext(object):
         self.servers = servers
         self.outdir = outdir
         self.image = None
+        self.mode = "ide"
         self.prompt = PROMPT
 
     def mark(self):
@@ -578,12 +579,12 @@ def load_step_files():
     return modules
 
 
-def step_lists(modules, hook, servers):
+def step_lists(modules, hook, servers, mode):
     """Concatenate the lists returned by one hook of every step file."""
     steps = []
     for module in modules:
         function = getattr(module, hook, None)
-        if function is not None:
+        if function is not None and in_mode(module, hook, mode):
             steps += list(function(servers))
     return steps
 
@@ -591,8 +592,7 @@ def step_lists(modules, hook, servers):
 def expected_version(repo_root):
     """The version the banner should carry, read out of the Makefile.
 
-    Same reasoning as expected_modules() below: the Makefile owns the number,
-    so the Makefile is where it is read from. Returns None when it cannot be
+    The Makefile owns the number, so the Makefile is where it is read from. Returns None when it cannot be
     parsed, and the caller then checks only that a version is present -- a
     test that cannot establish what to expect should say so and check less,
     not invent an expectation and fail on it.
@@ -611,29 +611,50 @@ def expected_version(repo_root):
     return None
 
 
-def expected_modules(repo_root):
-    """The programs the image should carry, read out of the Makefile.
-
-    Hard-coding the list here would mean that adding an eighth program to
-    USER_PROGS turns this test red for no reason and in a place nobody would
-    think to look. Reading it out of the Makefile keeps the one list the one
-    list -- and if the parse ever fails, we say so and fall back rather than
-    silently checking nothing.
+def ramdisk_kib(image):
+    """What stage 2 loads of image, in KiB, by the rule tools/fat-extent.sh
+    and s2_load_ramdisk share: sector 0, the FATs, the root directory and the
+    data area up to the last cluster FAT #1 marks as used. None when the
+    image is not a FAT16 volume the boot chain would load at all.
     """
-    makefile = os.path.join(repo_root, "Makefile")
-    try:
-        with open(makefile, "r", encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                match = re.match(r"^USER_PROGS\s*:?=\s*(.*)$", line)
-                if match:
-                    names = match.group(1).split()
-                    if names:
-                        return names
-    except OSError:
-        pass
-    print("  note: could not read USER_PROGS out of %s, falling back to the "
-          "list built into this script" % makefile)
-    return ["hello", "ls", "cat", "fetch", "rm", "cp", "gui"]
+    with open(image, "rb") as handle:
+        bpb = handle.read(64)
+        bps, spc, rsvd, nfats, rootent, tot16 = struct.unpack_from(
+            "<HBHBHH", bpb, 11)
+        fatsz = struct.unpack_from("<H", bpb, 22)[0]
+        tot = tot16 or struct.unpack_from("<I", bpb, 32)[0]
+        if bps != 512 or spc == 0 or rsvd == 0 or fatsz == 0 \
+                or nfats not in (1, 2):
+            return None
+        rootsecs = (rootent * 32 + 511) // 512
+        first = rsvd + nfats * fatsz + rootsecs
+        entries = min((tot - first) // spc + 2, fatsz * 256)
+        handle.seek(rsvd * 512)
+        fat = struct.unpack("<%dH" % entries, handle.read(entries * 2))
+    last = max([i for i, value in enumerate(fat) if value != 0] + [1])
+    sectors = 1 + nfats * fatsz + rootsecs + (last - 1) * spc
+    return (sectors * 512 + 1023) // 1024
+
+
+def sha256_of(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def in_mode(module, hook, mode):
+    """Whether a step file's hook runs in this boot mode.
+
+    A step file says which modes it belongs to with MODES (default: both),
+    and one hook can narrow that with <HOOK>_MODES -- AFTER_EXIT_MODES =
+    ("ide",) for a check that reads back what the guest wrote, which in USB
+    mode went to the RAM disk and was lost with it.
+    """
+    modes = getattr(module, hook.upper() + "_MODES",
+                    getattr(module, "MODES", ("ide", "usb")))
+    return mode in modes
 
 
 class Monitor(object):
@@ -892,6 +913,12 @@ def main():
              "a ceiling, not a wait: everything below polls and finishes as "
              "soon as it can.")
     parser.add_argument(
+        "--boot", choices=("ide", "usb"), default="ide",
+        help="boot from the IDE disk (default), or from a USB stick on an "
+             "xHCI controller with no IDE disk at all -- the T430's case: "
+             "the kernel cannot reach the stick and runs on the boot RAM "
+             "disk")
+    parser.add_argument(
         "--keep", action="store_true",
         help="print the boot log even when everything passed")
     args = parser.parse_args()
@@ -962,11 +989,26 @@ def main():
     #                      the boot again. Without it a kernel that dies early
     #                      loops, the log fills with identical copies of the
     #                      same half boot, and the failure looks like a hang.
+    #
+    # --boot usb swaps the IDE disk for a USB stick on an xHCI controller,
+    # which SeaBIOS boots from and the kernel cannot see (its USB storage
+    # runs over UHCI only) -- so the kernel has nothing but the RAM disk
+    # stage 2 loaded, which is the situation on real hardware.
+    if args.boot == "usb":
+        drive_args = [
+            "-device", "qemu-xhci,id=xhci",
+            "-drive", "if=none,id=stick,file=%s,format=raw" % boot_image,
+            "-device", "usb-storage,bus=xhci.0,drive=stick,bootindex=0",
+        ]
+    else:
+        drive_args = [
+            "-drive", "file=%s,format=raw,index=0,media=disk" % boot_image,
+        ]
     argv = [
         args.qemu,
         "-machine", "pc",
         "-accel", "tcg",
-        "-drive", "file=%s,format=raw,index=0,media=disk" % boot_image,
+    ] + drive_args + [
         "-m", "64",
         "-vga", "std",
         "-global", "VGA.xres=%d" % WANTED_MODE[0],
@@ -992,10 +1034,25 @@ def main():
     servers = TestServers(sockdir)
     step_files = load_step_files()
     commands = (COMMANDS + servers.commands()
-                + step_lists(step_files, "console", servers))
+                + step_lists(step_files, "console", servers, args.boot))
     print("  servers : http on %d, %s"
           % (servers.http_port, "https on %d" % servers.tls_port
              if servers.tls_port is not None else servers.note))
+
+    # prepare() hooks put files onto the copy before it boots (mtools). In
+    # USB mode that is also a test of stage 2: a file added after the build
+    # moves the end of the used data, and the RAM disk has to follow it.
+    # The size and the hash are taken after them, from what QEMU will boot.
+    context = StepContext(None, None, log_path, time.time(), servers, outdir)
+    context.image = boot_image
+    context.mode = args.boot
+    for module in step_files:
+        if hasattr(module, "prepare") and in_mode(module, "prepare", args.boot):
+            module.prepare(context)
+    wanted_kib = ramdisk_kib(boot_image)
+    booted_hash = sha256_of(boot_image)
+    print("  boot    : %s, RAM disk %s KiB by the FAT"
+          % (args.boot, wanted_kib))
 
     started = time.time()
     deadline = started + args.timeout
@@ -1005,6 +1062,8 @@ def main():
     monitor = None
     try:
         monitor = Monitor(monitor_path, min(deadline, started + 30.0), qemu)
+        context.monitor = monitor
+        context.started = started
 
         def expect(what, needle, since=0):
             """Wait for one string, or fail saying which one and why.
@@ -1113,20 +1172,18 @@ def main():
                  "it" % (got, wanted_version), text)
         print("  ok      : %-14s %s, built %s" % ("version", got, stamp))
 
-        # --- the module table -------------------------------------------
-        wanted = expected_modules(repo_root)
-        match = MODULE_LINE.search(text)
+        # --- the boot RAM disk ------------------------------------------
+        match = RAMDISK_LINE.search(text)
         if match is None:
-            fail("no \"Modules: N (...)\" line in the boot output -- stage 2 "
-                 "handed the kernel no modules at all, so nothing from the "
-                 "reserved sectors made it into memory", text)
-        count = int(match.group(1))
-        names = [name.strip() for name in match.group(2).split(",") if name.strip()]
-        if count != len(wanted) or names != wanted:
-            fail("the module table is not what the Makefile builds: the image "
-                 "reports %d (%s), USER_PROGS is %d (%s)"
-                 % (count, ", ".join(names), len(wanted), ", ".join(wanted)), text)
-        print("  ok      : %-14s %d (%s)" % ("modules", count, ", ".join(names)))
+            fail("no \"Boot RAM disk: N KiB\" line -- stage 2 handed the "
+                 "kernel no RAM disk (its own line on the screen says why: "
+                 "\"skipped, not FAT16\" or \"skipped, too big\")", text)
+        got_kib = int(match.group(1))
+        if wanted_kib is not None and got_kib != wanted_kib:
+            fail("the RAM disk is %d KiB, the FAT of the image says %d KiB: "
+                 "stage 2 does not load the volume up to its last used "
+                 "cluster" % (got_kib, wanted_kib), text)
+        print("  ok      : %-14s %d KiB" % ("ram disk", got_kib))
 
         # --- the filesystem ---------------------------------------------
         match = FILESYSTEM_LINE.search(text)
@@ -1134,6 +1191,18 @@ def main():
             fail("nothing was mounted: kernel.c printed no \"Filesystem: FAT.. "
                  "on ..\" line, so either no drive answered or the volume in "
                  "the image is not one the FAT driver recognises", text)
+        wanted_dev = "ram0" if args.boot == "usb" else "hd0"
+        if match.group(2) != wanted_dev:
+            fail("the volume is mounted on %s, booted from %s it belongs on "
+                 "%s" % (match.group(2), args.boot, wanted_dev), text)
+        given = RAMDISK_GIVEN_BACK.search(text)
+        if args.boot == "ide" and (given is None or given.group(1) != "hd0"):
+            fail("hd0 is the boot volume, but the kernel did not say so and "
+                 "give the RAM disk back -- the serial, label or size it "
+                 "compares do not match", text)
+        if args.boot == "usb" and given is not None:
+            fail("booted from a USB stick the kernel cannot reach, yet it "
+                 "found %s to be the boot volume" % given.group(1), text)
         print("  ok      : %-14s %s on %s"
               % ("filesystem", match.group(1), match.group(2)))
 
@@ -1172,10 +1241,10 @@ def main():
 
         # The steps at the console that are more than a typed line. One
         # context for every hook from here on.
-        context = StepContext(monitor, expect, log_path, started, servers,
-                              outdir)
+        context.expect = expect
         for module in step_files:
-            if hasattr(module, "console_session"):
+            if hasattr(module, "console_session") and \
+                    in_mode(module, "console_session", args.boot):
                 module.console_session(context)
         text = read_log(log_path)
 
@@ -1202,7 +1271,7 @@ def main():
         time.sleep(1.0)
 
         for command, expectations in (TERMINAL_COMMANDS + step_lists(
-                step_files, "terminal", servers)):
+                step_files, "terminal", servers, args.boot)):
             mark = len(text)
             monitor.type_line(command)
             for needle in expectations:
@@ -1214,7 +1283,8 @@ def main():
                   % ("term \"%s\"" % command, time.time() - started))
 
         for module in step_files:
-            if hasattr(module, "desktop"):
+            if hasattr(module, "desktop") and \
+                    in_mode(module, "desktop", args.boot):
                 module.desktop(context)
         text = read_log(log_path)
 
@@ -1247,23 +1317,35 @@ def main():
         # The hooks that look at the disk afterwards want the image as the
         # guest left it, so QEMU is told to quit rather than killed: "quit"
         # closes the drive, and with it whatever QEMU still had buffered.
-        if any(hasattr(module, "after_exit") for module in step_files):
-            monitor.command("quit", settle=0.0)
-            try:
-                qemu.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                fail("QEMU did not quit when asked", read_log(log_path))
-            context.image = boot_image
-            for module in step_files:
-                if hasattr(module, "after_exit"):
-                    module.after_exit(context)
+        monitor.command("quit", settle=0.0)
+        try:
+            qemu.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            fail("QEMU did not quit when asked", read_log(log_path))
+
+        # Booted from the stick, everything the steps wrote went to the RAM
+        # disk: the stick itself must come back exactly as it went in.
+        if args.boot == "usb":
+            if sha256_of(boot_image) != booted_hash:
+                fail("the USB stick changed during the run, although the "
+                     "kernel cannot reach it and was running on ram0",
+                     read_log(log_path))
+            print("  ok      : %-14s %s" % ("stick intact",
+                                            "nothing was written to it"))
+
+        for module in step_files:
+            if hasattr(module, "after_exit") and \
+                    in_mode(module, "after_exit", args.boot):
+                module.after_exit(context)
 
         print("")
-        print("smoke test PASSED in %.1f s -- %s booted into the desktop, "
+        print("smoke test PASSED in %.1f s -- %s booted from %s into the "
+              "desktop, "
               "went back to the console, mounted its filesystem, ran %s, "
               "fetched pages over HTTP%s, ran fputest, and drove the shell "
               "through the desktop's Terminal, Ctrl+C included."
               % (time.time() - started, os.path.basename(args.image),
+                 "a USB stick" if args.boot == "usb" else "the IDE disk",
                  " and ".join('"%s"' % name for name, _ in COMMANDS),
                  " and HTTPS" if servers.tls_port is not None else ""))
         if servers.note:

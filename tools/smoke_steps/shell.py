@@ -11,8 +11,7 @@ it. A word with a slash in it is a path, so in between hello runs by its
 full path, which the shell used to refuse as well.
 
 hello prints its argv[0], which is the last component of the path it was
-loaded from -- so that line says which file ran: the module hello would
-call itself "hello", the copy "HELLO-FROM-A-LONG-NAME.ELF" (the shell
+loaded from -- so that line says which file ran: the copy "HELLO-FROM-A-LONG-NAME.ELF" (the shell
 spells a name in /BIN the way the Makefile does) and the path "hello.elf",
 as typed.
 """
