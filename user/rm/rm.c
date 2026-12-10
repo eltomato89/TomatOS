@@ -1,13 +1,19 @@
-/* TomatOS - rm: remove a file
+/* TomatOS - rm: remove files
 *  Desc: The first program on this machine that destroys something.
 *
 *  Everything else in /BIN reads: ls walks a directory, cat prints a file,
 *  fetch pulls a page down a wire. A mistake in any of them costs a screen of
 *  output and the time it took. A mistake here costs the file, and there is no
-*  undelete on this system -- fat_delete() marks the directory entry free and
-*  releases the cluster chain, and the moment anything else is written those
-*  clusters are somebody else's. So the interesting part of this program is
-*  not the one system call it makes; it is what it does around it.
+*  undelete on this system -- the FAT driver marks the directory entries free
+*  and releases the cluster chain, and the moment anything else is written
+*  those clusters are somebody else's. So the interesting part of this
+*  program is not the one system call it makes; it is what it does around it.
+*
+*      rm FILE...         remove each FILE
+*      rm -f FILE...      the same, and a FILE that is not there is no error
+*
+*  Since v0.8 it is a newlib program on the POSIX calls: unlink() and stat()
+*  on long names, in subdirectories, and relative to the working directory.
 *
 *  ------------------------------------------------------------------------
 *  Why it does not ask "are you sure?"
@@ -21,17 +27,17 @@
 *       theory about users, it is what "rm -f" exists for on every system that
 *       shipped the prompt: people turn it off, and then the guard is gone for
 *       the dangerous cases too.
-*    2. There is nothing here for a prompt to protect against. There are no
+*    2. There is little here for a prompt to protect against. There are no
 *       wildcards -- the shell does no globbing, so "rm *" removes a file
-*       literally named "*" or nothing at all -- and no recursion, and one
-*       name per run. Every removal is a name a human typed, in full, in the
-*       command they are looking at. A prompt would ask them to confirm what
-*       they had just finished typing.
+*       literally named "*" or nothing at all -- and no recursion. Every
+*       removal is a name a human typed, in full, in the command they are
+*       looking at. A prompt would ask them to confirm what they had just
+*       finished typing.
 *    3. The protection a prompt pretends to offer is better spent on being
 *       exact BEFORE the call and honest AFTER it. Which is what this does:
-*       the file is stat'ed first, so the name is known to be a file and its
-*       size is known; and it is stat'ed again afterwards, so "removed" is a
-*       fact that was checked rather than an assumption that the call worked.
+*       the name is stat'ed first, so it is known to be a file and its size
+*       is known; and it is stat'ed again afterwards, so "removed" is a fact
+*       that was checked rather than an assumption that the call worked.
 *
 *  What replaces the prompt is the report. "rm: removed /DOCS/NOTE.TXT (412
 *  bytes)" names what went, and the size is what makes it useful -- it is the
@@ -43,35 +49,45 @@
 *  The cases, and what each of them is
 *  ------------------------------------------------------------------------
 *    no argument       Not a removal of nothing -- a command that was not
-*                      finished. Usage, exit 2, nothing touched.
-*    several names     Refused, exit 2. Not because a loop is hard, but
-*                      because of what a loop would have to promise: if the
-*                      third of five names cannot be removed, does it stop or
-*                      go on? Either answer leaves the reader unsure which of
-*                      the five are still there, and with no globbing the five
-*                      had to be typed by hand anyway. One name, one outcome.
-*    an option         There are none, and the two that would be reached for
-*                      -- -f and -r -- are named in the message, because both
-*                      have an answer here: nothing prompts, so there is
-*                      nothing for -f to suppress, and directories are refused
-*                      outright, so there is nothing for -r to recurse into.
-*    no such file      An error, exit 1. Not "already gone, nothing to do":
-*                      the overwhelmingly likely cause of a name that is not
-*                      there is a typo, and the second most likely is being in
-*                      the wrong idea of where things are. Both want saying.
-*    a directory       sys_unlink() refuses one, and this says which rule it
-*                      ran into rather than passing the kernel's code through.
-*                      Removing a directory means removing what is inside it,
-*                      which is the recursion this program does not have.
-*    it is there       Removed, reported with its size, exit 0.
+*                      finished. Usage, exit 2, nothing touched. (With -f,
+*                      POSIX says nothing at all and exit 0, and so does this.)
+*    several names     Each one is removed or refused on its own, with a line
+*                      of its own, and a failure does not stop the rest. The
+*                      one-name-per-run rm refused this because of what a loop
+*                      would have to promise about a failure halfway down the
+*                      list; the answer POSIX gives -- go on, report each,
+*                      exit 1 -- is one a reader can check, because every name
+*                      gets a line that says what became of it.
+*    -f                No prompt to suppress, because nothing prompts; what it
+*                      does here is what it does everywhere else: a name that
+*                      is not there is skipped without a word.
+*    -r, other options Refused, exit 2. There is no recursion: removing a
+*                      directory means removing what is inside it.
+*    no such file      An error, exit 1, unless -f. Not "already gone, nothing
+*                      to do": the overwhelmingly likely cause of a name that
+*                      is not there is a typo, and that wants saying.
+*    a directory       Refused before anything is touched, with the reason.
+*    it is there       Removed, reported with its size.
 */
-#include "syscall.h"
-#include "lib.h"
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
-/* Exit statuses, as in ls, cat and fetch: 0 means the file is gone, 1 means it
-*  is not, 2 means the command line was wrong and nothing was attempted. The
-*  distinction matters more here than anywhere else -- 2 is the status that
-*  promises the disk was not touched. */
+/* ------------------------------------------------------------------------
+*  iprintf and fiprintf, not printf and fprintf
+*  ------------------------------------------------------------------------
+*  newlib's integer-only printf, which takes everything printf does except
+*  %e, %f and %g. The full one carries the floating point formatter and its
+*  big-number arithmetic: about 22 KB, half of what a program this size
+*  weighs, and nothing here prints a double. rm is a boot module, and the
+*  boot image's module area pays for every byte of every module. */
+
+/* Exit statuses, as in ls, cat and fetch: 0 means every file named is gone,
+*  1 means at least one is not, 2 means the command line was wrong and
+*  nothing was attempted. The distinction matters more here than anywhere
+*  else -- 2 is the status that promises the disk was not touched. */
 #define RM_OK      0
 #define RM_FAILED  1
 #define RM_USAGE   2
@@ -79,194 +95,93 @@
 
 static void usage(void)
 {
-	printf("Syntax: rm FILE\n");
-	printf("          FILE   remove that file. There is no undelete.\n");
-	printf("        One file per run, and no options:\n");
-	printf("          -f  would suppress a prompt, and nothing prompts\n");
-	printf("          -r  would recurse, and directories are refused\n");
+	iprintf("Syntax: rm [-f] FILE...\n");
+	iprintf("          FILE   remove that file. There is no undelete.\n");
+	iprintf("          -f     a FILE that is not there is no error\n");
+	iprintf("        Nothing prompts, and directories are refused: there\n");
+	iprintf("        is no -r.\n");
 }
 
-/* The same explanation ls and cat give, and for the same reason: booting
-*  without a disk is a normal state on this machine, and "no such file" would
-*  be the wrong answer to a perfectly healthy system with nothing mounted.
+/* The sentence is the C library's, from errno, and goes to stderr; stdout is
+*  flushed first, so that a message never overtakes the report of a file
+*  removed before it.
 *
-*  Returns 1 when a filesystem is mounted and the caller may go ahead. */
-static int require_mount(void)
+*  ENODEV gets a second sentence. It is what the kernel answers for any path
+*  while nothing is mounted, and booting without a disk is a NORMAL state on
+*  this machine, so "No such device" alone would read like a fault. */
+static void explain(const char *path, int err)
 {
-	sys_fsinfo info;
+	fflush(stdout);
+	fiprintf(stderr, "rm: %s: %s\n", path, strerror(err));
 
-	if(sys_statfs(&info) == 0) return 1;
-
-	printf("rm: no filesystem is mounted.\n");
-	printf("    Either no disk was found or nothing on it could be read --\n");
-	printf("    booting without a disk is a normal case here, not a fault.\n");
-	printf("    \"df\" shows what the drivers did find.\n");
-	return 0;
-}
-
-/* Is this path a directory? A FAT subdirectory always carries its own "." and
-*  ".." entries, so entry zero of a real directory always exists -- which
-*  makes sys_readdir() the one call that answers the question directly. */
-static int is_dir(const char *path)
-{
-	sys_dirent ent;
-
-	return sys_readdir(path, 0, &ent) == 0;
-}
-
-static void say_directory(const char *path)
-{
-	printf("rm: %s is a directory, not a file.\n", path);
-	printf("    rm removes files. Removing a directory means removing\n");
-	printf("    everything inside it, which is a recursion this program\n");
-	printf("    does not have.\n");
-}
-
-/* Turns a negative system call return into a sentence.
-*
-*  TWO codes can mean "that is a directory", and they come from opposite
-*  sides of the interface. sys_stat() collapses a directory into SYS_ENOENT,
-*  because it refuses one exactly as it refuses a name that is not there; the
-*  write side is precise and sys_unlink() answers SYS_EINVAL for one. In the
-*  ordinary run of this program only the first is ever seen -- the stat comes
-*  first and stops there -- but the second is answered too, because "the
-*  kernel rejected that name" would be a poor thing to say about /BIN, and the
-*  cost of being right about it is one probe.
-*
-*  A mount is already established by the time this is reached, so SYS_ENOENT
-*  cannot mean "nothing is mounted" here; require_mount() answered that. */
-static void explain(const char *path, int rc)
-{
-	switch(rc)
+	switch(err)
 	{
-		case SYS_ENOENT:
-			if(is_dir(path))
-			{
-				say_directory(path);
-			} else {
-				printf("rm: %s: no such file.\n", path);
-				printf("    Nothing was removed. \"ls\" lists what there is.\n");
-			}
+		case ENODEV:
+			fiprintf(stderr, "    No filesystem is mounted. Either no disk was found or\n");
+			fiprintf(stderr, "    nothing on it could be read -- booting without a disk is\n");
+			fiprintf(stderr, "    a normal case here, not a fault. \"df\" shows what the\n");
+			fiprintf(stderr, "    drivers did find.\n");
 			break;
 
-		case SYS_EINVAL:
-			/* A directory, or a name the kernel will not act on at all -- a
-			*  path that is not a valid 8.3 name, or "/" itself. */
-			if(is_dir(path))
-			{
-				say_directory(path);
-				break;
-			}
-			printf("rm: %s: the kernel rejected that name.\n", path);
-			printf("    A file here is an 8.3 name on a FAT volume; \"ls\"\n");
-			printf("    shows the names as the disk spells them.\n");
+		case EBUSY:
+			/* The FAT driver will not take away a file that is open -- its
+			*  clusters would be handed out again under a reader's feet. */
+			fiprintf(stderr, "    A program has it open. Nothing was removed.\n");
 			break;
 
-		case SYS_EFAULT:
-			/* The kernel copies the path onto its own stack and refuses
-			*  anything that does not fit in SYS_PATH_MAX (64) bytes. From out
-			*  here a rejected pointer and an over-long string look the same,
-			*  and the second is the one a user can actually cause. */
-			printf("rm: %s: the kernel would not read that path -- it is\n",
-			       path);
-			printf("    longer than the 63 characters a path may have.\n");
-			break;
-
-		case SYS_EROFS:
-			printf("rm: %s: this volume cannot be written to.\n", path);
-			break;
-
-		case SYS_EIO:
-			printf("rm: %s: the disk refused. The file may or may not still\n",
-			       path);
-			printf("    be there -- \"ls\" is the one that knows.\n");
-			break;
-
-		case SYS_ENOSYS:
-			/* user/include/syscall.h warns about exactly this at the top: the program
-			*  is a file on a disk and the kernel booting it may be older than
-			*  the call numbers compiled into it. Worth naming, because
-			*  everything else about the machine looks perfectly healthy. */
-			printf("rm: this kernel has no unlink system call.\n");
-			printf("    The program on disk is newer than the kernel that is\n");
-			printf("    running it -- rebuild and copy both.\n");
-			break;
-
-		default:
-			printf("rm: %s: failed with error %d.\n", path, rc);
+		case ENOSYS:
+			/* The program is a file on a disk, and the kernel booting it
+			*  may be older than the calls compiled into it. Worth naming,
+			*  because everything else about the machine looks healthy. */
+			fiprintf(stderr, "    This kernel has no such system call: the program on\n");
+			fiprintf(stderr, "    disk is newer than the kernel running it -- rebuild\n");
+			fiprintf(stderr, "    and copy both.\n");
 			break;
 	}
 }
 
-int main(int argc, char **argv)
+/* Removes one name. Returns RM_OK when it is gone (or, with -f, was never
+*  there), RM_FAILED when it is still there; the reason has been printed. */
+static int remove_one(const char *path, int force)
 {
-	const char *path;
-	unsigned long size;
-	unsigned long after;
-	int rc;
-	int i;
-
-	if(argc < 2)
-	{
-		printf("rm: no file given.\n");
-		usage();
-		return RM_USAGE;
-	}
-
-	/* Asked BEFORE the count, and the order is the point: "rm -f A" is
-	*  somebody reaching for an option, and answering it with "one file at a
-	*  time, 2 were given" would be counting a flag as a file name and
-	*  answering a question nobody asked. A name beginning with a dash cannot
-	*  exist on a FAT volume, so nothing real is refused by this. */
-	for(i = 1; i < argc; i++)
-	{
-		if(argv[i][0] == '-')
-		{
-			printf("rm: \"%s\" looks like an option; there are none.\n",
-			       argv[i]);
-			usage();
-			return RM_USAGE;
-		}
-	}
-
-	if(argc > 2)
-	{
-		/* See the header: the objection is not to the loop, it is to what a
-		*  loop would have to promise about a failure halfway down the list. */
-		printf("rm: one file at a time, %d were given.\n", argc - 1);
-		printf("    Removing several means deciding what happens when the\n");
-		printf("    third of them cannot be removed, and either answer leaves\n");
-		printf("    you unsure which ones are still there.\n");
-		usage();
-		return RM_USAGE;
-	}
-
-	path = argv[1];
-
-	if(!require_mount()) return RM_FAILED;
+	struct stat st;
+	struct stat after;
 
 	/* Asked first, and it does two jobs. It establishes that the name is a
-	*  FILE -- sys_stat() succeeds for nothing else -- so a directory or a
-	*  typo is reported before anything is destroyed rather than as a code
-	*  coming back out of the removal. And it takes the size, which is the
-	*  only detail the report afterwards can offer that would let a reader
-	*  notice they removed the wrong NOTE.TXT. Neither is possible after the
-	*  fact: once the entry is gone there is nothing left to ask. */
-	size = 0;
-	rc = sys_stat(path, &size);
-	if(rc != 0)
+	*  FILE, so a directory or a typo is reported before anything is
+	*  destroyed rather than as a code coming back out of the removal. And
+	*  it takes the size, which is the only detail the report afterwards can
+	*  offer that would let a reader notice they removed the wrong NOTE.TXT.
+	*  Neither is possible after the fact: once the entry is gone there is
+	*  nothing left to ask. */
+	if(stat(path, &st) != 0)
 	{
-		explain(path, rc);
+		int err = errno;
+
+		if(force && err == ENOENT) return RM_OK;
+
+		explain(path, err);
+		if(err == ENOENT)
+			fiprintf(stderr, "    Nothing was removed. \"ls\" lists what there is.\n");
 		return RM_FAILED;
 	}
 
-	rc = sys_unlink(path);
-	if(rc != 0)
+	if(S_ISDIR(st.st_mode))
+	{
+		fflush(stdout);
+		fiprintf(stderr, "rm: %s is a directory, not a file.\n", path);
+		fiprintf(stderr, "    rm removes files. Removing a directory means removing\n");
+		fiprintf(stderr, "    everything inside it, which is a recursion this program\n");
+		fiprintf(stderr, "    does not have.\n");
+		return RM_FAILED;
+	}
+
+	if(unlink(path) != 0)
 	{
 		/* The file was there a moment ago and is still there now. Whatever
 		*  the code says, the state of the disk is the news. */
-		explain(path, rc);
-		printf("    %s was NOT removed.\n", path);
+		explain(path, errno);
+		fiprintf(stderr, "    %s was NOT removed.\n", path);
 		return RM_FAILED;
 	}
 
@@ -278,15 +193,76 @@ int main(int argc, char **argv)
 	*  A file that survives its own successful removal means the directory
 	*  entry and the disk disagree, which is worth an alarm rather than a
 	*  shrug: everything written to this volume afterwards is at risk. */
-	if(sys_stat(path, &after) == 0)
+	if(stat(path, &after) == 0)
 	{
-		printf("rm: %s IS STILL THERE (%lu bytes) after the kernel reported\n",
-		       path, after);
-		printf("    it removed. Something is wrong with this volume -- do not\n");
-		printf("    write to it until you know what.\n");
+		fflush(stdout);
+		fiprintf(stderr, "rm: %s IS STILL THERE (%ld bytes) after the kernel reported\n",
+		         path, (long)after.st_size);
+		fiprintf(stderr, "    it removed. Something is wrong with this volume -- do not\n");
+		fiprintf(stderr, "    write to it until you know what.\n");
 		return RM_FAILED;
 	}
 
-	printf("rm: removed %s (%lu bytes)\n", path, size);
+	iprintf("rm: removed %s (%ld bytes)\n", path, (long)st.st_size);
 	return RM_OK;
+}
+
+int main(int argc, char **argv)
+{
+	int force;
+	int first;
+	int status;
+	int i;
+
+	/* Options first, the way POSIX utilities read them: up to the first
+	*  operand, or to "--", which lets a long name that begins with a dash
+	*  be removed with "rm -- -x". -f is the one option; anything else is
+	*  refused before anything is touched, -r with the reason. */
+	force = 0;
+	first = argc;
+	for(i = 1; i < argc; i++)
+	{
+		const char *a = argv[i];
+
+		if(strcmp(a, "--") == 0)
+		{
+			first = i + 1;
+			break;
+		}
+		if(a[0] != '-' || a[1] == '\0')
+		{
+			first = i;
+			break;
+		}
+		if(strcmp(a, "-f") == 0)
+		{
+			force = 1;
+			continue;
+		}
+
+		if(strcmp(a, "-r") == 0 || strcmp(a, "-R") == 0)
+			fiprintf(stderr, "rm: there is no %s: directories are refused, not recursed into.\n",
+			         a);
+		else
+			fiprintf(stderr, "rm: \"%s\" is not an option rm has.\n", a);
+		usage();
+		return RM_USAGE;
+	}
+
+	if(first >= argc)
+	{
+		if(force) return RM_OK;
+
+		fiprintf(stderr, "rm: no file given.\n");
+		usage();
+		return RM_USAGE;
+	}
+
+	status = RM_OK;
+	for(i = first; i < argc; i++)
+	{
+		if(remove_one(argv[i], force) != RM_OK) status = RM_FAILED;
+	}
+
+	return status;
 }
