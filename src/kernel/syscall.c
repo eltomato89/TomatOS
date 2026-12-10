@@ -28,7 +28,6 @@
 #include <ata.h>
 #include <net.h>
 #include <tcp.h>
-#include <dns.h>
 #include <dhcp.h>
 #include <netdev.h>
 #include <fbcon.h>
@@ -1402,11 +1401,9 @@ static int sys_spawn(struct regs *r)
 	*  occupant was aborted -- which is the one way a task leaves without
 	*  passing through sys_exit(). Anything still recorded against this number
 	*  belongs to that dead task and must not be inherited by this one: the
-	*  screen, and the resolver, which dns.c lends to one pid at a time and
-	*  which a program killed in the middle of a lookup still holds. dns.c
-	*  takes it back by itself once it sees that owner ended -- but a slot
-	*  given out again in between reads as alive. */
-	dns_release_task(pid);
+	*  screen, which is recorded by pid alone. The resolver needs nothing
+	*  here: dns.c keeps its owner's generation, so a slot given out again
+	*  does not read to it as the owner still alive. */
 	sysfb_release_task(pid);
 
 	/* exec_spawn_path() hands the task back SUSPENDED on purpose, so that the

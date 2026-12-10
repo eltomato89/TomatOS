@@ -88,11 +88,10 @@ extern int dns_init(void);
 extern int dns_lookup(const char *name, uint32_t *ip, uint32_t *ttl);
 
 /* Gives the calling task's lookup up, if it has one. The cache keeps whatever
-*  it already held. */
+*  it already held. A task that ends without calling this needs nobody to
+*  call it on its behalf: dns.c notices an owner that has ended, or whose
+*  slot was handed to a new task, by itself. */
 extern void dns_lookup_abandon(void);
-
-/* The same for a task that is ending, named by pid. */
-extern void dns_release_task(int pid);
 
 /* The calling task found name in the cache. If the resolver is its, for that
 *  name, it is done with it: the drain task's dns_poll() finished the lookup

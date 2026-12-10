@@ -299,9 +299,20 @@ static const char *dns_error = "";
 *  stopped asking -- possible now that programs can ask without waiting.
 *
 *  dns_owner is a pid and may be -1 (the boot path, which has no task), so
-*  whether there is an owner at all is a flag of its own. */
+*  whether there is an owner at all is a flag of its own.
+*
+*  A pid is a slot number and is handed out again, so the owner is the pid
+*  TOGETHER WITH the slot's generation (taskmgr_task_gen()). A program killed
+*  in the middle of a lookup leaves a slot that the next spawn may fill
+*  before anybody asks the resolver again, and by its state alone that slot
+*  reads as a task alive and still owning it -- which would keep everybody
+*  else at DNS_BUSY for DNS_UNCOLLECTED_MS, and hand the new program the dead
+*  one's lookup. The generation tells the two apart here, in the one place
+*  that decides, so no spawn path has to remember to give the resolver back
+*  on the dead program's behalf. */
 static int      dns_owned = 0;
 static int      dns_owner = -1;
+static uint32_t dns_owner_gen = 0;     /* taskmgr_task_gen(dns_owner) then */
 static uint32_t dns_finished_ms = 0;   /* when the state left QUERY        */
 
 #define DNS_UNCOLLECTED_MS 5000UL
@@ -1703,8 +1714,9 @@ static void dns_disown(void)
     dns_owner = -1;
 }
 
-/* Ends an ownership nobody is going to finish: an owner that has ended, or an
-*  answer nobody collected. See dns_owned. */
+/* Ends an ownership nobody is going to finish: an owner that has ended --
+*  or whose slot already holds somebody else -- or an answer nobody
+*  collected. See dns_owned. */
 static void dns_owner_reap(void)
 {
     int state;
@@ -1715,7 +1727,8 @@ static void dns_owner_reap(void)
     if(dns_owner >= 0)
     {
         state = taskmgr_task_state(dns_owner);
-        if(state == TASK_STATE_EXITED || state == TASK_STATE_ABORTED ||
+        if(taskmgr_task_gen(dns_owner) != dns_owner_gen ||
+           state == TASK_STATE_EXITED || state == TASK_STATE_ABORTED ||
            state == TASK_STATE_NULL)
         {
             dns_disown();
@@ -1766,8 +1779,9 @@ int dns_lookup(const char *name, uint32_t *ip, uint32_t *ttl)
             goto out;
         }
 
-        dns_owned = 1;
-        dns_owner = me;
+        dns_owned     = 1;
+        dns_owner     = me;
+        dns_owner_gen = taskmgr_task_gen(me);
     }
     else if(dns_owner != me)
     {
@@ -1803,14 +1817,13 @@ out:
 
 void dns_lookup_abandon(void)
 {
-    dns_release_task(taskmgr_get_currpid());
-}
+    int me;
 
-void dns_release_task(int pid)
-{
+    me = taskmgr_get_currpid();
+
     net_lock();
 
-    if(dns_owned && dns_owner == pid)
+    if(dns_owned && dns_owner == me)
         dns_disown();
 
     net_unlock();

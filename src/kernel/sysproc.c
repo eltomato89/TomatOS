@@ -41,7 +41,6 @@
 #include <proc.h>
 #include <sysimpl.h>
 #include <uaccess.h>
-#include <dns.h>
 
 /* The texts the task manager keeps for an abort (taskmgr_task_error()), as
 *  written elsewhere: the exception names are isrs.c's table, and the
@@ -337,13 +336,11 @@ int sys_spawnv(struct regs *r)
 	exitrec_drop(self, pid);
 	sysproc_irq_restore(irq);
 
-	/* As SYS_SPAWN does, for the reason it gives: the resolver, if it is
-	*  recorded against this pid, belongs to a task that died in the slot
-	*  before in the middle of a lookup, and must not be inherited. The
-	*  screen is left to its own sweep, which notices a dead owner by
-	*  itself -- the shell's own program start does the same. */
-	dns_release_task(pid);
-
+	/* The resolver needs nothing here: dns.c keeps its owner's generation
+	*  and so tells this program from one that died in the slot before in
+	*  the middle of a lookup. The screen is left to its own sweep, which
+	*  notices a dead owner by itself -- the shell's own program start does
+	*  the same. */
 	taskmgr_task_start(pid);
 	return pid;
 }
