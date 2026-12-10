@@ -1183,6 +1183,7 @@ static int image_open_file_node(exec_image *img)
 	if (fat_node_is_dir(img->node))
 	{
 		exec_set_error("is a directory, not a program");
+		last_errno = TOS_EACCES;    /* what execve() says on Linux */
 		return -1;
 	}
 	img->size = fat_node_size(img->node);
@@ -1191,6 +1192,7 @@ static int image_open_file_node(exec_image *img)
 	if (buf == 0)
 	{
 		exec_set_error("no heap memory for the ELF header");
+		last_errno = TOS_ENOMEM;
 		return -1;
 	}
 
@@ -1213,6 +1215,7 @@ static int image_open_file_node(exec_image *img)
 		img->base = 0;
 		exec_set_error_2("could not read the ELF header: ",
 		                 fat_last_error());
+		last_errno = TOS_EIO;
 		return -1;
 	}
 
@@ -1246,6 +1249,7 @@ static int image_open_file_node(exec_image *img)
 		if (buf == 0)
 		{
 			exec_set_error("no heap memory for the program headers");
+			last_errno = TOS_ENOMEM;
 			return -1;
 		}
 
@@ -1258,6 +1262,7 @@ static int image_open_file_node(exec_image *img)
 			img->base = 0;
 			exec_set_error_2("could not read the program headers: ",
 			                 fat_last_error());
+			last_errno = TOS_EIO;
 			return -1;
 		}
 	}
@@ -1265,8 +1270,16 @@ static int image_open_file_node(exec_image *img)
 	return 0;
 }
 
+/* The errno for spawnv() is set where the file says more than "there" or
+*  "not there" (see last_errno): an open that failed for another reason
+*  than ENOENT - a directory on the way, a full node table, the disk - a
+*  directory where a program was asked for, no heap, a read that failed.
+*  ENOENT itself and a file that is not an ELF program are left at 0, which
+*  spawn_errno() in sysproc.c already turns into ENOENT and ENOEXEC. */
 static int image_open_file(exec_image *img, const char *path)
 {
+	int rc;
+
 	img->size = 0;
 	img->base = 0;
 	img->hdr  = 0;
@@ -1280,10 +1293,14 @@ static int image_open_file(exec_image *img, const char *path)
 		return -1;
 	}
 
-	if (fat_open_node(path, 0, &img->node) != 0)
+	rc = fat_open_node(path, 0, &img->node);
+	if (rc != 0)
 	{
 		img->node = 0;
-		exec_set_error_2("no such file: ", fat_last_error());
+		exec_set_error_2(rc == -TOS_ENOENT ? "no such file: "
+		                                   : "cannot open the file: ",
+		                 fat_last_error());
+		if (rc != -TOS_ENOENT) last_errno = -rc;
 		return -1;
 	}
 
