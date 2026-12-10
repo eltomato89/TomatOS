@@ -117,10 +117,10 @@ char *exception_messages[] =
     "Page Fault",
     "Unknown Interrupt",
 
-    "Coprocessor Fault",
+    "x87 Floating-Point Error",
     "Alignment Check",
     "Machine Check",
-    "Reserved",
+    "SIMD Floating-Point Exception",
     "Reserved",
     "Reserved",
     "Reserved",

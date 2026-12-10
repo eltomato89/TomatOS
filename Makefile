@@ -106,10 +106,14 @@ MTOOLS_ENV  := MTOOLS_SKIP_CHECK=1
 #
 #  -mgeneral-regs-only
 #      CRITICAL. Without it modern GCC happily emits SSE instructions for
-#      plain integer/struct code. CR4.OSFXSR is never set by this kernel
-#      (-> #UD on the first SSE op) and the interrupt stubs in start.asm do
-#      not align the stack to 16 bytes (-> #GP/#AC on movaps). Restricting
-#      the compiler to general purpose registers avoids both.
+#      plain integer/struct code. The FPU and SSE belong to the PROGRAMS
+#      (src/kernel/cpu.c): the kernel has no floating point state of its
+#      own, so an SSE instruction in kernel code would silently overwrite
+#      the registers of whichever program was interrupted. Before programs
+#      had an FPU that was a loud #UD; now it would be quiet corruption,
+#      which is why the link step below disassembles kernel.elf and refuses
+#      it if any x87, MMX or SSE instruction appears. The interrupt stubs in
+#      start.asm also do not align the stack to 16 bytes (-> #GP on movaps).
 #
 #  -fno-pic -fno-pie / -no-pie
 #      Arch's GCC defaults to PIE. A freestanding kernel linked at a fixed
@@ -851,9 +855,26 @@ endef
 all: $(KERNEL) user
 
 # --- link ------------------------------------------------------------------
+#
+# THE FLOATING POINT CHECK. -mgeneral-regs-only keeps the compiler from
+# choosing SSE on its own, but not inline assembly, libgcc, or a flag
+# dropped from CFLAGS by accident -- and since programs own the FPU, any of
+# those would corrupt a program's registers without a fault to show for it.
+# So the image is disassembled and every instruction that names an x87, MMX
+# or SSE register, or is an x87 arithmetic/load/store, fails the build. The
+# few FPU instructions the kernel does need -- fninit, fxsave, fxrstor,
+# ldmxcsr in cpu.c, all of which handle the PROGRAMS' state -- name no
+# register and are not on the list. Symbol names in operands are stripped
+# first, so a function called fadd_something cannot trip it.
+FP_MNEMONICS := ^f(i?ld|i?st|add|sub|mul|div|com|ucom|chs|abs|sqrt|xch|prem|scale|rndint|sin|cos|ptan|patan|yl2x|tst|xam|free|incstp|decstp|cmov)
+
 $(KERNEL): $(OBJS) $(LINKER_SCRIPT) | $(BUILD_DIR)
 	@echo "  LD      $@"
 	$(LD) $(LDFLAGS) -o $@ $(OBJS) $(LIBGCC)
+	@objdump -d --no-show-raw-insn $@ | awk -F'\t' 'NF >= 2 { \
+		ops = $$2; gsub(/<[^>]*>/, "", ops); split(ops, w, " "); \
+		if (w[1] ~ /$(FP_MNEMONICS)/ || ops ~ /%(xmm|mm[0-7]|st)/) { print; bad = 1 } } \
+		END { exit bad }' || { echo "  kernel.elf uses the FPU -- see the floating point check in the Makefile"; rm -f $@; exit 1; }
 	@echo "  Kernel ready: $@"
 
 # --- compile ---------------------------------------------------------------
