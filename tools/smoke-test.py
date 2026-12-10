@@ -945,6 +945,10 @@ def main():
 
     outdir = args.outdir or os.path.join(os.path.dirname(os.path.abspath(args.image)),
                                          "smoke-test")
+    # Absolute, because QEMU runs with outdir as its working directory and
+    # is handed paths inside it: a relative --outdir would be looked for
+    # inside itself.
+    outdir = os.path.abspath(outdir)
     if not os.path.isdir(outdir):
         os.makedirs(outdir)
     log_path = os.path.join(outdir, "boot.log")
