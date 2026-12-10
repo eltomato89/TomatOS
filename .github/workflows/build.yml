@@ -122,9 +122,12 @@ jobs:
         # the i386-pc modules it puts on the ISO, xorriso is what actually
         # writes the ISO, and qemu-system-x86 is what boots the result.
         #
-        # python3 is already on the runner image; it is listed anyway so that
-        # this line is the whole truth about what the build and the test need,
-        # and can be pasted into a bare container unchanged.
+        # python3 and openssl are already on the runner image; they are listed
+        # anyway so that this line is the whole truth about what the build and
+        # the test need, and can be pasted into a bare container unchanged.
+        # openssl makes the throwaway certificate of the smoke test's HTTPS
+        # server; without it those steps are skipped, not failed, and the
+        # release would go out with its TLS never having run.
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -138,6 +141,7 @@ jobs:
             grub-pc-bin \
             xorriso \
             qemu-system-x86 \
+            openssl \
             python3
 
       - name: Make sure mformat can reserve more than 255 sectors
