@@ -2,7 +2,7 @@
 *  Desc: What a program reads from the console descriptor: a line the user
 *        has finished editing, or the keys themselves, as termios says.
 *
-*  Until v0.8 a program read the console one key at a time (SYS_GETCH) and
+*  Until v0.8 a program read the console one key at a time (getch) and
 *  did its own editing -- the legacy library's readline() echoes, handles
 *  Backspace and stops at Enter. Software written for POSIX expects the
 *  terminal to do that: read(0, ...) returns a whole line, already edited,

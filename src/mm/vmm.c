@@ -944,7 +944,7 @@ void vmm_destroy_space(addrspace_t space)
 
 		/* Every frame this table maps is a frame the task owns, with
 		*  one exception the entry itself names: PAGE_NOFREE marks a
-		*  frame that was lent -- the framebuffer SYS_MAPFB maps, a page
+		*  frame that was lent -- the framebuffer fb_map() maps, a page
 		*  the shell hands a demo task -- and only its mapping goes. Since
 		*  the reaper frees a space the moment its task ends, the lender
 		*  may well still be using the frame.

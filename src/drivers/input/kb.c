@@ -517,9 +517,10 @@ static void con_await_end(int pid);
 *      reason -- halting with IF clear is a CPU that only a reset leaves --
 *      which leaves a spin that is at least interruptible.
 *
-*  Ring 3 reaches the keyboard through SYS_GETCH and arrives with IF set (tasks
-*  start with eflags 0x202 and cli is privileged), and vector 0x80 is a trap
-*  gate, so a user program always gets the blocking path.
+*  Ring 3 reaches the keyboard through read() on the console descriptor
+*  (tty.c) and arrives with IF set (tasks start with eflags 0x202 and cli is
+*  privileged), and vector 0x80 is a trap gate, so a user program always
+*  gets the blocking path.
 *
 *  WHICH KEYBOARD. Since the shell keeps running while the desktop has the
 *  screen (see "The console's own keyboard" below), the keys a getch() is for
@@ -625,7 +626,7 @@ unsigned char getchs()
 *  what the 8042 path does too -- there is one slot and always has been. That
 *  is a known limitation of this keyboard layer and not something this function
 *  should fix on its own; fixing it means a queue, and then getch(), getchn(),
-*  SYS_GETCH and SYS_INPUT all have to agree about it. */
+*  the console descriptor and input() all have to agree about it. */
 void kb_inject(unsigned char ch)
 {
 	unsigned long flags;
@@ -644,9 +645,9 @@ void kb_inject(unsigned char ch)
 }
 
 /* The non-blocking read, with the same choice of keyboard as getch(). The
-*  desktop's own SYS_INPUT comes through here too and gets the physical key,
+*  desktop's own input() comes through here too and gets the physical key,
 *  because it is the screen's owner; a program that is not and asks gets the
-*  Terminal's, so even a second program polling SYS_INPUT cannot take the
+*  Terminal's, so even a second program polling input() cannot take the
 *  desktop's keys away. */
 unsigned char getchn()
 {
@@ -680,7 +681,7 @@ unsigned char getchn()
 *  one slot, whoever looks first takes the key. So while a program has the
 *  screen, the physical keyboard is its alone, and the console reads from
 *  this queue instead, which the desktop fills with what is typed into its
-*  Terminal window (SYS_CONWRITE). It is a queue and not a slot because the
+*  Terminal window (con_write()). It is a queue and not a slot because the
 *  Terminal hands over keys in batches: a desktop that was busy drawing for
 *  a while delivers several at once, and a slot would keep only the last.
 *
@@ -688,9 +689,9 @@ unsigned char getchn()
 *  nslookup -- and the shell's wait for a program look for it with
 *  console_interrupted(), on whichever keyboard is the console's at the
 *  time; a program that reads the key itself has it taken off it on the way
-*  (syscall.c, SYS_GETCH and SYS_PEEKCH, and the console descriptor's line
-*  discipline in tty.c) and noted here, so that a program waiting for a
-*  line is stopped by it rather than handed a character it has no use for.
+*  (the console descriptor's line discipline in tty.c) and noted here, so
+*  that a program waiting for a line is stopped by it rather than handed a
+*  character it has no use for.
 *  Unless the program turned ISIG off: then Ctrl+C is a byte like the rest,
 *  and none of what this paragraph describes happens -- see con_isig.
 *
@@ -849,11 +850,6 @@ const void *console_wait_channel(void)
 void console_set_isig(int on)
 {
 	con_isig = on ? 1 : 0;
-}
-
-int console_isig(void)
-{
-	return con_isig;
 }
 
 /* gets() has been removed: the function returned a pointer to a local array

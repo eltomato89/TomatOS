@@ -2,7 +2,8 @@
 *  Desc: What a program's 0, 1 and 2 are when the shell started it.
 *
 *  Writing prints, through the same console every program has printed to
-*  since SYS_WRITE, which the serial port and the desktop's Terminal mirror.
+*  since the first ring 3 demo, which the serial port and the desktop's
+*  Terminal mirror.
 *  Everything about reading -- a whole edited line or raw keys, termios,
 *  poll() -- is the line discipline's, in tty.c; this file only hands it
 *  the calls.
@@ -17,8 +18,14 @@
 #include <uaccess.h>
 #include <tty.h>
 
-/* The same piece size as SYS_WRITE's, for the same reason: the console
-*  lock is interrupts off, and a piece is what it is held for. */
+/* What one hold of the console lock prints. A piece goes out through
+*  puts(), which holds the lock for the whole of it, so two programs
+*  printing at once do not write into the middle of each other's lines --
+*  character by character they did, often enough to fail the smoke test.
+*  But the lock is interrupts off, and a character mirrored to a serial
+*  port at 115200 baud costs about 90 microseconds, so a piece is kept to
+*  128 bytes rather than a whole write: a kilobyte would hold interrupts
+*  off for most of a tenth of a second. */
 #define FDCON_PIECE  128
 
 /* Bytes, not a string: a NUL in the middle is skipped rather than ending

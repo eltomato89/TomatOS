@@ -2938,10 +2938,9 @@ static void fat_node_done(fat_node *n, fat_node *tmp)
 *
 *  Paths here are absolute from the root, with or without the leading slash;
 *  the working directory is proc.c's business, and it hands over normalised
-*  absolute paths. The shell and the legacy SYS_SPAWN are not as tidy, so "."
-*  and ".." are handled as the disk has them: as the entries every
-*  subdirectory carries. The root carries neither, and there both mean the
-*  root itself, as on every Unix. */
+*  absolute paths. The shell is not as tidy, so "." and ".." are handled
+*  as the disk has them: as the entries every subdirectory carries. The root
+*  carries neither, and there both mean the root itself, as on every Unix. */
 
 /* The next component of *p, advancing past it: its length, 0 at the end. */
 static uint32_t fat_path_next(const char **p, const char **comp)

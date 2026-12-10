@@ -33,10 +33,9 @@ extern const void *console_wait_channel(void);
 
 /* termios's ISIG, for the keyboard: 1, Ctrl+C is the console's request to
 *  stop the running program and is never handed to a reader; 0, it is a key
-*  like any other and nobody else takes it. tty.c sets it; the legacy
-*  SYS_GETCH and SYS_PEEKCH ask it. */
+*  like any other and nobody else takes it. tty.c sets it, and kb.c acts on
+*  it where the keys arrive. */
 extern void console_set_isig(int on);
-extern int  console_isig(void);
 
 /* --- tty.c ---------------------------------------------------------------- */
 

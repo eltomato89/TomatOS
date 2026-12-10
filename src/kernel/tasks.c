@@ -160,12 +160,12 @@ static addrspace_t pending_space;
 
 static struct regs* task_states[MAX_TASKS];
 
-/* A program's heap, as SYS_BRK grows and shrinks it (syscall.c does the
+/* A program's heap, as brk() grows and shrinks it (syscall.c does the
 *  mapping). task_brk_base is where the loaded image ends, rounded up to a
 *  page, and the lowest the break may ever go; task_brk is the break itself,
 *  exact to the byte, with every page below it mapped. Both 0 for a task
 *  that has no image -- a kernel task, or one of the shell's ring 3 demos --
-*  and SYS_BRK refuses those. Set once by the loader, then only by the task
+*  and brk() refuses those. Set once by the loader, then only by the task
 *  itself, so no lock: a task's own system call is the only writer. */
 static uint32_t task_brk_base[MAX_TASKS];
 static uint32_t task_brk[MAX_TASKS];
@@ -2307,7 +2307,7 @@ int taskmgr_task_set_brk_base(int pid, uint32_t end)
 }
 
 //The heap of the CALLING task: its base and its current break. Returns -1 for
-//a task without one. Only ever asked by SYS_BRK on behalf of the task itself,
+//a task without one. Only ever asked by brk() on behalf of the task itself,
 //which is what makes the two values stable while it looks at them.
 int taskmgr_brk_get(uint32_t *base, uint32_t *brk)
 {

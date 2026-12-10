@@ -206,7 +206,7 @@ static int vga_font_valid = 0;
 *
 *  The screen has several writers. The console task prints through putch(),
 *  the status bar task writes row 0 directly, and any ring 3 task can reach
-*  the same memory through SYS_WRITE -- see the lock comment in scrn.c. A
+*  the same memory through write() -- see the lock comment in scrn.c. A
 *  mode switch is not one write but a few hundred port accesses plus an 8 KiB
 *  copy out of video memory, and a task switch landing in the middle of that
 *  would leave the adapter half programmed while somebody else writes to it.

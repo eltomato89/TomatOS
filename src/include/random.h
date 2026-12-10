@@ -1,6 +1,6 @@
 /* TomatOS - random.h
 *  Random numbers that are meant to be unpredictable: TCP sequence numbers,
-*  DNS ids and ports, and whatever a program asks SYS_GETRANDOM for -- TLS
+*  DNS ids and ports, and whatever a program asks getrandom() for -- TLS
 *  keys first of all.
 */
 #ifndef __RANDOM_H

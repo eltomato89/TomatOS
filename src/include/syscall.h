@@ -1,11 +1,11 @@
 /* TomatOS - System calls
 *  Desc: The gate between ring 3 and the kernel.
 *
-*  User code triggers "int 0x80" with the call number in eax and up to three
-*  arguments in ebx, ecx and edx. The return value comes back in eax. That is
-*  the classic Linux i386 convention, chosen because it needs nothing beyond
-*  what this kernel already has -- sysenter would require MSR setup and a
-*  fixed kernel entry stack.
+*  User code triggers "int 0x80" with the call number in eax and up to five
+*  arguments in ebx, ecx, edx, esi and edi. The return value comes back in
+*  eax. That is the classic Linux i386 convention, chosen because it needs
+*  nothing beyond what this kernel already has -- sysenter would require MSR
+*  setup and a fixed kernel entry stack.
 *
 *  The IDT gate for 0x80 is the only one with DPL 3: every other vector stays
 *  DPL 0, so ring 3 cannot fake a page fault or an IRQ.
@@ -19,115 +19,74 @@
 #define SYSCALL_VECTOR   0x80
 #define SYSCALL_MAX      128     /* table size: TOS_SYSCALL_MAX, abi/tomatos/abi.h */
 
-/* Call numbers. Keep them stable, user code encodes them literally.
+/* Call numbers: abi/tomatos/abi.h, from 40 up.
 *
-*  Arguments live in ebx, ecx, edx, esi, edi in that order -- the first three
-*  are the original convention, esi and edi were added for the legacy
-*  SYS_READ, which needed four. */
-#define SYS_EXIT         0       /* exit(status)            -- does not return */
-#define SYS_WRITE        1       /* write(text)             -- prints a string */
-#define SYS_GETPID       2       /* getpid()                                   */
-#define SYS_SLEEP        3       /* sleep(ms)                                  */
-#define SYS_PUTCH        4       /* putch(c)                                   */
-#define SYS_UPTIME       5       /* uptime()   -- milliseconds since boot      */
-#define SYS_GETCH        6       /* getch()    -- one key, blocks              */
-#define SYS_PEEKCH       7       /* peekch()   -- one key or 0, never blocks   */
-#define SYS_CLS          8       /* cls()                                      */
-#define SYS_SETCOLOR     9       /* setcolor(foreground, background)           */
-#define SYS_FSINFO      10       /* fsinfo(sys_fsinfo *out)                    */
-#define SYS_SPAWN       14       /* spawn(path, args, prio) -> pid             */
-
-/* Retired in v0.8 -- never reuse these numbers.
+*  Everything below 40 was the interface before v0.8, and v0.8 retired all
+*  of it -- never reuse these numbers:
 *
-*    11..13  stat, read, readdir     the file calls by path and offset,
-*    20..23  fcreate, fwrite,        with no descriptor. They gave way to
-*            unlink, truncate        open() and the descriptor calls from 40
-*                                    up (sysfile.c, proc.c).
-*    15..19  resolve, connect,       the network handles of a table of the
-*            send, recv, close       kernel's own, and the option and query
-*    31, 32  netopt, netstate        that went with them. They gave way to
-*                                    the BSD sockets (syssock.c).
+*    0, 2, 10       exit, getpid, fsinfo     carried over to 70, 71, 75
+*    1, 4, 6, 7     write, putch, getch,     read() and write() on the
+*                   peekch                   console descriptor (fdcon.c)
+*    3, 5, 27       sleep, uptime, time      nanosleep(), clock_gettime()
+*    8, 9           cls, setcolor            nothing
+*    11..13, 20..23 the file calls by path   open() and the descriptor calls
+*    14             spawn                    spawnv()
+*    15..19, 31, 32 the network handles      the BSD sockets (syssock.c)
+*    24..26         mapfb, unmapfb, input    carried over to 102..104
+*    28..30         sysinfo, getrandom, brk  carried over to 74, 73, 72
+*    33, 34         conread, conwrite        carried over to 105, 106
 *
 *  Their entries in syscall.c's table are empty, so a program from before
-*  v0.8 that still makes one is answered SYS_ENOSYS. Giving one of the
-*  numbers to a new call would have such a program's arguments read as
-*  that call's instead. */
+*  v0.8 that still makes one is answered SYS_ENOSYS, the -1 its own
+*  convention reads as "no such call". Giving one of the numbers to a new
+*  call would have such a program's arguments read as that call's instead.
+*
+*  The calls carried over keep their handlers, and with them the structures
+*  below and the error codes that follow: syscall.c's adapters translate
+*  those into -TOS_Exxx on the way out. */
 
 /* The screen, and what the user does to it.
 *
-*  These three are what let a graphical program be a program rather than
-*  another thing compiled into the kernel. SYS_MAPFB is the first call in this
-*  kernel that puts HARDWARE into a ring 3 address space -- the framebuffer is
-*  a window onto the card, not memory, and a program holding it can draw
-*  anything anywhere on the screen. That is the point of it, and it is also
-*  why it is an ownership transfer rather than a mapping: the kernel's own
-*  console lives on that screen too, and the two cannot both have it.
+*  These three -- fb_map(), fb_unmap() and input() in abi.h -- are what let a
+*  graphical program be a program rather than another thing compiled into
+*  the kernel. fb_map() is the first call in this kernel that puts HARDWARE
+*  into a ring 3 address space -- the framebuffer is a window onto the card,
+*  not memory, and a program holding it can draw anything anywhere on the
+*  screen. That is the point of it, and it is also why it is an ownership
+*  transfer rather than a mapping: the kernel's own console lives on that
+*  screen too, and the two cannot both have it.
 *
-*  Ownership is released by SYS_UNMAPFB, and by the task ending, however it
+*  Ownership is released by fb_unmap(), and by the task ending, however it
 *  ends. A program that crashes must not leave the machine with a screen
-*  nobody repaints. */
-#define SYS_MAPFB       24       /* mapfb(sys_fbinfo *out)                     */
-#define SYS_UNMAPFB     25       /* unmapfb()                                  */
-#define SYS_INPUT       26       /* input(sys_input_event *out, timeout_ms)    */
-
-/* What a desktop puts in its corners. Both are read-only views of state the
-*  kernel already keeps -- the clock its status bar shows, the counters the
-*  shell's "mem" and "ps" print -- handed to ring 3 so a program that holds the
-*  screen can show them, since the status bar that used to is underneath it.
+*  nobody repaints.
 *
-*  SYS_SYSINFO takes the size of the caller's structure and fills at most that
-*  much. The structure only ever grows at the END, so a program compiled
-*  against an older, shorter sys_sysinfo still gets exactly the fields it knows
-*  about, and a newer program on an older kernel finds the size it got back in
-*  the first field rather than reading garbage past it. */
-#define SYS_TIME        27       /* time(sys_datetime *out)                    */
-#define SYS_SYSINFO     28       /* sysinfo(sys_sysinfo *out, size) -> bytes   */
-
-/* Unpredictable bytes from the kernel's generator (random.c), for keys. At
-*  most SYS_RANDOM_MAX per call; the return value is the number written. The
-*  call waits until the generator is seeded, which is a few hundred
-*  milliseconds after boot at the very most and in practice never. */
-#define SYS_GETRANDOM   29       /* getrandom(buf, len) -> bytes               */
+*  What a desktop puts in its corners comes from sysinfo(): a read-only view
+*  of state the kernel already keeps -- the counters the shell's "mem" and
+*  "ps" print -- handed to ring 3 so a program that holds the screen can show
+*  them, since the status bar that used to is underneath it. It takes the
+*  size of the caller's structure and fills at most that much. The structure
+*  only ever grows at the END, so a program compiled against an older,
+*  shorter sys_sysinfo still gets exactly the fields it knows about, and a
+*  newer program on an older kernel finds the size it got back in the first
+*  field rather than reading garbage past it.
+*
+*  getrandom() hands out unpredictable bytes from the kernel's generator
+*  (random.c), for keys. At most SYS_RANDOM_MAX per call; the return value
+*  is the number written. The call waits until the generator is seeded,
+*  which is a few hundred milliseconds after boot at the very most and in
+*  practice never. */
 #define SYS_RANDOM_MAX  256
 
-/* A program's heap: the pages from the end of its image up to the BREAK.
-*  brk(0) answers the current break; brk(addr) moves it there, mapping fresh
-*  zeroed pages or handing pages back, and answers the new break or
-*  SYS_ENOMEM. The break is a user address and may be above 2 GiB, so the
-*  result is to be read unsigned -- the error codes are the only values in the
-*  top 16 bytes of the address space, which is kernel half and never a break.
-*
-*  Mapped at once, never on a page fault: nothing in this kernel maps on a
-*  fault, and every system call that takes a buffer wants it present. */
-#define SYS_BRK         30       /* brk(addr) -> break                         */
-
-/* The console as a terminal sees it: what it printed, as a byte stream from
-*  a position the caller keeps, and keys typed into it by the program that
-*  has the screen. See "The console for a Terminal window" in syscall.c. */
-#define SYS_CONREAD     33       /* conread(&pos, buf, len) -> bytes           */
-#define SYS_CONWRITE    34       /* conwrite(keys, len) -> keys taken          */
-
-/* Error returns. Negative so a valid result stays distinguishable.
-*
-*  Several are only produced by calls retired in v0.8 -- EIO, the network
-*  three, EEXIST, EROFS, ENOSPC, EAGAIN. They stay all the same: the list is
-*  the legacy convention as a whole, user/include/syscall.h carries the same
-*  one, and legacy_errno() in syscall.c translates every value of it. */
+/* Error returns of the carried-over handlers. Negative so a valid result
+*  stays distinguishable. The numbers in between, -4 and -7 to -12 and -15,
+*  were produced only by calls v0.8 retired and are gone with them. */
 #define SYS_ENOSYS       (-1)    /* no such call number                        */
 #define SYS_EFAULT       (-2)    /* argument pointer outside the caller's reach */
 #define SYS_ENOENT       (-3)    /* no such file, or nothing is mounted        */
-#define SYS_EIO          (-4)    /* the driver below refused                   */
 #define SYS_EINVAL       (-5)    /* an argument makes no sense                 */
 #define SYS_ENOMEM       (-6)    /* out of memory, or no task slot left        */
-#define SYS_ENETDOWN     (-7)    /* no card, or the stack is not configured    */
-#define SYS_ETIMEDOUT    (-8)    /* nothing answered in the time allowed       */
-#define SYS_ECONNRESET   (-9)    /* the peer refused or reset the connection   */
-#define SYS_EEXIST      (-10)    /* the file is already there                  */
-#define SYS_EROFS       (-11)    /* nothing mounted, or it cannot be written   */
-#define SYS_ENOSPC      (-12)    /* the volume is full                         */
 #define SYS_ENODEV      (-13)    /* there is no framebuffer to map             */
 #define SYS_EBUSY       (-14)    /* another task holds the screen              */
-#define SYS_EAGAIN      (-15)    /* not yet -- nothing to do now, ask again    */
 
 /* ---------------------------------------------------------------------------
 *  Structures crossing the gate
@@ -136,12 +95,13 @@
 *  against an older kernel, so the layout is fixed deliberately rather than
 *  left to the compiler. Every field is a fixed width, char arrays are sized
 *  so that no padding is inserted, and nothing is ever appended in the middle.
-*  The same declarations exist in user/include/syscall.h and have to move in step --
-*  see the note at the top of that file for why they are copies and not a
-*  shared include. The structures of the calls retired in v0.8, sys_dirent
-*  and sys_connstate, have no kernel side any more. */
+*  A program sees them as abi.h's tos_fbinfo, tos_input_event, tos_fsinfo and
+*  tos_sysinfo -- the same bytes under names that do not collide with the C
+*  library's, which syscall.c asserts at compile time. The structures of the
+*  calls retired in v0.8 -- sys_dirent, sys_connstate, sys_datetime -- have
+*  no kernel side any more. */
 
-/* What SYS_MAPFB hands back. Everything a program needs to put a pixel down
+/* What fb_map() hands back. Everything a program needs to put a pixel down
 *  without guessing anything: where the memory is IN ITS OWN address space, how
 *  far apart two rows are, and where the colour channels sit.
 *
@@ -199,31 +159,7 @@ typedef struct
 	int32_t  drive;              /* ATA drive it sits on, -1 if none         */
 } sys_fsinfo;
 
-/* The wall clock, as SYS_TIME hands it out: LOCAL time, already converted
-*  from the RTC's UTC by timer.c's time zone rule, so every program and the
-*  status bar agree on what time it is. weekday 0 is Sunday.
-*
-*  SYS_TIME_PLAUSIBLE clear means the RTC produced something that is not a
-*  date (a flat CMOS battery does that); the fields are then the raw reading
-*  and no offset was applied, and a program should say "no clock" rather than
-*  show them. */
-#define SYS_TIME_DST        0x01     /* summer time is in effect               */
-#define SYS_TIME_PLAUSIBLE  0x02     /* the reading is a real date             */
-
-typedef struct
-{
-	uint32_t year;               /* four digits                              */
-	uint32_t month;              /* 1..12                                    */
-	uint32_t day;                /* 1..31                                    */
-	uint32_t hour;               /* 0..23                                    */
-	uint32_t minute;
-	uint32_t second;
-	uint32_t weekday;            /* 0 = Sunday .. 6 = Saturday               */
-	int32_t  utc_offset_min;     /* what was added to UTC                    */
-	uint32_t flags;              /* SYS_TIME_*                               */
-} sys_datetime;
-
-/* What SYS_SYSINFO hands back. Version 1. Fields are only ever appended. */
+/* What sysinfo() hands back. Version 1. Fields are only ever appended. */
 #define SYS_SYSINFO_VERSION  1
 
 #define SYS_NET_CARD        0x01     /* a network card is driven               */
@@ -264,7 +200,7 @@ extern struct regs *syscall_handler(struct regs *r);
 /* Number of system calls served since boot -- shown by the shell. */
 extern uint32_t syscall_count(void);
 
-/* The pid holding the framebuffer through SYS_MAPFB, or -1. The shell asks,
+/* The pid holding the framebuffer through fb_map(), or -1. The shell asks,
 *  so that it keeps waiting for a program that has the screen instead of
 *  giving up after RUN_WAIT_MS and stealing its keyboard. */
 extern int syscall_fb_owner(void);

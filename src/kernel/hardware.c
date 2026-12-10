@@ -547,7 +547,7 @@ void write_serial(char a) {
 *
 *  This is what putch() calls, and it is called for every character that
 *  reaches the screen from anywhere - the boot banner, the shell, a ring 3
-*  program through SYS_WRITE - because putch() is the single place all of them
+*  program through write() - because putch() is the single place all of them
 *  meet. See the call graph in src/video/scrn.c.
 *
 *  Two things are done to the byte on the way, and both are about the log

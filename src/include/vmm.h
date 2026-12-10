@@ -158,7 +158,7 @@ extern void *vmm_map_mmio(uint32_t phys, uint32_t size);
 extern void *vmm_map_fb(uint32_t phys, uint32_t size);
 
 /* The cache bits every mapping of the framebuffer uses, the console's and
-*  a program's (SYS_MAPFB) alike: PAGE_WRITETHROUGH alone, which with the
+*  a program's (fb_map()) alike: PAGE_WRITETHROUGH alone, which with the
 *  PAT cpu.c programs selects write-combining, or PAGE_NOCACHE |
 *  PAGE_WRITETHROUGH, plain uncached, on a processor without a PAT. Two
 *  mappings of one frame with different types are undefined, so neither

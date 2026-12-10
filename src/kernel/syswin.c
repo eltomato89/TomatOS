@@ -137,7 +137,7 @@
 #define SYSWIN_BYTES_MAX     0x01000000u
 
 /* Frames left free for the kernel when a buffer is allocated: the network,
-*  the disk cache, the next program's page tables. The same reserve SYS_BRK
+*  the disk cache, the next program's page tables. The same reserve brk()
 *  keeps (SYS_BRK_RESERVE in syscall.c), for the same reason -- a window is
 *  ring 3 asking for memory, just in a different shape. */
 #define SYSWIN_RESERVE       512u

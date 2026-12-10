@@ -54,15 +54,15 @@ static int screen_rows(void)
 *
 *  The screen is shared: the console task writes through putch(), the status
 *  bar task writes into row 0 directly, and any ring 3 task can reach it
-*  through SYS_WRITE. All of them touch the same csr_x/csr_y/attrib and the
-*  same VGA buffer, and none of that is atomic.
+*  through write() on the console descriptor. All of them touch the same
+*  csr_x/csr_y/attrib and the same VGA buffer, and none of that is atomic.
 *
 *  The visible symptom was duplicated lines. scroll() moves 24 rows with a
 *  memcpy; a timer tick landing inside it lets the status bar task write row
 *  0, and when the memcpy resumes it copies over a screen that has changed
 *  underneath it. The same race scrambles the cursor when two tasks print at
-*  once, which became reachable the moment two ring 3 tasks could each call
-*  SYS_WRITE.
+*  once, which became reachable the moment two ring 3 tasks could each
+*  write to the console.
 *
 *  On a single processor, masking interrupts is the lock: nothing else can
 *  run while they are off. Saving EFLAGS rather than ending with sti makes
@@ -213,7 +213,7 @@ void cls(void)
 *  240 columns at 1920x1080 -- and keeps only what fits on it, where a window
 *  of 80 columns needs to wrap lines its own way and to scroll back. So the
 *  console also keeps what it was told, as a stream of bytes, and the
-*  Terminal reads the stream (SYS_CONREAD) and lays it out itself, the way a
+*  Terminal reads the stream (con_read()) and lays it out itself, the way a
 *  terminal emulator reads what a program writes to it.
 *
 *  The stream is taken in putch(), right after the serial mirror and for the
@@ -342,8 +342,7 @@ int console_stream_read(unsigned long *pos, unsigned char *buf, int len)
 *      printf() -> puts() -> putch()   every conversion, via puts()
 *      printf() -> putch()             %c and %%, and the CP437 umlauts
 *      puts()   -> putch()             a string, one character at a time
-*      SYS_WRITE -> putch()            a ring 3 program's string, the same way
-*      SYS_PUTCH -> putch()            a ring 3 program's single character
+*      write()  -> puts() -> putch()   a ring 3 program's output (fdcon.c)
 *      keyboard  -> putch()            the echo of what was typed
 *      panic()  -> printf() -> ...     the last thing a dying kernel says
 *
@@ -721,13 +720,13 @@ void display_update_statusbar()
 
 	/* The very same lock putch() takes, for the very same reason: this runs
 	*  as its own task, and everything below touches state the console task
-	*  and any ring 3 task using SYS_WRITE touch as well -- the global attrib,
-	*  the static buffer itoa() hands back, and row 0 of whichever console is
-	*  active. On a framebuffer that last one now means the shadow buffer and
-	*  the pixels behind it, which putch() writes through too, so the lock
-	*  matters more here than it did in text mode, not less. It saves EFLAGS
-	*  rather than ending with sti, so a caller that had deliberately masked
-	*  the interrupts gets them back masked. */
+	*  and any ring 3 task writing to the console touch as well -- the
+	*  global attrib, the static buffer itoa() hands back, and row 0 of
+	*  whichever console is active. On a framebuffer that last one now means
+	*  the shadow buffer and the pixels behind it, which putch() writes
+	*  through too, so the lock matters more here than it did in text mode,
+	*  not less. It saves EFLAGS rather than ending with sti, so a caller
+	*  that had deliberately masked the interrupts gets them back masked. */
 	flags = console_lock();
 
 	org_attrib = attrib;

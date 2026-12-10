@@ -219,7 +219,7 @@ extern void keyboard_install();
 *
 *  It exists so that nothing above the keyboard learns where a key came from.
 *  getch() blocks on a channel this wakes, the shell reads it the same way, and
-*  a program in ring 3 reaching SYS_GETCH cannot tell the difference. That is
+*  a program in ring 3 reading the console cannot tell the difference. That is
 *  the same arrangement mouse_inject() gives the pointer, and the reason both
 *  exist is that the PS/2 controller is not going to be the only source for
 *  much longer.
@@ -250,7 +250,7 @@ extern void kb_flush();
 *  console's own keyboard"). getch() and getchn() pick it by themselves for
 *  every caller that is not the screen's owner; these are the rest.
 *
-*    console_input()           SYS_CONWRITE: keys typed into the desktop's
+*    console_input()           con_write(): keys typed into the desktop's
 *                              Terminal; returns how many fitted
 *    console_wake()            the screen came back; readers look again
 *    console_interrupted()     takes a Ctrl+C waiting for the console
@@ -309,7 +309,7 @@ extern int taskmgr_task_set_brk_base(int pid, uint32_t end);
 
 /* The calling task's heap: its base and current break, or -1 when it has
 *  none (a kernel task, or a ring 3 demo without an image). Set records a new
-*  break once SYS_BRK has mapped or unmapped the pages up to it. */
+*  break once brk() has mapped or unmapped the pages up to it. */
 extern int taskmgr_brk_get(uint32_t *base, uint32_t *brk);
 extern void taskmgr_brk_set(uint32_t brk);
 

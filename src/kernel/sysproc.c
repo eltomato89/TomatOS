@@ -458,8 +458,10 @@ static int sysproc_has_child(proc *self, int pid)
 		    s->parent_gen == self->gen && s->gen == taskmgr_task_gen(i))
 			return 1;
 
-		/* Started some other way -- SYS_SPAWN from a program -- and still
-		*  running. */
+		/* Any other running child: a proc that names self as its
+		*  parent. The spawn call that started children without a slot
+		*  is retired, so this asks nothing of how the child was started
+		*  and costs nothing to keep. */
 		c = proc_of(i);
 		if (c != 0 && c->parent == self->pid && c->parent_gen == self->gen)
 			return 1;

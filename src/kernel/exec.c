@@ -1372,9 +1372,10 @@ static void put32(char *at, uint32_t value)
 *
 *  Separators are spaces and tabs, any run of them counts once, and leading
 *  and trailing ones produce no empty argument. There is no quoting and no
-*  escaping: neither the shell nor sys_spawn() offers a way to produce an
-*  argument with a blank in it, so a rule for one would be a rule about
-*  nothing. Adding it later changes this function and nothing else.
+*  escaping: the shell offers no way to produce an argument with a blank in
+*  it, and spawnv() takes its arguments already split, so a rule for one
+*  would be a rule about nothing. Adding it later changes this function and
+*  nothing else.
 *
 *  args may be 0 or empty, and then argc is 1 - a program always has a name,
 *  even when it was given nothing else. */
@@ -1660,7 +1661,7 @@ static int spawn_image(const exec_image *img, const char *name,
 		return -1;
 	}
 
-	/* The heap starts on the first page above the image. SYS_BRK grows it
+	/* The heap starts on the first page above the image. brk() grows it
 	*  from there; until the program asks, nothing is mapped. */
 	if (taskmgr_task_set_brk_base(pid, end) != 0)
 	{

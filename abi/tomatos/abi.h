@@ -11,8 +11,8 @@
 *  the contract. The POSIX subset adds some sixty calls and a dozen
 *  structures, and two hand-kept copies of that many layouts is a mistake
 *  waiting for the day one side gains a field. So both sides include this
-*  file (the kernel and the user builds each get -I abi), and the legacy
-*  calls 0..34 stay where they were until they are retired.
+*  file (the kernel and the user builds each get -I abi). The calls before
+*  v0.8, numbered 0..34, are retired, so the ABI starts at 40.
 *
 *  WHY EVERYTHING IS PREFIXED. The C library (newlib) defines O_RDONLY,
 *  ENOENT, struct stat and the rest for itself, and a program includes both
@@ -25,7 +25,7 @@
 *  values are Linux's, because that is what ported code has been tested
 *  against.
 *
-*  CONVENTIONS for every call numbered 40 and above:
+*  CONVENTIONS for every call:
 *    - arguments in ebx, ecx, edx, esi, edi; the result in eax;
 *    - a result >= 0 is success, a result < 0 is -TOS_Exxx;
 *    - every call may fail with TOS_EFAULT (a pointer outside the caller's
@@ -41,8 +41,9 @@
 *  a result from -4095 to -1 is an error, anything else is the address --
 *  and TOS_IS_ERR() tells the two apart.
 *
-*  The legacy calls (0..34, SYS_* in the old headers) keep their own error
-*  codes (-1..-15) and are not described here.
+*  A number below 40 belonged to a call before v0.8 and answers -1, the
+*  "no such call" of the convention those calls had, so that a program old
+*  enough to make one reads the answer it expects.
 *
 *  LAYOUTS are fixed: every field has a fixed width, nothing is padded by the
 *  compiler, and a structure only ever grows at its end. Pointers inside
@@ -57,9 +58,10 @@
 *  Call numbers
 *
 *  In blocks, one per part of the system, with room left in each so that a
-*  call added later lands next to its relatives. The numbers of the legacy
-*  calls that are retired (11-13, 15-23, 31, 32) are never given out again:
-*  an old program calling one gets TOS_ENOSYS, not some other call.
+*  call added later lands next to its relatives. The numbers below 40 are
+*  those of the calls before v0.8, all retired, and are never given out
+*  again: an old program calling one gets -1, its own ENOSYS, and not some
+*  other call.
 *  =========================================================================== */
 
 /* Files and descriptors */
@@ -93,9 +95,9 @@
 #define TOS_SYS_GETPPID       67   /* getppid() -> pid, 0 for the kernel shell  */
 #define TOS_SYS_CLOCK_GETTIME 68   /* clock_gettime(clock, tos_timespec *)      */
 #define TOS_SYS_NANOSLEEP     69   /* nanosleep(const tos_timespec *, tos_timespec *rem) */
-/* The system itself. The first six came from the legacy block, where they
-*  were 0, 2, 30, 29, 28 and 10, and are here so that every call a program
-*  makes follows one convention -- see "Carried over" below. */
+/* The system itself. The first six were calls before v0.8, numbered 0, 2,
+*  30, 29, 28 and 10, and moved here so that every call a program makes
+*  follows one convention -- see "Carried over" below. */
 #define TOS_SYS_EXIT          70   /* exit(status) -- does not return           */
 #define TOS_SYS_GETPID        71   /* getpid() -> pid                           */
 #define TOS_SYS_BRK           72   /* brk(addr or 0) -> the break; TOS_IS_ERR() */
@@ -126,8 +128,8 @@
 #define TOS_SYS_WM_MAP        99   /* wm_map(id, tos_wm_map *)                  */
 #define TOS_SYS_WM_UNMAP     100   /* wm_unmap(id)                              */
 #define TOS_SYS_WM_POST      101   /* wm_post(id, const tos_win_event *)        */
-/* The screen and the console, for the desktop. Carried over from the legacy
-*  block (24, 25, 26, 33, 34) like the system calls at 70. */
+/* The screen and the console, for the desktop. Carried over from before
+*  v0.8 (24, 25, 26, 33, 34) like the system calls at 70. */
 #define TOS_SYS_FB_MAP       102   /* fb_map(tos_fbinfo *) -- the whole screen  */
 #define TOS_SYS_FB_UNMAP     103   /* fb_unmap()                                */
 #define TOS_SYS_INPUT        104   /* input(tos_input_event *, timeout_ms) -> 1 or 0 */
@@ -595,12 +597,13 @@ typedef struct
 *  Calls that TomatOS had before v0.8 and that POSIX has no word for: the
 *  break, the kernel's own random numbers, what the system is doing, the
 *  framebuffer and raw input for the desktop, and the console's scroll-back
-*  for the desktop's Terminal. Until v0.8 they were legacy calls 0, 2, 10,
-*  24..26, 28..30, 33 and 34 with the legacy error codes. They are given
-*  numbers in the new blocks (70..75, 102..106) and the new convention --
-*  -TOS_Exxx -- and the kernel answers both numbers from the same handler,
-*  so the structures below are the legacy ones with fixed-width fields:
-*  the same bytes, a name that does not collide with the C library's.
+*  for the desktop's Terminal. Until v0.8 they were calls 0, 2, 10, 24..26,
+*  28..30, 33 and 34 with error codes of their own. They were given numbers
+*  in the new blocks (70..75, 102..106) and the new convention -- -TOS_Exxx
+*  -- and the old numbers are retired. The kernel still answers from the
+*  same handlers, so the structures below are the old ones with fixed-width
+*  fields: the same bytes, a name that does not collide with the C
+*  library's.
 *  =========================================================================== */
 
 /* brk() and anything else that returns an address: an error is -4095..-1. */

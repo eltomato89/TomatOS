@@ -83,7 +83,6 @@
 #define USER_MSG_PID     (USER_PAGE_VIRT + 0x040)
 #define USER_MSG_SLEPT   (USER_PAGE_VIRT + 0x080)
 #define USER_MSG_BYE     (USER_PAGE_VIRT + 0x0C0)
-#define USER_MSG_TEST    (USER_PAGE_VIRT + 0x100)
 
 /* The pieces the isolation tasks print. Both tasks read them from the same
    frame -- that page is shared on purpose, unlike the one they write to. */
@@ -93,6 +92,13 @@
 #define USER_MSG_ISO_READ  (USER_PAGE_VIRT + 0x200)
 #define USER_MSG_ISO_OWN   (USER_PAGE_VIRT + 0x240)
 #define USER_MSG_ISO_LOST  (USER_PAGE_VIRT + 0x280)
+
+/* Two tos_timespec of "user -t", past the messages: what clock_gettime()
+   fills in, and what nanosleep() reads. In the user page because a call
+   takes no pointer into kernel memory, not even from the kernel -- which is
+   one of the things the test checks. */
+#define USER_TEST_CLOCK    (USER_PAGE_VIRT + 0x300)
+#define USER_TEST_REQUEST  (USER_PAGE_VIRT + 0x320)
 
 /* The ring 3 code, as the linker laid it out.
 *
@@ -144,9 +150,13 @@ extern char usertext_end[];
 *  reported instead of silently overrunning the frame table below. */
 #define USER_TEXT_MAX    4
 
-/* A call number that is not in the table, for the SYS_ENOSYS check. Well
-   above SYSCALL_MAX, so it stays unassigned when calls are added. */
-#define SYS_NOSUCHCALL   99
+/* Two call numbers without a handler, for the ENOSYS checks of "user -t".
+   1 was the write call before v0.8 retired every number below 40, and a
+   retired number is never given out again; SYSCALL_MAX is the first number
+   past the end of the table, so it stays unassigned however many calls are
+   added. */
+#define USER_RETIRED_CALL  1
+#define USER_NO_SUCH_CALL  SYSCALL_MAX
 
 #define USER_DEMO_SLEEP  120  /* ms the ring 3 demo sleeps */
 #define USER_TEST_SLEEP  50   /* ms "user -t" sleeps       */
@@ -1795,13 +1805,13 @@ void paging(char *cmd)
 /* --- user --------------------------------------------------------------- */
 
 /* The ring 3 side of the system call interface, in the spirit of a minimal
-   libc: one wrapper per call, and underneath them the two functions that
+   libc: one wrapper per call, and underneath them the functions that
    actually issue the int.
 
-   The convention is the one syscall.h lays down -- call number in eax, up to
-   three arguments in ebx, ecx and edx, result in eax. That is what the "=a"
-   output and the "a"/"b" inputs express; no call this kernel has needs more
-   than one argument yet, so ecx and edx stay unused for now.
+   The convention is abi/tomatos/abi.h's -- call number in eax, arguments in
+   ebx, ecx and edx (esi and edi are not needed here), result in eax, and a
+   negative result is -TOS_Exxx. That is what the "=a" output and the
+   "a"/"b"/"c"/"d" inputs express.
 
    Two constraints deserve a word:
 
@@ -1813,15 +1823,19 @@ void paging(char *cmd)
               flag ever disappear, these wrappers have to save and restore ebx
               around the int themselves.
 
-     "memory" The kernel may read (SYS_WRITE) or write memory on our behalf
-              during the call, so nothing may be kept in a register across it.
+     "memory" The kernel may read (write) or write (clock_gettime) memory on
+              our behalf during the call, so nothing may be kept in a register
+              across it -- and a structure built on the stack for the call is
+              really there when the int is executed.
 
    always_inline is not decoration either. user_demo() below executes with
    CPL 3, and the only code it may execute is the copy of the .usertext
    section that user_setup() maps for it. A real call to an out-of-line
    sys_call1() would leave that copy -- and, worse, would be a call to an
    absolute address that no longer says anything after the copy. Inlining
-   keeps every ring 3 routine self contained. */
+   keeps every ring 3 routine self contained. The same rule keeps out
+   anything the compiler might turn into a call of its own: no 64-bit
+   division (libgcc), and no loop it could recognise as strlen(). */
 #define USER_INLINE static __inline__ __attribute__((always_inline))
 
 USER_INLINE int sys_call0(int nr)
@@ -1838,15 +1852,77 @@ USER_INLINE int sys_call1(int nr, int arg)
 	return ret;
 }
 
-USER_INLINE void u_exit(int status)  { sys_call1(SYS_EXIT, status); }
-USER_INLINE int  u_write(char *text) { return sys_call1(SYS_WRITE, (int)text); }
-USER_INLINE int  u_getpid(void)      { return sys_call0(SYS_GETPID); }
-USER_INLINE int  u_sleep(int ms)     { return sys_call1(SYS_SLEEP, ms); }
-USER_INLINE int  u_putch(int c)      { return sys_call1(SYS_PUTCH, c); }
-USER_INLINE int  u_uptime(void)      { return sys_call0(SYS_UPTIME); }
+USER_INLINE int sys_call2(int nr, int a1, int a2)
+{
+	int ret;
+	__asm__ __volatile__("int $0x80" : "=a"(ret)
+	                     : "a"(nr), "b"(a1), "c"(a2) : "memory");
+	return ret;
+}
+
+USER_INLINE int sys_call3(int nr, int a1, int a2, int a3)
+{
+	int ret;
+	__asm__ __volatile__("int $0x80" : "=a"(ret)
+	                     : "a"(nr), "b"(a1), "c"(a2), "d"(a3) : "memory");
+	return ret;
+}
+
+USER_INLINE void u_exit(int status)  { sys_call1(TOS_SYS_EXIT, status); }
+USER_INLINE int  u_getpid(void)      { return sys_call0(TOS_SYS_GETPID); }
+
+/* A string from the user page, on the console descriptor. A ring 3 task the
+   loader did not start is given one on its first descriptor call (proc.c,
+   proc_self()), so 1 is the console here as it is for any program. The
+   length is counted through a volatile pointer, which keeps the compiler
+   from turning the loop into a call of strlen() -- see USER_INLINE. */
+USER_INLINE int u_write(char *text)
+{
+	const volatile char *at;
+	int len;
+
+	at = (const volatile char *)text;
+	for(len = 0; at[len] != EOS; len++)
+		;
+	return sys_call3(TOS_SYS_WRITE, 1, (int)text, len);
+}
+
+/* One character, from the stack, which is the task's own. */
+USER_INLINE int u_putch(int c)
+{
+	char ch;
+
+	ch = (char)c;
+	return sys_call3(TOS_SYS_WRITE, 1, (int)&ch, 1);
+}
+
+/* nanosleep(), with the request on the stack: the stack is the one page a
+   task is certain to have from its first instruction on, so this is safe to
+   call before the shell has mapped anything else into its space. */
+USER_INLINE int u_sleep(int ms)
+{
+	tos_timespec req;
+
+	req.sec      = ms / 1000;
+	req.nsec     = (ms % 1000) * 1000000;
+	req.reserved = 0;
+	return sys_call2(TOS_SYS_NANOSLEEP, (int)&req, 0);
+}
+
+/* Milliseconds since boot, from the monotonic clock. Only the low 32 bits
+   of the seconds are used, so the arithmetic stays 32-bit and inline; that
+   wraps after 49 days, the same as the counter it replaces. */
+USER_INLINE int u_uptime(void)
+{
+	tos_timespec ts;
+
+	if(sys_call2(TOS_SYS_CLOCK_GETTIME, TOS_CLOCK_MONOTONIC, (int)&ts) != 0)
+		return 0;
+	return (int)((uint32_t)ts.sec * 1000u + (uint32_t)ts.nsec / 1000000u);
+}
 
 /* Decimal output for ring 3. printf() is a kernel function and out of reach,
-   so the digits are produced on the stack and pushed out one SYS_PUTCH at a
+   so the digits are produced on the stack and pushed out one u_putch() at a
    time. The buffer is an automatic array that is never initialised from a
    literal, so it costs nothing in .rodata. */
 USER_INLINE void u_putuint(unsigned int value)
@@ -1889,8 +1965,8 @@ USER_INLINE void u_putuint(unsigned int value)
 *  part that is easy to miss -- is every string literal: a literal lives in
 *  .rodata, which after vmm_init() sits somewhere around 0xC01xxxxx with no
 *  PAGE_USER bit. Merely computing its address would be fine, but the moment
-*  such a pointer went to SYS_WRITE the kernel would refuse it with SYS_EFAULT
-*  (it rejects everything at or above KERNEL_VIRTUAL_BASE), and reading the
+*  such a pointer went to write() the kernel would refuse it with EFAULT (it
+*  rejects everything at or above KERNEL_VIRTUAL_BASE), and reading the
 *  bytes here in ring 3 would fault outright.
 *
 *  So the strings this routine prints are not in this routine. user_setup()
@@ -1902,12 +1978,12 @@ USER_INLINE void u_putuint(unsigned int value)
 *  a number.
 *
 *  The other rule is that this function must not return: a freshly built user
-*  stack has no return address on it. SYS_EXIT is the way out.
+*  stack has no return address on it. exit() is the way out.
 *
 *  Since tasks got address spaces of their own, the string page is no longer
 *  there when this task starts: it is mapped in the shell's directory, and
 *  this task has its own. The shell puts it into this task's space while the
-*  sleep below runs -- SYS_SLEEP needs no memory beyond the stack, so it is
+*  sleep below runs -- nanosleep() needs no memory beyond the stack, so it is
 *  the one call that is safe to make before that has happened. */
 USER_TEXT static void user_demo(void)
 {
@@ -1934,7 +2010,7 @@ USER_TEXT static void user_demo(void)
 
 	u_exit(0);
 
-	/* Not reached. If SYS_EXIT ever did come back, spinning here is still
+	/* Not reached. If exit() ever did come back, spinning here is still
 	   better than returning into nothing. */
 	for(;;);
 }
@@ -1963,7 +2039,7 @@ USER_TEXT static void user_demo(void)
 *  so the test cannot pass by luck of scheduling -- it can only pass if the
 *  two writes went to two different frames.
 *
-*  Sleeping is what buys that ordering: SYS_SLEEP waits for wall clock time,
+*  Sleeping is what buys that ordering: nanosleep() waits for wall clock time,
 *  not for a time slice, so "the other task has written by now" is true even
 *  if the scheduler runs the two tasks in a lopsided way.
 *
@@ -2214,7 +2290,6 @@ static int user_setup(void)
 	user_store(USER_MSG_PID,   "[ring 3] getpid() says ");
 	user_store(USER_MSG_SLEPT, "[ring 3] uptime moved on by ");
 	user_store(USER_MSG_BYE,   " ms, now exit(0).\n");
-	user_store(USER_MSG_TEST,  "SYS_WRITE through a user page\n");
 
 	user_store(USER_MSG_ISO_PID,   "[ring 3] pid ");
 	user_store(USER_MSG_ISO_WROTE, " wrote ");
@@ -2393,7 +2468,7 @@ static void user_close_page(int pid, addrspace_t space, uint32_t virt,
 }
 
 /* "user": start the demo and say what came of it. The demo is a task of its
-   own -- it has to be, because it ends in SYS_EXIT and that would take the
+   own -- it has to be, because it ends in exit() and that would take the
    shell down with it otherwise -- so the shell starts it, waits, and then
    reports what the syscall counter saw in the meantime. */
 static void user_run(void)
@@ -2474,6 +2549,19 @@ static void user_check(int ok)
 	}
 }
 
+/* The monotonic clock in milliseconds, read through the system call into
+   the user page. -1 if the call failed. */
+static int user_test_clock(void)
+{
+	volatile tos_timespec *ts;
+
+	ts = (volatile tos_timespec *)USER_TEST_CLOCK;
+	if(sys_call2(TOS_SYS_CLOCK_GETTIME, TOS_CLOCK_MONOTONIC,
+	             (int)USER_TEST_CLOCK) != 0)
+		return -1;
+	return (int)((uint32_t)ts->sec * 1000u + (uint32_t)ts->nsec / 1000000u);
+}
+
 /* "user -t".
 *
 *  Every call below is issued from ring 0, because "int 0x80" works from
@@ -2483,21 +2571,23 @@ static void user_check(int ok)
 *  these checks prove is that the call path works and that the kernel guards
 *  its arguments. They do not prove the privilege drop -- only "user" does.
 *
-*  SYS_EXIT is not among them for the obvious reason. */
+*  The shell is a kernel task with no descriptors, so the calls are ones
+*  that need none: getpid(), the clock and nanosleep(). exit() is not among
+*  them for the obvious reason. */
 static void user_selftest(void)
 {
 	char *kernel_text = "THIS TEXT LIVES IN KERNEL MEMORY";
+	volatile tos_timespec *req;
 	uint32_t before;
 	uint32_t after;
 	int pid;
 	int sys_pid;
-	int written;
-	int put;
 	int t0;
 	int t1;
 	int t2;
 	int slept;
 	int slept_ret;
+	int retired;
 	int bogus;
 	int fault;
 
@@ -2517,70 +2607,68 @@ static void user_selftest(void)
 	/* 1. The kernel has to answer with the pid of whoever is asking, which
 	      right now is this very shell task. */
 	pid = taskmgr_get_currpid();
-	sys_pid = sys_call0(SYS_GETPID);
+	sys_pid = sys_call0(TOS_SYS_GETPID);
 	user_check(pid >= 0 && sys_pid == pid);
-	printf("SYS_GETPID = %i, taskmgr_get_currpid() = %i\n", sys_pid, pid);
+	printf("getpid() = %i, taskmgr_get_currpid() = %i\n", sys_pid, pid);
 
-	/* 2. SYS_WRITE with a pointer into the user page: accepted, and the
-	      return value is the number of characters it put out. The text
-	      appears one line above the marker, which is where it belongs. */
-	written = sys_call1(SYS_WRITE, (int)USER_MSG_TEST);
-	user_check(written == (int)strlen((char *)USER_MSG_TEST));
-	printf("SYS_WRITE(user page) = %i, string is %i characters long\n",
-	       written, (int)strlen((char *)USER_MSG_TEST));
-
-	/* 3. SYS_PUTCH puts out exactly one character and says so. The second
-	      call closes the line, so the marker below still starts in the
-	      column all the other markers do. */
-	put = sys_call1(SYS_PUTCH, (int)'*');
-	put += sys_call1(SYS_PUTCH, (int)'\n');
-	user_check(put == 2);
-	printf("SYS_PUTCH twice = %i, the star above is the first of them\n",
-	       put);
-
-	/* 4. Uptime has to be a plausible number of milliseconds -- the kernel
-	      has been up at least long enough to reach the shell. */
-	t0 = sys_call0(SYS_UPTIME);
+	/* 2. The clock, written through a pointer into the user page: accepted,
+	      and a plausible number of milliseconds -- the kernel has been up at
+	      least long enough to reach the shell. */
+	t0 = user_test_clock();
 	user_check(t0 > 0);
-	printf("SYS_UPTIME = %i ms since boot\n", t0);
+	printf("clock_gettime(MONOTONIC) = %i ms since boot\n", t0);
 
-	/* 5. And it has to move on across a SYS_SLEEP. The read is taken
+	/* 3. And it has to move on across a nanosleep(). The read is taken
 	      immediately before the sleep so the screen output above does not
 	      count towards the difference. Half the requested time is the floor,
 	      because the tick resolution rounds and the scheduler may hand the
 	      CPU on in between -- it may take longer, never noticeably less. */
-	t1 = sys_call0(SYS_UPTIME);
-	slept_ret = sys_call1(SYS_SLEEP, USER_TEST_SLEEP);
-	t2 = sys_call0(SYS_UPTIME);
+	req = (volatile tos_timespec *)USER_TEST_REQUEST;
+	req->sec      = 0;
+	req->nsec     = USER_TEST_SLEEP * 1000000;
+	req->reserved = 0;
+	t1 = user_test_clock();
+	slept_ret = sys_call2(TOS_SYS_NANOSLEEP, (int)USER_TEST_REQUEST, 0);
+	t2 = user_test_clock();
 	slept = t2 - t1;
-	user_check(slept_ret == 0 && slept >= USER_TEST_SLEEP / 2);
-	printf("SYS_SLEEP(%i) = %i, uptime %i -> %i (+%i ms)\n",
+	user_check(slept_ret == 0 && t1 > 0 && slept >= USER_TEST_SLEEP / 2);
+	printf("nanosleep(%i ms) = %i, clock %i -> %i (+%i ms)\n",
 	       USER_TEST_SLEEP, slept_ret, t1, t2, slept);
 
-	/* 6. A call number the table does not know must come back as
-	      SYS_ENOSYS rather than as a jump through a null entry. */
-	bogus = sys_call0(SYS_NOSUCHCALL);
-	user_check(bogus == SYS_ENOSYS);
-	printf("Call number %i = %i (SYS_ENOSYS is %i)\n",
-	       SYS_NOSUCHCALL, bogus, SYS_ENOSYS);
+	/* 4. A number v0.8 retired answers the -1 its old callers read as "no
+	      such call", rather than reaching whatever its handler was. */
+	retired = sys_call0(USER_RETIRED_CALL);
+	user_check(retired == SYS_ENOSYS);
+	printf("Retired call %i = %i (its old ENOSYS is %i)\n",
+	       USER_RETIRED_CALL, retired, SYS_ENOSYS);
 
-	/* 7. The check that is actually about security. kernel_text is a plain
+	/* 5. A number past the table must come back as ENOSYS rather than as a
+	      jump through whatever lies behind the table. */
+	bogus = sys_call0(USER_NO_SUCH_CALL);
+	user_check(bogus == -TOS_ENOSYS);
+	printf("Call number %i = %i (-ENOSYS is %i)\n",
+	       USER_NO_SUCH_CALL, bogus, -TOS_ENOSYS);
+
+	/* 6. The check that is actually about security. kernel_text is a plain
 	      string literal, so it lives in .rodata at or above
-	      KERNEL_VIRTUAL_BASE. Handing that to SYS_WRITE must be refused with
-	      SYS_EFAULT -- if the kernel followed the pointer instead, the
-	      sentence would be sitting on the screen for everyone to see, which
-	      is the whole reason the check reads that way. */
-	fault = sys_call1(SYS_WRITE, (int)kernel_text);
+	      KERNEL_VIRTUAL_BASE. Handing that to nanosleep() as its request
+	      must be refused with EFAULT -- if the kernel read through the
+	      pointer instead, it would sleep for whatever the text's bytes say,
+	      and the clock would show it. */
+	t1 = user_test_clock();
+	fault = sys_call2(TOS_SYS_NANOSLEEP, (int)kernel_text, 0);
+	t2 = user_test_clock();
 	user_check((uint32_t)kernel_text >= KERNEL_VIRTUAL_BASE &&
-	           fault == SYS_EFAULT);
-	printf("SYS_WRITE(");
+	           fault == -TOS_EFAULT);
+	printf("nanosleep(");
 	page_print_hex((uint32_t)kernel_text, 8);
-	printf(") = %i, kernel memory stayed unread\n", fault);
+	printf(") = %i after %i ms, kernel memory stayed unread\n",
+	       fault, t2 - t1);
 
-	/* 8. The rule the previous check enforces, asked of the page tables
+	/* 7. The rule the previous check enforces, asked of the page tables
 	      directly: reachable from ring 3 means present AND PAGE_USER in both
 	      the directory and the table entry, which is what
-	      vmm_is_user_mapped() answers. The string page has that bit, kernel
+	      vmm_is_user_mapped() answers. The user page has that bit, kernel
 	      text does not -- and that is the difference between a pointer a
 	      system call may follow and one it must refuse. */
 	user_check(vmm_is_user_mapped((uint32_t)USER_PAGE_VIRT) &&
@@ -2589,7 +2677,7 @@ static void user_selftest(void)
 	       vmm_is_user_mapped((uint32_t)USER_PAGE_VIRT),
 	       vmm_is_user_mapped((uint32_t)kernel_text));
 
-	/* 9. All of the above went through the one entry point, so the kernel's
+	/* 8. All of the above went through the one entry point, so the kernel's
 	      own counter must have moved by at least the ten calls made here. */
 	after = syscall_count();
 	user_check(after >= before + 10);
@@ -2597,7 +2685,7 @@ static void user_selftest(void)
 
 	printf("  Result: %i of %i checks passed\n",
 	       user_tests_ok, user_tests_run);
-	printf("  Not covered: SYS_EXIT -- from ring 0 it would end the shell.\n");
+	printf("  Not covered: exit() -- from ring 0 it would end the shell.\n");
 	printf("  Not covered: address space separation -- \"user -i\" does that.\n");
 }
 
@@ -3138,9 +3226,9 @@ void execute(char *cmd)
 *  printing a file used to live here as "ls" and "cat"; they are ring 3
 *  programs now (/BIN/LS.ELF and /BIN/CAT.ELF), because the system calls give
 *  a program everything those two ever did -- they were pure formatting on
-*  top of the same three questions, which the legacy SYS_READDIR, SYS_STAT
-*  and SYS_READ answered first and getdents(), stat() and read() on a
-*  descriptor answer since v0.8.
+*  top of the same three questions, which the file calls by path answered
+*  first and getdents(), stat() and read() on a descriptor answer since
+*  v0.8.
 *
 *  "df" stays, and not out of sentiment: it reports the ATA drive table as
 *  well as the mount, and there is no system call for the drive half. Moving
@@ -3520,9 +3608,9 @@ static const char *run_arguments(char *cmd)
 *  program: console_interrupted() takes a Ctrl+C only when it is the next key
 *  the console has, so whatever the user typed before it is still the
 *  program's to read -- and a program that reads the Ctrl+C itself has it
-*  turned into a note for this loop on the way (SYS_GETCH, SYS_PEEKCH). The
-*  program is aborted exactly as "taskmgr -k" would; the reaper gives back
-*  its memory, its connections and, if it had it, the screen.
+*  turned into a note for this loop on the way (tty.c). The program is
+*  aborted exactly as "taskmgr -k" would; the reaper gives back its memory,
+*  its connections and, if it had it, the screen.
 *
 *  A PROGRAM THAT TAKES THE SCREEN RUNS BESIDE THE SHELL. The desktop is the
 *  one that does, and it is meant to be what the machine is doing, not a
@@ -3764,8 +3852,8 @@ static void run_program(const char *word, char *cmd)
 	   address space before anything ran. Nothing needs printing here: the
 	   program's own output is the answer to the command, and a shell that
 	   announces every start would bury it. A Ctrl+C a program noted
-	   before this one (SYS_GETCH, SYS_PEEKCH) was for that program and is
-	   forgotten here. One still waiting as a key was typed after Enter,
+	   before this one (tty.c) was for that program and is forgotten
+	   here. One still waiting as a key was typed after Enter,
 	   for this run, and stops it as soon as run_wait() looks. */
 	console_interrupt_clear();
 	taskmgr_task_start(pid);

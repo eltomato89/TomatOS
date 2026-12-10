@@ -5,9 +5,8 @@
 *  The assembly stub in start.asm saves the register set and hands it here.
 *  eax holds the call number, ebx/ecx/edx/esi/edi the arguments, and the
 *  result is written back into r->eax so that the iret delivers it to the
-*  caller. esi and edi joined the set for the legacy SYS_READ, whose (path,
-*  offset, len, buffer) did not fit in three registers; the v0.8 calls use
-*  all five.
+*  caller. The numbers and the conventions are abi/tomatos/abi.h's, and they
+*  start at 40: everything below is retired (syscall.h).
 *
 *  Everything in this file runs on behalf of ring 3, and -- just as important
 *  since tasks own separate page directories -- it runs *in the caller's
@@ -49,40 +48,10 @@ extern void settextcolor(unsigned char forecolor, unsigned char backcolor);
 
 /* getchn() lives in kb.c next to getch(), but only getch() made it into
 *  system.h. It takes whatever key is pending and hands back 0 when there is
-*  none -- the non-blocking read SYS_PEEKCH needs, and the reason that call
-*  does not have to invent one. Declared locally for the same reason as
-*  settextcolor() above; kb.c is not this file's to edit. */
+*  none -- the non-blocking read input() samples the keyboard with. Declared
+*  locally for the same reason as settextcolor() above; kb.c is not this
+*  file's to edit. */
 extern unsigned char getchn(void);
-
-/* The loader side of SYS_SPAWN. Declared here rather than included from
-*  <exec.h> because that header is being extended in parallel; the prototype
-*  is the whole contract this file needs -- load the program at path as a ring
-*  3 task of its own, give it args as its command line, run it at prio, and
-*  return the new pid or a negative value. */
-extern int exec_spawn_path(const char *path, const char *args, int prio);
-
-/* Longest string SYS_WRITE accepts, terminator included. A user pointer may
-*  point at memory that simply never contains a zero byte, so the scan needs
-*  an upper bound -- without one, ring 3 could park the kernel in a loop
-*  inside an interrupt handler forever. */
-#define SYS_WRITE_MAX 1024
-
-/* Longest path and longest command line SYS_SPAWN accepts, terminators
-*  included. Both bounds exist for the same reason as SYS_WRITE_MAX -- a user
-*  "string" is only a string once someone has proved it ends -- but they are
-*  much tighter, because these two are also the size of a buffer.
-*
-*  The buffer lives on the kernel stack, which is KERNEL_STACK_SIZE (4 KiB)
-*  per task in tasks.c and also has to carry every interrupt frame that lands
-*  while the call runs. A static buffer would cost nothing there and would be
-*  wrong: vector 0x80 is a trap gate, the timer preempts a call in progress,
-*  and a second task can be inside this very handler before the first one has
-*  finished -- one shared buffer between them is a data race with a filename
-*  in it. 64 bytes is what the legacy calls always allowed and what a v0.7
-*  program passes; a program that needs a longer path spawns with spawnv(),
-*  which takes TOS_PATH_MAX into the proc's own buffers (proc.h, rule 6). */
-#define SYS_PATH_MAX 64
-#define SYS_ARGS_MAX 128
 
 /* Where the framebuffer is put in the CALLING TASK's address space.
 *
@@ -102,7 +71,7 @@ extern int exec_spawn_path(const char *path, const char *args, int prio);
 *      68 KiB reach down to 0xBFBBF000. That is the LOWEST address any stack
 *      page can have, with the task table full, and it is 251 MiB above the
 *      end of the largest mapping this call can make.
-*    - THE HEAP. SYS_BRK below grows it upwards from the end of the image,
+*    - THE HEAP. brk() below grows it upwards from the end of the image,
 *      and SYS_BRK_LIMIT, which is this address, is as far as it may go. The
 *      heap and the framebuffer therefore meet at most edge to edge.
 *    - THE ARGUMENT BLOCK. exec.c writes argc, argv and the strings into the
@@ -120,12 +89,12 @@ extern int exec_spawn_path(const char *path, const char *args, int prio);
 *  own and shares it with nothing, so the table vmm_destroy_space() eventually
 *  frees for it holds nothing else the task owns.
 *
-*  The one collision arithmetic cannot rule out is a second SYS_MAPFB into the
+*  The one collision arithmetic cannot rule out is a second fb_map() into the
 *  same space, and it does not have to: one owner at a time is enforced below,
 *  and the owner's second call is refused before anything is mapped. */
 #define SYS_FB_VIRT       0xB0000000u
 
-/* Most bytes SYS_MAPFB will map, and so how far past SYS_FB_VIRT the mapping
+/* Most bytes fb_map() will map, and so how far past SYS_FB_VIRT the mapping
 *  can reach.
 *
 *  The largest mode anything can establish on this machine is 1920x1080 at
@@ -156,13 +125,13 @@ extern int exec_spawn_path(const char *path, const char *args, int prio);
 *  costs nothing while nothing is dying. */
 #define SYS_FB_REAP_MS    250
 
-/* Longest ONE wait inside SYS_INPUT may last, in milliseconds.
+/* Longest ONE wait inside input() may last, in milliseconds.
 *
 *  It is not the call's timeout -- the caller gives that -- it is how long the
 *  task stays blocked before it looks at the keyboard again, and it exists
 *  because this call waits on two devices at once and task_wait() waits on one
 *  channel. The mouse has a published channel and wakes it for every packet;
-*  the keyboard's is a file static in kb.c with no accessor, and sys_getch()
+*  the keyboard's is a file static in kb.c with no accessor, and sys_input()
 *  below says why this file does not invent one. So the wait is on the mouse
 *  and the keyboard is sampled once per turn, which makes this the keyboard's
 *  sampling interval and nothing else.
@@ -217,12 +186,12 @@ typedef int (*syscall_fn)(struct regs *r);
 *      was not free of PAGE_USER, because main.c opened the kernel text pages
 *      around the ring 3 demo so the demo could be executed where it was
 *      linked. Those pages passed a PAGE_USER test, and without this line a
-*      pointer into one of them would have let ring 3 have SYS_WRITE read
-*      kernel memory out loud. That is over: the ring 3 code lives in its own
-*      section now and is copied into a user page below the line before it is
-*      entered, so no page above KERNEL_VIRTUAL_BASE carries PAGE_USER any
-*      more and the permission test below would already reject a kernel
-*      pointer at the directory entry.
+*      pointer into one of them would have let ring 3 have the old write
+*      call read kernel memory out loud. That is over: the ring 3 code lives
+*      in its own section now and is copied into a user page below the line
+*      before it is entered, so no page above KERNEL_VIRTUAL_BASE carries
+*      PAGE_USER any more and the permission test below would already reject
+*      a kernel pointer at the directory entry.
 *
 *      The line stays anyway, and not out of sentiment. vmm_is_user_mapped()
 *      answers what the page tables happen to say; this line states what the
@@ -232,10 +201,10 @@ typedef int (*syscall_fn)(struct regs *r);
 *      calls vmm_map(). The history above is exactly the case of that promise
 *      being broken, and the cost of not trusting it is one compare on a path
 *      that is about to walk two levels of page tables anyway. It also keeps
-*      the pointer arithmetic honest: with addr below 0xC0000000, addr plus a
-*      length of at most SYS_WRITE_MAX cannot wrap around the end of the
-*      address space, so user_string_len() may walk a string upwards without
-*      a separate overflow check.
+*      the pointer arithmetic honest: with addr below 0xC0000000, addr plus
+*      the few kilobytes any caller allows a string cannot wrap around the
+*      end of the address space, so user_string_len() may walk a string
+*      upwards without a separate overflow check.
 *    - the page must be present *and* carry PAGE_USER in both the directory
 *      entry and the table entry, which is exactly what vmm_is_user_mapped()
 *      reports. Mere presence is the weaker question and no longer the
@@ -269,10 +238,10 @@ static int user_byte_ok(uint32_t addr)
 /* Non-zero if a single byte at addr may be *written* on behalf of ring 3.
 *
 *  This is the question the first file calls raised. Everything before them
-*  returned its answer in eax and touched nothing the caller owns; SYS_FSINFO
-*  and the legacy SYS_STAT, SYS_READ and SYS_READDIR stored through a pointer
-*  ring 3 chose, as nearly every call since does, and a readable page is not
-*  a writable one.
+*  returned its answer in eax and touched nothing the caller owns; fsinfo()
+*  and the file calls that came with it stored through a pointer ring 3
+*  chose, as nearly every call since does, and a readable page is not a
+*  writable one.
 *
 *  Read-only user pages are not hypothetical here. exec.c maps a PT_LOAD that
 *  carries no PF_W as PAGE_USER without PAGE_WRITE, and main.c's ring 3 demo
@@ -464,19 +433,18 @@ int copy_from_user(void *dst, uint32_t src, uint32_t len)
 *  then again at every 4 KiB boundary the string crosses.
 *
 *  The length is deliberately established before the first character is
-*  printed. Validating and printing in one pass would mean a bad pointer
-*  produces half a line of output and an error code at the same time; this
-*  way SYS_WRITE either prints the whole string or prints nothing at all.
+*  used. Validating and copying in one pass would mean a bad pointer
+*  produces half a path and an error code at the same time; this way a
+*  caller either has the whole string or nothing at all.
 *
 *  A string with no terminator within max bytes is rejected instead of
 *  truncated: at that point the argument is not a string, and guessing where it
 *  ends is not the kernel's job.
 *
-*  The bound is a parameter rather than SYS_WRITE_MAX outright, because the two
-*  kinds of string that cross this gate deserve different ones. A string to be
-*  printed may reasonably be a whole line of text; a path is copied into a
-*  buffer on a 4 KiB kernel stack and has no business being longer than
-*  SYS_PATH_MAX. Passing the bound in keeps that decision at the call site,
+*  The bound is a parameter, because the strings that cross this gate
+*  deserve different ones: a path has no business being longer than
+*  TOS_PATH_MAX, an argument for spawnv() is bounded by what is left of
+*  TOS_ARG_MAX. Passing the bound in keeps that decision at the call site,
 *  where the size of the destination is actually known. */
 int user_string_len(uint32_t addr, int max)
 {
@@ -635,7 +603,7 @@ static uint32_t    sysfb_bytes = 0;
 *  sysfb_reclaim_task(). */
 static int         sysfb_janitor = 0;
 
-/* Removes the mapping SYS_MAPFB made, page by page.
+/* Removes the mapping fb_map() made, page by page.
 *
 *  The whole range is walked even when only part of it was mapped, which is
 *  what the failure path in sys_mapfb() relies on: vmm_unmap_in() answers -1
@@ -662,7 +630,7 @@ static void sysfb_unmap_pages(addrspace_t space, uint32_t bytes)
 *  The record is read and cleared with interrupts off, in one step, and the
 *  work is done afterwards out of the locals. Both halves of that matter. The
 *  clear has to be atomic against everything else that can call this -- the
-*  owner's own SYS_UNMAPFB, sys_exit(), and the reclaim task, any two of which
+*  owner's own fb_unmap(), sys_exit(), and the reclaim task, any two of which
 *  can be interleaved because vector 0x80 is a trap gate and the timer
 *  preempts -- or two callers both see an owner, both unmap and both repaint,
 *  and the second repaint lands on a screen a third program may already have
@@ -671,7 +639,7 @@ static void sysfb_unmap_pages(addrspace_t space, uint32_t bytes)
 *  uncached device memory is not a thing to do with the timer masked.
 *
 *  THE UNMAP IS CONDITIONAL, THE REPAINT IS NOT. The pages are taken out only
-*  when the owner itself is the caller -- its SYS_UNMAPFB, or its sys_exit()
+*  when the owner itself is the caller -- its fb_unmap(), or its sys_exit()
 *  before the task manager is told -- because only then is its space certain
 *  to exist for the length of the walk. Anybody else is cleaning up after a
 *  task that has ended, and the reaper (tasks.c) frees an ended task's space
@@ -744,12 +712,10 @@ static void sysfb_reap(void)
 }
 
 /* Drops what one particular pid holds. Called from sys_exit() next to
-*  proc_release(), and from sys_spawn() on the pid it was just handed,
-*  for exactly the two reasons given there: a program that returns without
-*  calling SYS_UNMAPFB is the ordinary case rather than the exceptional one,
-*  and a pid is not unique over time, so a record left behind by a task that
-*  died without reaching sys_exit() must not be inherited by whoever next gets
-*  that number. */
+*  proc_release(), for the reason given there: a program that returns
+*  without calling fb_unmap() is the ordinary case rather than the
+*  exceptional one. A task that dies without reaching sys_exit() is the
+*  reclaim task's below. */
 static void sysfb_release_task(int pid)
 {
 	if(pid < 0) return;
@@ -762,7 +728,7 @@ static void sysfb_release_task(int pid)
 *
 *  This task exists because of a gap this file cannot close any other way.
 *  sys_exit() covers the program that ends properly, and the reap at the head
-*  of SYS_MAPFB covers the next program that wants the screen -- but a task can
+*  of fb_map() covers the next program that wants the screen -- but a task can
 *  also die by a page fault, by "taskmgr -k" and by taskmgr_killall(), and in
 *  all three it simply never executes another instruction. There is no
 *  notification: taskmgr_task_abort() changes a state and no more, and no
@@ -777,7 +743,7 @@ static void sysfb_release_task(int pid)
 *
 *  A task is what it takes, because the recovery is fbcon_resume() and that
 *  repaints the whole console: it needs task context, not the timer interrupt.
-*  It is created on the first successful SYS_MAPFB rather than at boot -- a
+*  It is created on the first successful fb_map() rather than at boot -- a
 *  machine that never runs a graphical program never pays for it -- and it is
 *  never taken down, because the cost of an existing one is a state lookup four
 *  times a second and the cost of tearing it down and recreating it is a task
@@ -817,7 +783,7 @@ static void sysfb_reclaim_task(void)
 
 /* Starts it, once. A failure to create it is not a failure of the call that
 *  triggered it: the screen still works, only the recovery after a kill is
-*  missing, and refusing SYS_MAPFB over that would be trading a working
+*  missing, and refusing fb_map() over that would be trading a working
 *  program for a cleanup path. */
 static void sysfb_start_janitor(void)
 {
@@ -945,7 +911,7 @@ static int sys_exit(struct regs *r)
 	if(pid < 0)
 	{
 		printf("exit() called without a running task\n");
-		r->eax = (unsigned int)SYS_ENOSYS;
+		r->eax = (unsigned int)-TOS_ENOSYS;
 		return 0;
 	}
 
@@ -961,8 +927,8 @@ static int sys_exit(struct regs *r)
 	*  closing its sockets is the ordinary case, not the exceptional one, and
 	*  the last close of each hands its connection to tcp.c to finish, as on
 	*  other systems (syssock.c, CLOSING). Nothing on the network side is
-	*  recorded against the pid itself any more: the legacy connection
-	*  handles were, and they are retired. */
+	*  recorded against the pid itself any more: the connection handles of
+	*  the calls retired in v0.8 were. */
 	proc_note_exit(status);
 	proc_release(pid);
 
@@ -1074,212 +1040,6 @@ static int sys_exit(struct regs *r)
 	return 0;
 }
 
-/* write(text) -- prints a NUL terminated string and returns the number of
-*  characters written, or SYS_EFAULT if the pointer does not survive
-*  user_string_len().
-*
-*  ONE CALL IS ONE PIECE OF OUTPUT, as the user library says it is
-*  (user/lib/lib.c, above LIB_CON_CHUNK): the text goes through puts(),
-*  which holds the console lock for the whole of it. It used to go through
-*  putch() a character at a time, which takes the lock per character, and
-*  a timer tick between two of them let another task print into the middle
-*  of the line -- two copies of fputest finishing together wrote their OK
-*  lines through each other often enough to fail the smoke test now and
-*  then.
-*
-*  In pieces of SYS_WRITE_PIECE, copied out first: the lock is interrupts
-*  off, and a line of the console mirrored to a serial port at 115200 baud
-*  costs about 90 microseconds a character, so a whole SYS_WRITE_MAX would
-*  hold them off for most of a tenth of a second. The library writes in
-*  chunks of 128, so every write it makes is still one piece. */
-#define SYS_WRITE_PIECE 128
-
-static int sys_write(struct regs *r)
-{
-	char piece[SYS_WRITE_PIECE + 1];
-	uint32_t addr;
-	int len;
-	int done;
-	int n;
-	int i;
-
-	addr = (uint32_t)r->ebx;
-
-	len = user_string_len(addr, SYS_WRITE_MAX);
-	if(len < 0) return SYS_EFAULT;
-
-	/* Validated above, so the bytes can be read without further checks. */
-	for(done = 0; done < len; done += n)
-	{
-		n = len - done;
-		if(n > SYS_WRITE_PIECE) n = SYS_WRITE_PIECE;
-		for(i = 0; i < n; i++)
-			piece[i] = *(const volatile char *)(addr + (uint32_t)(done + i));
-		piece[n] = 0;
-		puts(piece);
-	}
-
-	return len;
-}
-
-/* getpid() */
-static int sys_getpid(struct regs *r)
-{
-	(void)r;
-	return taskmgr_get_currpid();
-}
-
-/* sleep(ms) -- milliseconds. timer_wait() caps the value itself and ignores
-*  anything <= 0, so no separate range check is needed here. */
-static int sys_sleep(struct regs *r)
-{
-	sleep((int)r->ebx);
-	return 0;
-}
-
-/* putch(c) -- a single character. No pointer involved, so nothing to
-*  validate: every one of the 256 possible byte values is printable as far as
-*  the VGA text buffer is concerned. */
-static int sys_putch(struct regs *r)
-{
-	putch((unsigned char)(r->ebx & 0xFF));
-	return 1;
-}
-
-/* uptime() -- milliseconds since boot. */
-static int sys_uptime(struct regs *r)
-{
-	(void)r;
-	return timer_get_ticks();
-}
-
-/* getch() -- waits for a key and returns it. The one call here that blocks on
-*  something other than the clock.
-*
-*  Blocking inside a system call only works because vector 0x80 is a trap gate
-*  and not an interrupt gate; syscall_install() at the bottom of this file says
-*  why at length. An interrupt gate clears IF on entry, and a task waiting for
-*  a keystroke with interrupts masked would be waiting for an IRQ that can
-*  never be delivered -- by its own keyboard, and equally by the timer that
-*  would otherwise let anybody else run. The gate type is what makes this call
-*  possible at all, not a detail of it.
-*
-*  This used to be a hlt loop over getchn(), the non-blocking read, and it said
-*  in this comment that a wait queue in tasks.c would be the right next step.
-*  It is there now -- and the keyboard's end of it is not reachable from this
-*  file. kb.c blocks on the address of last_key, which is a file static and is
-*  in no header; system.h exports the driver's waiting read and nothing below
-*  it. So the wait is not rebuilt here out of a channel this file would have to
-*  invent, which is the one way to get a channel wrong that costs a task that
-*  never runs again: getch() IS the blocking read, it is declared in system.h,
-*  and calling it is how this call blocks.
-*
-*  What that changes is the cost of a shell sitting at its prompt. The old loop
-*  left the task TASK_STATE_RUNNING, so the scheduler kept electing it for a
-*  turn whose entire content was a read and a hlt, once per time slice for as
-*  long as nobody typed. getch() puts the task in TASK_STATE_BLOCKED and the
-*  scheduler passes it over until the keyboard handler wakes it.
-*
-*  Every case the old loop handled getch() handles too, and in the same shape:
-*  a caller with no task running, or one that arrived with interrupts off,
-*  falls back to exactly this hlt loop inside kb.c. It also keeps the property
-*  this call needs -- it returns only a key that is really there, never 0 --
-*  because its loop is over "last_key is empty" and it takes the key with
-*  interrupts still off.
-*
-*  Two tasks can be inside it at once, the console and a ring 3 program, and
-*  one key wakes both; the one that loses re-tests, finds nothing and blocks
-*  again. That is the same single key slot the two shared before, with the same
-*  consequence and no new one. */
-/* Ctrl+C never reaches a program as a key. It is the console's request to
-*  stop the program, and the shell, waiting for the program to end, is the
-*  one that acts on it (kb.c, "The console's own keyboard"): a program that
-*  happens to read the key would otherwise swallow it and could not be
-*  stopped while it waits for a line. So the key is noted for the shell and
-*  the read goes on as if it had not come. The Ctrl+R the console hands a
-*  reader when the screen comes back is the shell's business too.
-*
-*  Unless the program has turned ISIG off on the console descriptor (tty.c):
-*  then Ctrl+C is its own to read, through this call as through read(). */
-static int sys_getch(struct regs *r)
-{
-	unsigned char c;
-
-	(void)r;
-
-	for(;;)
-	{
-		c = getch();
-		if(c == CON_KEY_INTR && console_isig())
-		{
-			console_interrupt_note();
-			continue;
-		}
-		if(c == CON_KEY_REDRAW) continue;
-		return (int)c;
-	}
-}
-
-/* peekch() -- the key that is waiting, or 0 when none is.
-*
-*  kb.c has no non-blocking read in system.h, but it does have one in the file:
-*  getchn() is getch() without the wait, taking last_key and clearing it. So
-*  nothing had to be built here beyond the local declaration at the top -- the
-*  smallest thing that gives a non-blocking read, and it changes nothing in a
-*  file this round does not own.
-*
-*  The 0 that means "nothing" is the driver's own EOS, which is also why the
-*  keyboard tables map every key that has no character to 0: a modifier or a
-*  function key is indistinguishable from no key at all through this call. That
-*  is the existing behaviour of getch(), which loops past exactly those, and
-*  not something introduced here. */
-static int sys_peekch(struct regs *r)
-{
-	unsigned char c;
-
-	(void)r;
-
-	/* A Ctrl+C is the shell's, as in sys_getch() above. */
-	c = getchn();
-	if(c == CON_KEY_INTR && console_isig()) { console_interrupt_note(); return 0; }
-	return (int)c;
-}
-
-/* cls() -- clears the screen. No arguments, nothing to validate; scrn.c takes
-*  its own console lock and picks the text buffer or the framebuffer itself. */
-static int sys_cls(struct regs *r)
-{
-	(void)r;
-	cls();
-	return 0;
-}
-
-/* setcolor(foreground, background) -- the attribute everything printed from
-*  here on is drawn with.
-*
-*  Both arguments are range checked rather than masked. settextcolor() ands the
-*  foreground with 0x0F but shifts the background left by four unmasked, so an
-*  out of range background does not stay in its nibble; more to the point, a
-*  program that asks for colour 200 has made a mistake, and telling it so is
-*  more useful than quietly drawing something else. The cast to int is what
-*  makes the test bite: ebx holds an unsigned register value, and 0x80000000
-*  read as unsigned would pass a "> 15" test only by wrapping expectations, but
-*  read as int it is plainly negative. */
-static int sys_setcolor(struct regs *r)
-{
-	int foreground;
-	int background;
-
-	foreground = (int)r->ebx;
-	background = (int)r->ecx;
-
-	if(foreground < 0 || foreground > 15) return SYS_EINVAL;
-	if(background < 0 || background > 15) return SYS_EINVAL;
-
-	settextcolor((unsigned char)foreground, (unsigned char)background);
-	return 0;
-}
-
 /* Which ATA drive the mounted filesystem sits on.
 *
 *  fat.h exposes the type, the label and the sizes, but not the drive number it
@@ -1341,90 +1101,19 @@ static int sys_statfs(struct regs *r)
 	return 0;
 }
 
-/* spawn(path, args, prio) -- loads a program from disk and starts it as a task
-*  of its own. Returns the new pid; it does not wait for the program.
-*
-*  Both strings are copied onto this stack before exec.c sees them, for the
-*  reason copy_string_from_user() gives: exec_spawn_path() builds a second
-*  address space, and a ring 3 pointer is a statement about the caller's.
-*
-*  The priority is bounded at TASK_PRIORITY_HIGH rather than at
-*  TASK_PRIORITY_REALTIME. The scheduler hands out time slices in proportion to
-*  priority, so a realtime task obtained from ring 3 is a program that can
-*  starve the shell it was started from, and the ability to ask for one is not
-*  something a user program should get merely by passing a bigger number. It is
-*  refused rather than silently clamped: a clamp would report success for a
-*  request that was not granted. */
-static int sys_spawn(struct regs *r)
-{
-	char path[SYS_PATH_MAX];
-	char args[SYS_ARGS_MAX];
-	const char *argp;
-	uint32_t unused;
-	int prio;
-	int pid;
-
-	prio = (int)r->edx;
-
-	if(copy_string_from_user((uint32_t)r->ebx, path, SYS_PATH_MAX) < 0)
-		return SYS_EFAULT;
-
-	/* A null args pointer means "no command line" and is passed straight
-	*  through as one, so exec.c can tell it apart from an empty string. */
-	argp = 0;
-	if(r->ecx != 0)
-	{
-		if(copy_string_from_user((uint32_t)r->ecx, args, SYS_ARGS_MAX) < 0)
-			return SYS_EFAULT;
-		argp = args;
-	}
-
-	if(prio < TASK_PRIORITY_LOW || prio > TASK_PRIORITY_HIGH) return SYS_EINVAL;
-
-	if(!fat_mounted()) return SYS_ENOENT;
-
-	pid = exec_spawn_path(path, argp, prio);
-	if(pid < 0)
-	{
-		/* exec.c reports one negative value and puts the detail in
-		*  exec_last_error(), so the split is made by asking a second
-		*  question, on the error path only. A path that cannot be found at
-		*  all is SYS_ENOENT; a path that can is a program that failed to
-		*  load, and out of memory or out of task slots is what the header's
-		*  SYS_ENOMEM was written for. A malformed ELF ends up in the same
-		*  bucket, which is as fine a distinction as this file can make
-		*  without error codes in exec.h. */
-		if(fat_size(path, &unused) != 0) return SYS_ENOENT;
-		return SYS_ENOMEM;
-	}
-
-	/* The pid may be a reused slot, and a slot is reused after its previous
-	*  occupant was aborted -- which is the one way a task leaves without
-	*  passing through sys_exit(). Anything still recorded against this number
-	*  belongs to that dead task and must not be inherited by this one: the
-	*  screen, which is recorded by pid alone. The resolver needs nothing
-	*  here: dns.c keeps its owner's generation, so a slot given out again
-	*  does not read to it as the owner still alive. */
-	sysfb_release_task(pid);
-
-	/* exec_spawn_path() hands the task back SUSPENDED on purpose, so that the
-	*  shell can look at it -- or take it back down -- before it has executed
-	*  anything. A system call has nothing to look at and nobody to ask, and
-	*  the call is named spawn(): a caller that got a pid but no running task
-	*  would have no way to start one, because there is no SYS_START. So this
-	*  is the last step of the call rather than the caller's job. */
-	taskmgr_task_start(pid);
-
-	return pid;
-}
 
 
-/* Retired in v0.8, and gone from the table below: the legacy file calls --
-*  SYS_STAT, SYS_READ, SYS_READDIR and SYS_FCREATE .. SYS_TRUNCATE -- whose
-*  path-and-offset shape gave way to descriptors (sysfile.c and proc.c), and
-*  the legacy network handles -- SYS_RESOLVE .. SYS_CLOSE, SYS_NETOPT and
-*  SYS_NETSTATE -- which gave way to the BSD sockets of syssock.c. Their
-*  numbers answer SYS_ENOSYS and are never given to another call. */
+/* Retired in v0.8, and gone from the table below: every call numbered
+*  below 40 (syscall.h lists them). The file calls by path and the network
+*  handles gave way to descriptors and sockets (sysfile.c, proc.c,
+*  syssock.c); write, putch, getch and peekch to read() and write() on the
+*  console descriptor (fdcon.c, tty.c), while cls and setcolor have no
+*  successor; sleep, uptime and time to nanosleep() and clock_gettime()
+*  (sysproc.c); spawn to spawnv(). The ones POSIX has no word for -- exit,
+*  getpid, brk, getrandom, sysinfo, fsinfo, and the desktop's screen, input
+*  and console mirror -- live on under their v0.8 numbers, through the
+*  adapters at the table. The old numbers answer SYS_ENOSYS and are never
+*  given to another call. */
 
 
 /* The task manager's reaper calls this whenever a task has ended, so what a
@@ -1601,7 +1290,7 @@ static int sys_mapfb(struct regs *r)
 		*  page table the range needs. Everything done so far comes back --
 		*  sysfb_drop() walks the whole range and does not mind the pages that
 		*  never got mapped -- and the console is repainted, so a failed
-		*  SYS_MAPFB leaves the machine exactly as it found it. */
+		*  fb_map() leaves the machine exactly as it found it. */
 		sysfb_drop();
 		return SYS_ENOMEM;
 	}
@@ -1697,8 +1386,8 @@ static int sys_unmapfb(struct regs *r)
 *  sys_input_event uses int32_t and uint32_t. The widening is the conversion,
 *  and doing it through a local is what keeps a partially built structure out
 *  of user memory. The button masks cross unchanged -- MOUSE_BUTTON_LEFT is 1,
-*  RIGHT is 2, MIDDLE is 4, and user/include/syscall.h publishes the same three
-*  numbers, so there is nothing to translate. */
+*  RIGHT is 2, MIDDLE is 4, and abi.h's tos_input_event documents the same
+*  three bits, so there is nothing to translate. */
 static int sysinput_take_mouse(sys_input_event *ev)
 {
 	mouse_event m;
@@ -1720,10 +1409,10 @@ static int sysinput_take_mouse(sys_input_event *ev)
 
 /* The same for the keyboard. 1 if a key was waiting.
 *
-*  getchn() is the non-blocking read SYS_PEEKCH already uses, and 0 is the
-*  driver's own "nothing", which is also what every key that has no character
-*  maps to -- a modifier or a function key is indistinguishable from no key at
-*  all through this interface, exactly as it is through SYS_GETCH.
+*  getchn() is kb.c's non-blocking read, and 0 is the driver's own
+*  "nothing", which is also what every key that has no character maps to --
+*  a modifier or a function key is indistinguishable from no key at all
+*  through this interface, exactly as it is through getch().
 *
 *  Only type, time and key are filled in. The other fields belong to the mouse
 *  by the header's own comments, and a key event that carried a pointer
@@ -1806,11 +1495,12 @@ static int sysinput_take(sys_input_event *ev)
 *  the one that wakes the task and the other has to be sampled, and the choice
 *  is made by what the drivers publish. mouse.h has mouse_wait_channel(),
 *  woken from the interrupt for every packet. kb.c blocks on the address of
-*  last_key, which is in no header -- and sys_getch() above already says what
-*  this file does about that: it does not rebuild the wait out of a channel it
-*  would have to invent, because a channel that is wrong by one address is a
-*  task that never runs again. So the wait is on the mouse and the keyboard is
-*  read once per turn, at SYS_INPUT_POLL, which is what that constant is.
+*  last_key, which is a file static and in no header; system.h exports the
+*  driver's waiting read, getch(), and nothing below it. This file does not
+*  rebuild the wait out of a channel it would have to invent, because a
+*  channel that is wrong by one address is a task that never runs again. So
+*  the wait is on the mouse and the keyboard is read once per turn, at
+*  SYS_INPUT_POLL, which is what that constant is.
 *
 *  The consequence is worth stating plainly: a mouse packet wakes this call at
 *  once, a keystroke is noticed within 20 ms. If the keyboard ever exports its
@@ -1826,7 +1516,7 @@ static int sysinput_take(sys_input_event *ev)
 *  is something" but "I have it", which cannot then be stolen between the test
 *  and the return.
 *
-*  It is not tied to SYS_MAPFB while nobody holds the screen: a program that
+*  It is not tied to fb_map() while nobody holds the screen: a program that
 *  has not taken it may still want the pointer. Once somebody does, though,
 *  the pointer and the keys are that program's -- the desktop's -- and any
 *  other caller gets SYS_EBUSY. Since v0.8 the desktop hands them on itself,
@@ -1842,17 +1532,17 @@ static int sysinput_take(sys_input_event *ev)
 *  time had run out: the desktop's loop does its window work on every turn
 *  anyway (user/gui/clients.c), it only needs to be woken for it.
 *
-*  What it shares with SYS_GETCH is the one key slot in kb.c: the console's own
+*  What it shares with getch() is the one key slot in kb.c: the console's own
 *  getch() takes from it too, so whoever looks first wins. In practice the
 *  shell is in run_wait() while a program it started runs -- main.c says why it
 *  deliberately does not poll the keyboard there -- so a program has the
 *  keyboard to itself until the shell gives up waiting for it.
 *
-*  timeout_ms of 0 waits forever, which is task_wait()'s own convention and
-*  what user/include/syscall.h documents; a negative one is not a duration and is
-*  refused. Even a forever wait is chunked, so a task blocked here is blocked
-*  in the scheduler's sense -- "ps" shows Blocked, not a busy loop -- and comes
-*  back once every SYS_INPUT_POLL to look at the keyboard. */
+*  timeout_ms of 0 waits forever, which is task_wait()'s own convention; a
+*  negative one is not a duration and is refused. Even a forever wait is
+*  chunked, so a task blocked here is blocked in the scheduler's sense --
+*  "ps" shows Blocked, not a busy loop -- and comes back once every
+*  SYS_INPUT_POLL to look at the keyboard. */
 static int sys_input(struct regs *r)
 {
 	sys_input_event ev;
@@ -1933,48 +1623,14 @@ static int sys_input(struct regs *r)
 /* What a desktop shows in its corners                                 */
 /* ------------------------------------------------------------------ */
 
-/* time(out) -- the wall clock, in local time.
-*
-*  cmos_readtime() runs with interrupts off and may spin on the RTC's update
-*  flag for up to a couple of milliseconds, so this is not a call to make in a
-*  tight loop. A clock that shows minutes needs it once a second at most and
-*  can count the rest on SYS_UPTIME, which is what the desktop does. */
-static int sys_time(struct regs *r)
-{
-	sys_datetime t;
-	datetime now;
-	uint32_t out;
-
-	out = (uint32_t)r->ebx;
-
-	if(!user_range_ok(out, (uint32_t)sizeof(sys_datetime), 1)) return SYS_EFAULT;
-
-	now = cmos_readtime();
-
-	memset(&t, 0, sizeof(t));
-	t.year           = now.years;
-	t.month          = now.months;
-	t.day            = now.days;
-	t.hour           = now.hours;
-	t.minute         = now.minutes;
-	t.second         = now.seconds;
-	t.weekday        = now.weekday;
-	t.utc_offset_min = now.utc_offset_minutes;
-	if(now.is_dst)    t.flags |= SYS_TIME_DST;
-	if(now.plausible) t.flags |= SYS_TIME_PLAUSIBLE;
-
-	copy_to_user(out, &t, (uint32_t)sizeof(t));
-	return 0;
-}
-
 /* sysinfo(out, size) -- the counters the status bar and "mem" show.
 *
 *  The caller says how big its structure is and gets at most that much back,
 *  so the structure can grow at the end without breaking a program compiled
-*  against the shorter one -- see the note at SYS_SYSINFO. Fewer than the two
-*  header fields is refused, because a program that cannot even receive the
-*  size has no way to tell what it got. The return value is the number of
-*  bytes written.
+*  against the shorter one -- see the note on sysinfo() in syscall.h. Fewer
+*  than the two header fields is refused, because a program that cannot even
+*  receive the size has no way to tell what it got. The return value is the
+*  number of bytes written.
 *
 *  Network state is reported as what the stack actually knows and nothing it
 *  would have to guess: whether there is a card, whether the stack is up,
@@ -2190,13 +1846,13 @@ static int sys_brk(struct regs *r)
 /* The console for a Terminal window                                   */
 /* ------------------------------------------------------------------ */
 
-/* SYS_CONREAD and SYS_CONWRITE are the two ends of the console a terminal
+/* con_read() and con_write() are the two ends of the console a terminal
 *  emulator needs: what the console printed, as a stream of bytes, and keys
 *  to type into it. They exist for the desktop's Terminal window, which shows
 *  the shell while the desktop has the screen; scrn.c ("The console as a
 *  stream") and kb.c ("The console's own keyboard") explain the two halves.
 *
-*  SYS_CONREAD(pos, buf, len) copies what was printed from *pos on and moves
+*  con_read(pos, buf, len) copies what was printed from *pos on and moves
 *  *pos past it. The position is the reader's: the kernel keeps none, so any
 *  number of readers can follow the console, a reader that crashes leaves
 *  nothing behind, and one that starts at 0 gets the oldest bytes still
@@ -2204,7 +1860,7 @@ static int sys_brk(struct regs *r)
 *  byte, and the reader can tell, because *pos then moved by more than the
 *  count returned. Never waits: 0 means nothing new.
 *
-*  SYS_CONWRITE(keys, len) types keys into the console. Only the program that
+*  con_write(keys, len) types keys into the console. Only the program that
 *  has the screen may: it is the one the user is typing into, and while it
 *  has the screen the console's keyboard is the queue this fills. Any other
 *  program gets SYS_EBUSY -- typing commands into the shell behind the user's
@@ -2292,32 +1948,33 @@ static int sys_conwrite(struct regs *r)
 
 /* Indexed by call number. A table instead of a switch, so that an unknown
 *  number is a bounds check and a null test rather than a forgotten case --
-*  any gap up to SYSCALL_MAX is zero and answers with SYS_ENOSYS. The slots
+*  any gap up to SYSCALL_MAX is zero and answers with ENOSYS. The slots
 *  past the last call are exactly such a gap: a number ring 3 invents below
 *  SYSCALL_MAX finds a null entry, one at or above it fails the bounds check,
-*  and the null test is what keeps the next number added to syscall.h safe
+*  and the null test is what keeps the next number added to abi.h safe
 *  before it has a handler. */
 /* ------------------------------------------------------------------ */
 /* Carried-over calls under their v0.8 numbers                         */
 /* ------------------------------------------------------------------ */
 
-/* Eleven of the legacy calls have no POSIX counterpart and are still needed:
-*  exit, getpid, brk, getrandom, sysinfo and fsinfo, and the desktop's
-*  framebuffer, input and console mirror. A program built against the C
-*  library calls them under their numbers in the v0.8 blocks (abi.h:
-*  70..75, 102..106) and expects -TOS_Exxx on failure, like every other
-*  call from 40 up. The handlers stay the legacy ones, which a v0.7 program
-*  still reaches under the old numbers; the adapters below only translate
-*  the error codes. The structures are the legacy layouts with fixed-width
-*  names -- the asserts make sure they stay the same bytes. */
+/* Eleven calls from before v0.8 have no POSIX counterpart and are still
+*  needed: exit, getpid, brk, getrandom, sysinfo and fsinfo, and the
+*  desktop's framebuffer, input and console mirror. A program calls them
+*  under their numbers in the v0.8 blocks (abi.h: 70..75, 102..106) and
+*  expects -TOS_Exxx on failure, like every other call from 40 up. Their
+*  old numbers are retired with the rest below 40; the handlers above are
+*  the same code they always were, still written with the SYS_E* codes of
+*  syscall.h, and the adapters below translate those. The structures are
+*  the old layouts with fixed-width names -- the asserts make sure they
+*  stay the same bytes. */
 typedef char abi_fbinfo_same[sizeof(tos_fbinfo) == sizeof(sys_fbinfo) ? 1 : -1];
 typedef char abi_input_same[sizeof(tos_input_event) == sizeof(sys_input_event) ? 1 : -1];
 typedef char abi_fsinfo_same[sizeof(tos_fsinfo) == sizeof(sys_fsinfo) ? 1 : -1];
 typedef char abi_sysinfo_same[sizeof(tos_sysinfo) == sizeof(sys_sysinfo) ? 1 : -1];
 typedef char abi_random_same[TOS_RANDOM_MAX == SYS_RANDOM_MAX ? 1 : -1];
 
-/* A legacy result as a v0.8 one: the legacy codes are -1 .. -15, each with
-*  an errno of the same meaning; anything else passes through. */
+/* A handler's result as a v0.8 one: each SYS_E* code has an errno of the
+*  same meaning, and anything else passes through. */
 static int legacy_errno(int rc)
 {
 	switch(rc)
@@ -2325,18 +1982,10 @@ static int legacy_errno(int rc)
 	case SYS_ENOSYS:     return -TOS_ENOSYS;
 	case SYS_EFAULT:     return -TOS_EFAULT;
 	case SYS_ENOENT:     return -TOS_ENOENT;
-	case SYS_EIO:        return -TOS_EIO;
 	case SYS_EINVAL:     return -TOS_EINVAL;
 	case SYS_ENOMEM:     return -TOS_ENOMEM;
-	case SYS_ENETDOWN:   return -TOS_ENETDOWN;
-	case SYS_ETIMEDOUT:  return -TOS_ETIMEDOUT;
-	case SYS_ECONNRESET: return -TOS_ECONNRESET;
-	case SYS_EEXIST:     return -TOS_EEXIST;
-	case SYS_EROFS:      return -TOS_EROFS;
-	case SYS_ENOSPC:     return -TOS_ENOSPC;
 	case SYS_ENODEV:     return -TOS_ENODEV;
 	case SYS_EBUSY:      return -TOS_EBUSY;
-	case SYS_EAGAIN:     return -TOS_EAGAIN;
 	}
 	return rc;
 }
@@ -2355,7 +2004,15 @@ static int carry_brk(struct regs *r)
 	return rc;
 }
 
-static int carry_getpid(struct regs *r)    { return legacy_errno(sys_getpid(r)); }
+/* getpid() from a program always has a task to answer for; the -1 of a
+*  call with none, which only the kernel could make, still comes out as
+*  ENOSYS. */
+static int carry_getpid(struct regs *r)
+{
+	(void)r;
+	return legacy_errno(taskmgr_get_currpid());
+}
+
 static int carry_getrandom(struct regs *r) { return legacy_errno(sys_getrandom(r)); }
 static int carry_sysinfo(struct regs *r)   { return legacy_errno(sys_sysinfo_call(r)); }
 static int carry_fsinfo(struct regs *r)    { return legacy_errno(sys_statfs(r)); }
@@ -2366,40 +2023,17 @@ static int carry_con_read(struct regs *r)  { return legacy_errno(sys_conread(r))
 static int carry_con_write(struct regs *r) { return legacy_errno(sys_conwrite(r)); }
 
 /*
-*  From v0.8 on every entry names its number, because the table is no longer
-*  one run: the legacy calls 0..34, then the POSIX layer in blocks from 40
-*  (abi/tomatos/abi.h), with gaps between the blocks that stay null. The
-*  legacy run has gaps of its own now -- 11..13, 15..23, 31 and 32, the
-*  calls v0.8 retired (syscall.h) -- and they stay null for good, so a
-*  program from before v0.8 that still makes one is told SYS_ENOSYS rather
-*  than reaching whatever might otherwise have been put there. The
-*  handlers of the new blocks live in files of their own (sysimpl.h), and a
-*  part that is not written yet answers -TOS_ENOSYS from its own file, so
-*  the table does not change when it is. */
+*  Every entry names its number, because the table is not one run: the
+*  calls are in blocks from 40 (abi/tomatos/abi.h), with gaps between the
+*  blocks that stay null. Everything below 40 is the calls v0.8 retired
+*  (syscall.h), and it stays null for good, so a program from before v0.8
+*  that still makes one is told SYS_ENOSYS rather than reaching whatever
+*  might otherwise have been put there. The handlers live in files of
+*  their own (sysimpl.h), and a part that is not written yet answers
+*  -TOS_ENOSYS from its own file, so the table does not change when it
+*  is. */
 static syscall_fn syscall_table[SYSCALL_MAX] =
 {
-	[SYS_EXIT]      = sys_exit,
-	[SYS_WRITE]     = sys_write,
-	[SYS_GETPID]    = sys_getpid,
-	[SYS_SLEEP]     = sys_sleep,
-	[SYS_PUTCH]     = sys_putch,
-	[SYS_UPTIME]    = sys_uptime,
-	[SYS_GETCH]     = sys_getch,
-	[SYS_PEEKCH]    = sys_peekch,
-	[SYS_CLS]       = sys_cls,
-	[SYS_SETCOLOR]  = sys_setcolor,
-	[SYS_FSINFO]    = sys_statfs,
-	[SYS_SPAWN]     = sys_spawn,
-	[SYS_MAPFB]     = sys_mapfb,
-	[SYS_UNMAPFB]   = sys_unmapfb,
-	[SYS_INPUT]     = sys_input,
-	[SYS_TIME]      = sys_time,
-	[SYS_SYSINFO]   = sys_sysinfo_call,
-	[SYS_GETRANDOM] = sys_getrandom,
-	[SYS_BRK]       = sys_brk,
-	[SYS_CONREAD]   = sys_conread,
-	[SYS_CONWRITE]  = sys_conwrite,
-
 	/* files and descriptors: proc.c, sysfile.c, syspoll.c */
 	[TOS_SYS_OPEN]          = sys_file_open,
 	[TOS_SYS_CLOSE]         = sys_fd_close,
@@ -2483,8 +2117,10 @@ struct regs *syscall_handler(struct regs *r)
 
 	if(num >= (unsigned int)SYSCALL_MAX || syscall_table[num] == 0)
 	{
-		/* Two conventions, one per generation of calls: the legacy ones
-		*  answer their own -1, everything from 40 on newlib's errno. */
+		/* Two conventions, one per generation of calls: a number below
+		*  40 is a call retired in v0.8, and a program old enough to make
+		*  one reads -1 as its ENOSYS; everything from 40 on answers
+		*  newlib's errno. */
 		r->eax = num >= TOS_SYS_OPEN ? (unsigned int)-TOS_ENOSYS
 		                             : (unsigned int)SYS_ENOSYS;
 		return r;
@@ -2492,13 +2128,11 @@ struct regs *syscall_handler(struct regs *r)
 
 	result = syscall_table[num](r);
 
-	/* SYS_EXIT has elected another task by now (or has already written its
+	/* exit() has elected another task by now (or has already written its
 	*  own error into eax). Writing the result here would clobber the
 	*  incoming task's eax, so the one call that does not return to its
-	*  caller is also the one whose result is not delivered. It has two
-	*  numbers since v0.8 -- the legacy 0 and TOS_SYS_EXIT -- and both reach
-	*  the same handler, so both have to be recognised here. */
-	if(num == SYS_EXIT || num == TOS_SYS_EXIT)
+	*  caller is also the one whose result is not delivered. */
+	if(num == TOS_SYS_EXIT)
 		return syscall_switch_to != 0 ? syscall_switch_to : r;
 
 	r->eax = (unsigned int)result;
@@ -2524,7 +2158,7 @@ int syscall_fb_owner(void)
 *
 *  The low nibble makes it a *trap* gate (type 0xF), not an interrupt gate
 *  (type 0xE) as every other vector installs. An interrupt gate
-*  clears IF on entry, which would break SYS_SLEEP outright: timer_wait()
+*  clears IF on entry, which would break nanosleep() outright: timer_wait()
 *  waits for timer_ticks to advance, but the timer IRQ that advances it can
 *  never be delivered while interrupts are masked, and ring 3 cannot sti
 *  itself. A trap gate leaves IF as the caller had it, so a system call is

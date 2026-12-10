@@ -23,7 +23,7 @@ HOW THE OUTPUT IS READ BACK
 Through COM1. src/video/scrn.c mirrors every character that reaches putch()
 onto the serial port, so "-serial file:..." hands us the whole boot as plain
 text -- and putch() is the single funnel that printf(), puts(), the keyboard
-echo and the SYS_WRITE syscall all pass through, so the log is the screen.
+echo and a program's write() all pass through, so the log is the screen.
 
 Reading the VGA text buffer at 0xB8000 through the monitor instead would not
 work for this image and it is worth writing down why, because it is the
@@ -185,7 +185,7 @@ PANIC_MARKERS = ("The kernel made a boo-boo", "CPU HALT")
 # which resolves them as /BIN/NAME.ELF on the mounted volume. That is the path
 # a person actually uses, and it drags the whole stack behind it: read the
 # directory, read the file, parse an ET_EXEC, build an address space, map the
-# segments, start a ring 3 task, and carry its output back through SYS_WRITE.
+# segments, start a ring 3 task, and carry its output back through write().
 #
 # "ls" is the one that would notice a volume that mounted but cannot be read:
 # it walks a directory and prints what is in it. "hello" is the more decisive
@@ -263,7 +263,7 @@ TERMINAL_COMMANDS = [
 #                 the page back together -- the LAST line is the needle.
 #   -k https      the TLS handshake through BearSSL: the program's heap
 #                 (the connection is malloc()ed), its 64 KiB stack, SSE2,
-#                 SYS_GETRANDOM, the non-waiting network calls. The
+#                 getrandom(), the non-waiting network calls. The
 #                 certificate is a throwaway one made with openssl below,
 #                 hence -k.
 #   https         the same without -k must be REFUSED, and for the right
@@ -1159,8 +1159,8 @@ def main():
         # The desktop again, this time with its Terminal open in front
         # ("gui -t"), and the same shell driven through it: every key below
         # goes to the desktop, which hands it to the console with
-        # SYS_CONWRITE, and every line asserted on is the shell's own output
-        # on COM1 -- the same bytes the window reads with SYS_CONREAD. The
+        # con_write(), and every line asserted on is the shell's own output
+        # on COM1 -- the same bytes the window reads with con_read(). The
         # screenshot is the evidence that the window shows them.
         mark = len(text)
         monitor.type_line("gui -t")

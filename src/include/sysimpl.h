@@ -1,9 +1,10 @@
 /* TomatOS - the handlers of the v0.8 system calls
 *  Desc: One prototype per call numbered 40 and above, for syscall.c's table.
 *
-*  syscall.c holds the table and the legacy handlers; the new calls live in
-*  files of their own, one per part of the system, so that the people
-*  building those parts do not all edit one four-thousand-line file:
+*  syscall.c holds the table and the calls carried over from before v0.8;
+*  the new calls live in files of their own, one per part of the system, so
+*  that the people building those parts do not all edit one
+*  four-thousand-line file:
 *
 *    proc.c      the descriptor calls every kind shares
 *    sysfile.c   paths: open, stat, mkdir, rmdir, unlink, rename, chdir
