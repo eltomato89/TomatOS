@@ -1300,6 +1300,13 @@ static int win_resize(kwin *w, uint32_t uarg)
 	kmap_undo(&om, how);
 	kbuf_put(ob);
 
+	/* Asked again, as sys_win_create() does after its mapping: this call
+	*  just took the old buffer out of the caller's space, and a program
+	*  that kept its tos_win_info inside that buffer would have the copy
+	*  below write through a page that is no longer there -- a page fault
+	*  in ring 0. The resize stands; only the answer cannot be given. */
+	if (!user_range_ok(uarg, sizeof(info), 1)) return -TOS_EFAULT;
+
 	info_fill(&info, &m, id);
 	copy_to_user(uarg, &info, sizeof(info));
 	return 0;
