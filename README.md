@@ -498,9 +498,10 @@ USER_DISK_PROGS += greet
 Then `make bootdisk` — or `make run`, which builds the disk it attaches — puts
 it on the volume as `/BIN/GREET.ELF`, and `greet you` at the prompt prints the
 local time, because every program's environment carries the `TZ` rule the
-kernel's clock follows. The name has to fit into eight characters: the shell
-turns a typed word into an 8.3 path in `/BIN`. A command that should also work
-on a machine that cannot read its own disk goes into `USER_PROGS` in the
+kernel's clock follows. The name may be longer than eight characters: the
+shell finds `/BIN/<name>.ELF` by its long name as well, in any case. A
+command that should also work on a machine that cannot read its own disk
+goes into `USER_PROGS` in the
 Makefile instead, which makes it a boot module as well and costs it a share of
 the 2 MiB module area. A program that draws or speaks HTTPS names the library
 it needs in `USER_LIBS_<name>`, as `mk/gfx.mk` does for the desktop and

@@ -36,9 +36,12 @@ other type `EINVAL`. A socket call on a descriptor that is not a socket is
 
 There are at most eight TCP connections in the whole system
 (`TCP_MAX_CONNS` in `src/include/tcp.h`), shared by every program. A
-`connect()` that finds none free fails with `ENOBUFS`. A
-connection that is closing (`TIME_WAIT`) does not block a new one: its slot
-is taken over when needed.
+`connect()` that finds none free fails with `ENOBUFS`. A connection
+belongs to its socket until the socket is closed, finished or not: after
+`shutdown()` and the peer's FIN it still holds whatever the program has not
+read, and only `close()` gives the slot back. A connection that is closing
+after its socket was closed (`TIME_WAIT`, or waiting for the peer's FIN)
+does not block a new one: its slot is taken over when needed.
 
 ## Connecting
 
