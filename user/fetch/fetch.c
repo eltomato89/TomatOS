@@ -616,8 +616,9 @@ static void on_head_done(void *user)
 	{
 		out_flush();
 		printf("fetch: the reply does not begin with \"HTTP/\", so it is not\n");
-		printf("       an HTTP response and nothing is stripped from it --\n");
-		printf("       what follows is every byte that arrived.\n");
+		printf("       an HTTP response, and what follows is the reply as it\n");
+		printf("       arrived -- only blank lines before its first line and\n");
+		printf("       that line's carriage returns are gone.\n");
 
 		/* -o writes a page, and this is not one. Nothing is created; the
 		*  bytes go to the screen, where they can at least be looked at. */
@@ -875,6 +876,7 @@ static void report_status(void)
 {
 	const http_parser *p = &req.parser;
 	const char *why;
+	const char *s;
 	int status = p->status;
 
 	if(status < 0)
@@ -904,8 +906,13 @@ static void report_status(void)
 			return;
 		}
 
+		/* Filtered like every other string the server chose: this one
+		*  reaches the screen here rather than through show_line(). */
 		printf("fetch: %d is a redirect. The page is at\n", status);
-		printf("         %s\n", p->location);
+		printf("         ");
+		for(s = p->location; *s != '\0'; s++)
+			printf("%c", (*s >= 0x20 && *s < 0x7F) ? *s : '?');
+		printf("\n");
 
 		if(hops >= FETCH_HOPS)
 		{
@@ -919,6 +926,8 @@ static void report_status(void)
 		*  is one it cannot fetch (ftp://, a user name, IPv6). */
 		why = http_strerror(http_url_join(&next_url, &req.url, p->location));
 		if(why != 0) printf("       which fetch cannot follow: %s.\n", why);
+		else         printf("       fetch follows 301, 302, 303, 307 and 308 by\n"
+		                    "       itself; this one is left to the reader.\n");
 		return;
 	}
 
@@ -1145,6 +1154,16 @@ static int run_request(int started)
 
 		if(req.phase != phase && req.phase != HTTP_FAILED)
 			phase_done(phase, started);
+
+		/* A redirect we take was decided at the end of its head, and its
+		*  body is of no use to anyone: the hop ends there, rather than
+		*  waiting for a body that may be long, broken, or -- from a server
+		*  that ignores Connection: close -- never end. */
+		if(following)
+		{
+			http_stop(&req);
+			return 0;
+		}
 
 		/* The disk gave up: the volume filled, a write failed, or the file
 		*  could not be created at all. All three have already printed what

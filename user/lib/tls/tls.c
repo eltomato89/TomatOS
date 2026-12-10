@@ -93,6 +93,8 @@ struct tls_conn
 	int                     eof;     /* the TCP stream has ended           */
 	int                     ready;   /* the handshake has completed        */
 	int                     error;   /* sticky: once failed, always failed */
+	int                     closed;  /* ended properly; nothing more moves  */
+	unsigned long           raw_in;  /* bytes taken from the TCP stream     */
 
 	/* Both directions' record buffers. Full-duplex, so a request can go out
 	*  while a record is half in; BearSSL's own figure for that is
@@ -314,12 +316,31 @@ static int is_address(const char *s)
 	return dots == 3;
 }
 
+/* The connection holds the engine's keys once the generator is seeded, so it
+*  is wiped on the way out, as tls_close() does. */
+static void drop(tls_conn *t)
+{
+	memset(t, 0, sizeof(*t));
+	free(t);
+}
+
 tls_conn *tls_open(int sock, const char *host, unsigned flags, int *err)
 {
 	unsigned char seed[32];
 	const char *sni;
 	tls_conn *t;
 	int rc;
+
+	/* BearSSL reads an empty name as "do not check the name at all", so an
+	*  empty host would quietly accept a certificate for ANY name a trusted
+	*  authority signed. Only TLS_INSECURE, which checks nothing anyway, may
+	*  come without one. */
+	if(host == 0) host = "";
+	if(host[0] == '\0' && !(flags & TLS_INSECURE))
+	{
+		*err = TLS_ERROR(BR_ERR_BAD_PARAM);
+		return 0;
+	}
 
 	t = (tls_conn *)malloc(sizeof(*t));
 	if(t == 0)
@@ -342,7 +363,7 @@ tls_conn *tls_open(int sock, const char *host, unsigned flags, int *err)
 	rc = sys_getrandom(seed, (int)sizeof(seed));
 	if(rc != (int)sizeof(seed))
 	{
-		free(t);
+		drop(t);
 		*err = TLS_ERROR(BR_ERR_NO_RANDOM);
 		return 0;
 	}
@@ -351,12 +372,12 @@ tls_conn *tls_open(int sock, const char *host, unsigned flags, int *err)
 	memset(seed, 0, sizeof(seed));
 
 	sni = host;
-	if((flags & TLS_INSECURE) && is_address(host)) sni = 0;
+	if((flags & TLS_INSECURE) && (host[0] == '\0' || is_address(host))) sni = 0;
 
 	if(!br_ssl_client_reset(&t->sc, sni, 0))
 	{
 		*err = TLS_ERROR(br_ssl_engine_last_error(&t->sc.eng));
-		free(t);
+		drop(t);
 		return 0;
 	}
 
@@ -378,9 +399,16 @@ static int engine_closed(tls_conn *t)
 	return t->error;
 }
 
+/* How much one pump() takes from the network before it hands control back,
+*  even if more is there. Records the engine swallows itself -- warning
+*  alerts, which BearSSL skips -- never come out as data, and without a bound
+*  a server that keeps sending them would keep the caller in here, away from
+*  its key checks and its timers. 64 KiB is four full records. */
+#define PUMP_BUDGET  (64UL * 1024UL)
+
 /* Moves records between the engine and the socket until neither side can
-*  take or give anything more right now. Returns 0, or a negative error
-*  (which is then also t->error).
+*  take or give anything more right now, or PUMP_BUDGET bytes came in.
+*  Returns 0, or a negative error (which is then also t->error).
 *
 *  sys_send() and sys_recv() move at most 4 KiB a call, and a record is up to
 *  16 KiB, so a record takes several turns of the loop; that is what the loop
@@ -388,6 +416,7 @@ static int engine_closed(tls_conn *t)
 static int pump(tls_conn *t)
 {
 	br_ssl_engine_context *eng = &t->sc.eng;
+	unsigned long got = 0;
 	unsigned char *buf;
 	unsigned state;
 	size_t len;
@@ -395,6 +424,7 @@ static int pump(tls_conn *t)
 	int n;
 
 	if(t->error != 0) return t->error;
+	if(t->closed) return 0;
 
 	do
 	{
@@ -416,6 +446,18 @@ static int pump(tls_conn *t)
 			}
 			else if(n < 0 && n != SYS_EAGAIN)
 			{
+				/* The server's close_notify is in, and this is our answer
+				*  to it. RFC 5246 lets a server close without waiting for
+				*  that answer, and one that resets instead has still ended
+				*  the stream properly: everything it sent was read. So
+				*  this is the end, not a failure -- BearSSL's own
+				*  ssl_io.c decides the same. */
+				if(eng->shutdown_recv)
+				{
+					t->closed = 1;
+					return 0;
+				}
+
 				t->error = n;
 				return n;
 			}
@@ -429,6 +471,8 @@ static int pump(tls_conn *t)
 			if(n > 0)
 			{
 				br_ssl_engine_recvrec_ack(eng, (size_t)n);
+				t->raw_in += (unsigned long)n;
+				got += (unsigned long)n;
 				moved = 1;
 			}
 			else if(n == 0)
@@ -444,9 +488,21 @@ static int pump(tls_conn *t)
 				return n;
 			}
 		}
-	} while(moved);
+	} while(moved && got < PUMP_BUDGET);
 
 	return 0;
+}
+
+/* The engine closed before the handshake completed. A close_notify there --
+*  which, before the keys exist, anyone on the way can forge -- is a clean
+*  close as far as BearSSL is concerned, but no conversation took place: a
+*  caller waiting for the handshake must hear that it is over. */
+static int closed_early(tls_conn *t)
+{
+	int rc = engine_closed(t);
+
+	if(rc == 0 && !t->ready) t->error = rc = TLS_ERROR(BR_ERR_IO);
+	return rc;
 }
 
 int tls_handshake(tls_conn *t)
@@ -460,6 +516,8 @@ int tls_handshake(tls_conn *t)
 	state = br_ssl_engine_current_state(&t->sc.eng);
 	if(state & (BR_SSL_SENDAPP | BR_SSL_RECVAPP)) t->ready = 1;
 	if(t->ready) return 0;
+
+	if((state & BR_SSL_CLOSED) || t->closed) return closed_early(t);
 
 	/* The server hung up in the middle. BearSSL has not failed -- it is
 	*  still waiting for the next handshake message -- so the end of the
@@ -482,7 +540,8 @@ int tls_read(tls_conn *t, void *buf, unsigned long len)
 	size_t have;
 	int rc;
 
-	if(len == 0) return 0;
+	/* 0 is the end of the stream; a read of nothing must not look like it. */
+	if(len == 0) return TLS_ERROR(BR_ERR_BAD_PARAM);
 
 	rc = pump(t);
 	if(rc != 0) return rc;
@@ -502,11 +561,7 @@ int tls_read(tls_conn *t, void *buf, unsigned long len)
 		return (int)have;
 	}
 
-	if(state & BR_SSL_CLOSED)
-	{
-		rc = engine_closed(t);
-		return rc != 0 ? rc : 0;
-	}
+	if((state & BR_SSL_CLOSED) || t->closed) return closed_early(t);
 
 	/* No more records can come. During the handshake that is a cut
 	*  conversation; after it, the end of the stream. */
@@ -540,7 +595,7 @@ int tls_write(tls_conn *t, const void *buf, unsigned long len)
 
 	/* Closed, cleanly or not: either way nothing more can be sent, and a
 	*  clean close is still an error for a caller who wanted to write. */
-	if(state & BR_SSL_CLOSED)
+	if((state & BR_SSL_CLOSED) || t->closed)
 	{
 		rc = engine_closed(t);
 		return rc != 0 ? rc : TLS_ERROR(BR_ERR_IO);
@@ -569,18 +624,40 @@ void tls_close(tls_conn *t)
 
 	/* close_notify, if it can go out right now. Nobody waits for it: the
 	*  data that mattered has been read, and a server that misses the
-	*  goodbye sees the TCP close a moment later. */
-	if(t->error == 0)
+	*  goodbye sees the TCP close a moment later.
+	*
+	*  Sending only, never pump(): once closing, BearSSL reads and discards
+	*  every record until the server's own close_notify, so receiving here
+	*  would pull the rest of a large page down the wire to throw it away --
+	*  exactly what stopping a fetch with a key is meant to avoid. The loop
+	*  ends when the alert is out, or the socket takes no more. */
+	if(t->error == 0 && !t->closed)
 	{
-		br_ssl_engine_close(&t->sc.eng);
-		(void)pump(t);
+		br_ssl_engine_context *eng = &t->sc.eng;
+		unsigned char *buf;
+		size_t len;
+		int n;
+
+		br_ssl_engine_close(eng);
+
+		while(br_ssl_engine_current_state(eng) & BR_SSL_SENDREC)
+		{
+			buf = br_ssl_engine_sendrec_buf(eng, &len);
+			n = sys_send(t->sock, buf, (unsigned long)len);
+			if(n <= 0) break;
+			br_ssl_engine_sendrec_ack(eng, (size_t)n);
+		}
 	}
 
 	sys_close(t->sock);
 
 	/* The record buffers held keys and plaintext. */
-	memset(t, 0, sizeof(*t));
-	free(t);
+	drop(t);
+}
+
+unsigned long tls_received(tls_conn *t)
+{
+	return t->raw_in;
 }
 
 /* ------------------------------------------------------------------ */
@@ -589,14 +666,13 @@ void tls_close(tls_conn *t)
 
 void tls_describe(tls_conn *t, char *buf, size_t len)
 {
-	br_ssl_session_parameters sp;
 	const char *kx;
 	const char *cipher;
 	const char *curve;
 
-	br_ssl_engine_get_session_parameters(&t->sc.eng, &sp);
-
-	switch(sp.cipher_suite)
+	/* Only the suite, read in place: the whole parameter block would bring
+	*  the master secret along onto the stack. */
+	switch(t->sc.eng.session.cipher_suite)
 	{
 	case BR_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256:
 		kx = "ECDHE-ECDSA"; cipher = "ChaCha20-Poly1305"; break;
@@ -741,6 +817,8 @@ const char *tls_strerror(int err)
 		       "changed on the way";
 	case BR_ERR_IO:
 		return "the connection ended in the middle of the conversation";
+	case BR_ERR_BAD_PARAM:
+		return "there is no host name to check the certificate against";
 	default:
 		break;
 	}

@@ -52,16 +52,18 @@ extern const size_t tls_trust_anchors_count;
 
 /* Starts a client handshake on an open TCP handle. host is the name the
 *  certificate must be issued for, and is sent to the server (SNI) so it can
-*  pick the right one. Returns the connection, or 0 with *err set. The
-*  connection owns the handle from here on: tls_close() closes both. */
+*  pick the right one; it may not be empty unless TLS_INSECURE is set.
+*  Returns the connection, or 0 with *err set. The connection owns the
+*  handle from here on: tls_close() closes both. */
 tls_conn *tls_open(int sock, const char *host, unsigned flags, int *err);
 
 /* Moves the handshake along. 0 once it is complete and the certificate was
 *  accepted, TLS_AGAIN while it is still going, or a negative error. */
 int tls_handshake(tls_conn *t);
 
-/* Decrypted bytes into buf. Returns how many (at most len), 0 at the end of
-*  the stream, TLS_AGAIN when nothing is there yet, or a negative error. The
+/* Decrypted bytes into buf. Returns how many (at most len, which must not be
+*  0), 0 at the end of the stream, TLS_AGAIN when nothing is there yet, or a
+*  negative error. The
 *  end of the stream is the server's close_notify or the TCP connection
 *  ending -- many servers skip the former, and HTTP's own framing is what says
 *  whether a body is complete. */
@@ -75,6 +77,12 @@ int tls_write(tls_conn *t, const void *buf, unsigned long len);
 /* Says goodbye if it can do so without waiting, closes the TCP handle and
 *  frees everything. t may be 0. */
 void tls_close(tls_conn *t);
+
+/* Bytes taken from the TCP stream so far, handshake and record headers
+*  included. A record of 16 KiB arrives in pieces and yields nothing to
+*  tls_read() until it is whole; this count is what shows it is coming, for a
+*  caller that times out a connection on which nothing moves. */
+unsigned long tls_received(tls_conn *t);
 
 /* What was agreed, for a person: "TLS 1.2, ECDHE-RSA, AES-128-GCM, X25519".
 *  Meaningful once tls_handshake() returned 0. */

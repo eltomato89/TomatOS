@@ -308,8 +308,9 @@ int http_url_join(http_url *out, const http_url *base, const char *ref)
 	/* "//host/path": the page's scheme, everything else new. */
 	if(ref[0] == '/' && ref[1] == '/')
 	{
-		snprintf(scheme_ref, sizeof(scheme_ref), "%s:%s",
-		         base->https ? "https" : "http", ref);
+		rc = snprintf(scheme_ref, sizeof(scheme_ref), "%s:%s",
+		              base->https ? "https" : "http", ref);
+		if(rc < 0 || (size_t)rc >= sizeof(scheme_ref)) return HTTP_E_TOO_LONG;
 		return http_url_parse(out, scheme_ref);
 	}
 
@@ -604,6 +605,12 @@ static int line_done(http_parser *p)
 			return 0;
 		}
 
+		/* Blanks after a value are not part of it (RFC 9110, 5.5): a
+		*  "Location: /next " goes to /next, not to /next%20. Trimmed
+		*  only after the test above, so a line of blanks stays a line. */
+		while(held > 0 && (p->line[held - 1] == ' ' || p->line[held - 1] == '\t'))
+			p->line[--held] = '\0';
+
 		if(p->sink != 0 && p->sink->header != 0) p->sink->header(p->user, p->line, cut);
 		return header_seen(p, p->line, cut);
 
@@ -716,6 +723,12 @@ int http_parser_end(http_parser *p)
 
 	case PS_HEADER:
 		return HTTP_E_HEAD_CUT;
+
+	/* The last chunk was in: every byte of the body arrived, and only the
+	*  blank line that ends the trailer is missing. */
+	case PS_TRAILER:
+		p->state = PS_DONE;
+		return HTTP_DONE;
 
 	default:
 		return HTTP_E_BODY_CUT;
@@ -889,11 +902,20 @@ static int step_connect(http_request *r)
 	return 1;
 }
 
+/* Bytes moving under TLS count as progress for the idle timeout even when
+*  nothing comes out yet: a slow handshake, or a 16 KiB record arriving at a
+*  trickle, is a connection that is alive. */
+static int tls_moved(http_request *r, unsigned long before)
+{
+	return tls_received(r->tls) != before;
+}
+
 static int step_handshake(http_request *r)
 {
+	unsigned long before = tls_received(r->tls);
 	int rc = tls_handshake(r->tls);
 
-	if(rc == TLS_AGAIN) return 0;
+	if(rc == TLS_AGAIN) return tls_moved(r, before);
 	if(rc != 0) return fail(r, rc);
 
 	r->phase = HTTP_SENDING;
@@ -920,11 +942,17 @@ static int step_send(http_request *r)
 
 static int step_receive(http_request *r)
 {
+	unsigned long before = 0;
 	int n;
 	int rc;
 
-	if(r->tls != 0) n = tls_read(r->tls, r->buf, sizeof(r->buf));
-	else            n = sys_recv(r->sock, r->buf, sizeof(r->buf));
+	if(r->tls != 0)
+	{
+		before = tls_received(r->tls);
+		n = tls_read(r->tls, r->buf, sizeof(r->buf));
+		if(n == TLS_AGAIN) return tls_moved(r, before);
+	}
+	else n = sys_recv(r->sock, r->buf, sizeof(r->buf));
 
 	if(n == SYS_EAGAIN) return 0;
 	if(n < 0) return fail(r, n);
