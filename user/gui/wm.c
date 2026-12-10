@@ -391,10 +391,22 @@ void wm_close(int a)
 	if(IS_CLIENT(a))
 		placed[a] = 0;
 	z_remove(a);
+
+	/* Everything that remembers the window by its slot lets go of it now:
+	*  a program's slot is given to a waiting window at once
+	*  (admit_waiting() in clients.c), often at the same place on the
+	*  screen, and a traffic light held down on the old window would
+	*  otherwise be released on the new one -- a CLOSE_REQ its program
+	*  never asked for. */
 	if(drag_app == a)
 		drag_app = -1;
 	if(body_app == a)
 		body_app = -1;
+	if(btn_app == a)
+	{
+		btn_app = -1;
+		btn_which = -1;
+	}
 	if(hover_app == a)
 		hover_app = -1;
 	wm_damage(wm_focused());
