@@ -270,6 +270,14 @@ static uint8_t task_nokill[MAX_TASKS];
 static uint8_t task_kill_pending[MAX_TASKS];
 static int     task_kill_errno[MAX_TASKS];
 
+/* A slot find_free_slot() has handed to a spawn that has not occupied it
+*  yet -- see there. Set and cleared with interrupts off; occupy_slot()
+*  clears it in the step that makes the slot live, a spawn that fails
+*  clears it with slot_unreserve(). The slot's state stays what it was,
+*  dead, in between, so the reaper still takes back what the previous
+*  occupant left. */
+static uint8_t task_reserved[MAX_TASKS];
+
 /* The earliest armed deadline, or 0 when none is armed. This is what keeps the
 *  timeout check off the per-tick bill: schedule() tests one integer, and only
 *  when that test says a deadline is actually due does anything walk the table.
@@ -1547,12 +1555,14 @@ void mt_install()
 //Picks the slot a new task goes into: a never used one first, and only when
 //none is left the slot of a task that has been aborted. Returns -1 when even
 //that fails. Split out because a ring 0 and a ring 3 task pick their slot by
-//exactly the same rules.
-static int find_free_slot()
+//exactly the same rules. Interrupts off; a slot another spawn has reserved
+//is as good as taken (see find_free_slot()).
+static int find_free_slot_locked()
 {
 	int i;
 	for(i=0; i <= MAX_TASKS-1; i++)
 	{
+		if(task_reserved[i]) continue;
 		if(tasks[i].state == TASK_STATE_NULL) return i;
 	}
 
@@ -1569,11 +1579,46 @@ static int find_free_slot()
 	//endings are, and they are named here one by one for that reason.
 	for(i=0; i <= MAX_TASKS-1; i++)
 	{
+		if(task_reserved[i]) continue;
 		if(tasks[i].state == TASK_STATE_ABORTED) return i;
 		if(tasks[i].state == TASK_STATE_EXITED) return i;
 	}
 
 	return -1;
+}
+
+//find_free_slot_locked(), and THE SLOT IS RESERVED in the same step, with
+//interrupts off. A dead slot is not ready for its next task yet:
+//proc_slot_recycled() first releases what the previous program held, and
+//that can sleep -- a file's release waits for the FAT lock. Unreserved, a
+//second spawn in that sleep would pick the same slot, build its task in it
+//and start it, and the first would then go on to release that task's
+//address space and kernel stack as the old occupant's. A reserved slot is
+//skipped by every other search until occupy_slot() makes it live or the
+//spawn gives it back (slot_unreserve()). The spawn holds a
+//task_nokill_begin() stretch around the reservation, so that a kill cannot
+//leave a slot reserved for ever either.
+static int find_free_slot()
+{
+	unsigned long flags;
+	int i;
+
+	__asm__ __volatile__ ("pushfl; popl %0; cli" : "=r" (flags) : : "memory");
+	i = find_free_slot_locked();
+	if(i >= 0) task_reserved[i] = 1;
+	__asm__ __volatile__ ("pushl %0; popfl" : : "r" (flags) : "memory", "cc");
+
+	return i;
+}
+
+/* A reservation given back by a spawn that failed before occupy_slot(). */
+static void slot_unreserve(int slot)
+{
+	unsigned long flags;
+
+	__asm__ __volatile__ ("pushfl; popl %0; cli" : "=r" (flags) : : "memory");
+	task_reserved[slot] = 0;
+	__asm__ __volatile__ ("pushl %0; popfl" : : "r" (flags) : "memory", "cc");
 }
 
 /* A new occupant starts with the clean FPU state, not with the registers
@@ -1664,9 +1709,12 @@ static void occupy_slot(int slot, const char *name, int prio, addrspace_t space)
 	task_nokill[slot] = 0;
 	task_kill_pending[slot] = 0;
 
+	/* The reservation ends where the slot becomes live: a SUSPENDED slot is
+	*  one no search picks anyway. */
 	__asm__ __volatile__ ("pushfl; popl %0; cli" : "=r" (flags) : : "memory");
 	task_space[slot] = space;
 	tasks[slot].state = TASK_STATE_SUSPENDED;
+	task_reserved[slot] = 0;
 	__asm__ __volatile__ ("pushl %0; popfl" : : "r" (flags) : "memory", "cc");
 
 	/* THE REST OF THE SLOT, which used to be left as the previous occupant
@@ -1718,10 +1766,16 @@ int taskmgr_add_task( void* tfunct, const char *name, int prio)
 	reap_pending_space();
 	reap_pending_kstack();
 
+	//From the reservation to the slot being live or given back: a kill
+	//arriving in the sleep proc_slot_recycled() may take would otherwise
+	//leave the slot reserved for good. See find_free_slot().
+	task_nokill_begin();
+
 	i = find_free_slot();
 
 	if(i < 0)
 	{
+		task_nokill_end();
 		printf("ERR: Task could not be started, no available pid left!\n");
 		return -1;
 	}
@@ -1749,10 +1803,13 @@ int taskmgr_add_task( void* tfunct, const char *name, int prio)
 	//find_free_slot() accepted, TASK_STATE_NULL or TASK_STATE_ABORTED, and
 	//task_states[i] was cleared above - so returning here leaves the slot
 	//exactly as free as it was found. There is no half built task to undo,
-	//and the next attempt will pick the very same slot.
+	//and the next attempt will pick the very same slot once the reservation
+	//is given back.
 	kstack = kernel_stack_create();
 	if(kstack == 0)
 	{
+		slot_unreserve(i);
+		task_nokill_end();
 		printf("ERR: Task '%s' could not be started, no memory for its kernel stack!\n", name);
 		return -1;
 	}
@@ -1765,6 +1822,8 @@ int taskmgr_add_task( void* tfunct, const char *name, int prio)
 	//the order costs nothing and leaves no window to reason about.
 	task_kstacks[i] = kstack;
 	task_states[i] = init_task(kstack, tfunct);
+
+	task_nokill_end();
 
 	//printf("Task '%s' started with PID %i\n", name, i);
 	return i;
@@ -1792,9 +1851,13 @@ int taskmgr_add_user_task( void* tfunct, const char *name, int prio)
 	reap_pending_space();
 	reap_pending_kstack();
 
+	//The reservation's stretch, as in taskmgr_add_task().
+	task_nokill_begin();
+
 	i = find_free_slot();
 	if(i < 0)
 	{
+		task_nokill_end();
 		printf("ERR: Task could not be started, no available pid left!\n");
 		return -1;
 	}
@@ -1810,6 +1873,8 @@ int taskmgr_add_user_task( void* tfunct, const char *name, int prio)
 	space = vmm_create_space();
 	if(space == 0)
 	{
+		slot_unreserve(i);
+		task_nokill_end();
 		printf("ERR: Task '%s' could not be started, no memory for its address space!\n", name);
 		return -1;
 	}
@@ -1821,6 +1886,8 @@ int taskmgr_add_user_task( void* tfunct, const char *name, int prio)
 	if(user_esp == 0)
 	{
 		vmm_destroy_space(space);
+		slot_unreserve(i);
+		task_nokill_end();
 		printf("ERR: Task '%s' could not be started, no memory for its user stack!\n", name);
 		return -1;
 	}
@@ -1835,6 +1902,8 @@ int taskmgr_add_user_task( void* tfunct, const char *name, int prio)
 	if(kstack == 0)
 	{
 		vmm_destroy_space(space);
+		slot_unreserve(i);
+		task_nokill_end();
 		printf("ERR: Task '%s' could not be started, no memory for its kernel stack!\n", name);
 		return -1;
 	}
@@ -1846,6 +1915,8 @@ int taskmgr_add_user_task( void* tfunct, const char *name, int prio)
 	occupy_slot(i, name, prio, space);
 
 	task_states[i] = init_user_task(kstack, tfunct, user_esp);
+
+	task_nokill_end();
 
 	return i;
 }
