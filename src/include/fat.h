@@ -98,10 +98,6 @@ extern int fat_readdir_name(const char *path, int index, fat_dirent *out,
 /* Size of a file in bytes. Returns 0 on success. */
 extern int fat_size(const char *path, uint32_t *size);
 
-/* Reads at most len bytes from offset. Returns the number of bytes read, or
-*  negative on error. A short result means end of file. */
-extern int fat_read(const char *path, uint32_t offset, uint32_t len, void *buf);
-
 /* What stat() reports, in FAT's terms. The times are seconds since 1970 UTC,
 *  converted from the local time FAT stores; 0 where the disk has none. */
 typedef struct
@@ -125,37 +121,16 @@ extern const char *fat_last_error(void);
 /* ---------------------------------------------------------------------------
 *  Writing
 *
-*  Non-zero when the mounted volume can be written to at all: something is
-*  mounted, the drive answered an identify, and the geometry left room to write
-*  back. A caller checks this before offering to save anything, because failing
-*  after the user has typed a filename is a worse answer than saying so first. */
-extern int fat_writable(void);
-
-/* Creates an empty file. Fails with -TOS_EEXIST if it exists -- overwriting
-*  is a decision the caller has to make deliberately, with fat_truncate() or
-*  fat_delete().
+*  A file is created, written and cut to length through an open node (see
+*  below); these are the calls by path. Every one of them fails with
+*  -TOS_EROFS when the mounted volume cannot be written to: the medium is
+*  gone, it is smaller than the volume claims, or an earlier FAT update was
+*  left half applied across the copies.
 *
-*  Any name Windows would accept is accepted: up to 255 bytes of UTF-8,
+*  Any new name Windows would accept is accepted: up to 255 bytes of UTF-8,
 *  none of the characters "*:<>?\| or control characters, not ending in a dot
 *  or a space. Refused rather than mangled, because a file the caller cannot
 *  name again is worse than a file that was not created. */
-extern int fat_create(const char *path);
-
-/* Writes len bytes at offset, growing the file and its cluster chain as
-*  needed. Writing past the end zero-fills the gap, which is what every
-*  filesystem does and what a caller seeking forward expects.
-*
-*  Returns the number of bytes written -- which can be short when the volume
-*  fills up, and a caller has to look at the number rather than assume. 0
-*  when nothing landed. A partial write leaves a consistent filesystem: the
-*  directory entry and the chain describe exactly the bytes that made it. */
-extern int fat_write(const char *path, uint32_t offset, uint32_t len,
-                     const void *buf);
-
-/* Sets the file's length. Shrinking releases the clusters past the new end;
-*  growing zero-fills. Truncating to 0 is how a caller overwrites a file it
-*  did not create. Returns 0 or negative. */
-extern int fat_truncate(const char *path, uint32_t size);
 
 /* Removes a file and releases its clusters. Refuses a directory (-TOS_EISDIR,
 *  see fat_rmdir()), a read only file (-TOS_EACCES) and a file somebody has
@@ -206,7 +181,8 @@ extern int fat_open_node(const char *path, int how, fat_node **out);
 /* Gives the reference back. Never fails and may be called from the reaper. */
 extern void fat_node_put(fat_node *n);
 
-/* As fat_read(). */
+/* Reads at most len bytes from offset. Returns the number of bytes read, or
+*  negative on error. A short result means end of file. */
 extern int fat_node_read(fat_node *n, uint32_t offset, uint32_t len,
                          void *buf);
 

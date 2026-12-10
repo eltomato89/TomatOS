@@ -56,7 +56,7 @@
 *  sector, one caches a data or directory sector. They are separate on
 *  purpose - walking a chain alternates between the two areas constantly,
 *  and a single buffer would reload a sector on every step. They keep every
-*  path-based call - a directory listing, a read, a create - off the heap,
+*  path-based call - a directory listing, a lookup, a delete - off the heap,
 *  so the filesystem works before heap_init() has ever run. The one thing
 *  that does come from the heap is an OPEN NODE (see below), and only
 *  opening a file makes one.
@@ -107,11 +107,11 @@
 *  entry says, and a cursor into its cluster chain, so that reading or
 *  writing a file front to back costs one FAT lookup per cluster instead of
 *  one walk from the start per call. Nodes are shared: two descriptors on one
-*  file are one node, found by where the entry sits, and so are the
-*  path-based calls the shell and the legacy system calls make - they look
-*  the node up before they touch a file, and work on it if somebody has the
-*  file open. That is what keeps a size or a first cluster cached in a node
-*  from ever disagreeing with what another caller just wrote.
+*  file are one node, found by where the entry sits, and the calls by path
+*  that read a file's entry - fat_stat_path() and fat_size() - look the node
+*  up first, and believe the node if somebody has the file open. That
+*  is what keeps a size or a first cluster cached in a node from ever
+*  disagreeing with what another caller just wrote.
 *
 *  --- Errors -------------------------------------------------------------------
 *
@@ -442,7 +442,7 @@ static uint32_t fat_written = 0;
 /* Set when a FAT update failed part way through the copies, so that the
 *  copies on the medium may no longer agree. Once that has happened the
 *  driver stops writing to this volume entirely until it is mounted again:
-*  see fat_writable(). Piling further changes onto a filesystem whose
+*  see fat_writable_unlocked(). Piling further changes onto a filesystem whose
 *  bookkeeping is already known to be inconsistent is how a recoverable
 *  problem turns into an unrecoverable one, and refusing to write is the one
 *  action that cannot make anything worse. */
@@ -738,28 +738,27 @@ static void fat_lock_wait(void)
 *  Every public entry point that touches a cache or the medium is a thin shell
 *  around this, its body, and fat_lock_release(). That shape is not decoration
 *  - it is the answer to RECURSION, and there was some. Two paths in this file
-*  reached from one public function into another:
+*  used to reach from one public function into another:
 *
-*    fat_write_ready() -> fat_writable(),  used by all four write calls
+*    fat_write_ready() -> fat_writable(),  used by every write call
 *    fat_bytes_of()    -> fat_cluster_bytes(), used by fat_total_bytes()
 *                                              and fat_free_bytes()
 *
-*  The second of those is gone as of the move to kibibytes: fat_kib_of() works
-*  in SECTORS and reaches fat_spc directly, because a cluster count in bytes
-*  is the thing that stopped fitting in 32 bits. The rule it was an instance
-*  of has not gone anywhere, and the one remaining instance is why the split
-*  is still the shape below.
+*  Both are gone. The second went with the move to kibibytes: fat_kib_of()
+*  works in SECTORS and reaches fat_spc directly, because a cluster count in
+*  bytes is the thing that stopped fitting in 32 bits. The first went in two
+*  steps: fat_write_ready() was moved onto fat_writable_unlocked(), and
+*  fat_writable() itself went in v0.8, when the legacy write calls that were
+*  its last callers were retired. The rule they were instances of has not
+*  gone anywhere, and it is why the split is still the shape below.
 *
 *  With a plain flag and no split, the first of those would have deadlocked on
-*  the first fat_create() anybody ever tried. The alternative was a recursive
-*  lock - a depth counter next to the owner - and it was rejected because it
-*  buys the right to be careless about which functions are entry points and
-*  which are internal, and that carelessness is what put the call there in the
-*  first place. The split makes it a compile time property instead: a body
-*  never calls a shell, so there is nothing to count. fat_write_ready() calls
-*  fat_writable_unlocked(), and the second path stopped existing rather than
-*  being fixed - which is the better outcome of the two and not one this
-*  arrangement can be relied on to produce.
+*  the first file anybody ever tried to create. The alternative was a
+*  recursive lock - a depth counter next to the owner - and it was rejected
+*  because it buys the right to be careless about which functions are entry
+*  points and which are internal, and that carelessness is what put the call
+*  there in the first place. The split makes it a compile time property
+*  instead: a body never calls a shell, so there is nothing to count.
 *
 *  EVERY WAY OUT RELEASES, which in a file with this many error returns is the
 *  other half of the argument for the split. The bodies below return an error
@@ -994,8 +993,8 @@ static int fat_dev_err(const char *what, int with_reason)
 *    rule 4  the data and the chain before the directory entry
 *              fat_commit(), i.e. once per file operation that grows
 *    rule 4  the directory entry before the clusters are released
-*              fat_truncate() twice - the shortened entry, and the new end
-*              marker before the tail - and fat_delete() once
+*              fat_node_truncate_unlocked() twice - the shortened entry, and
+*              the new end marker before the tail - and fat_delete() once
 *
 *  What that costs, per operation, on a two-FAT volume: a create is nothing
 *  unless the directory has to grow; an append is one per cluster allocated
@@ -2902,11 +2901,11 @@ static int fat_node_get(const uint8_t *e, uint32_t lba, uint32_t within,
     return 0;
 }
 
-/* For the path-based calls: the open node of the entry a lookup found, with
-*  a reference held for the length of the call, or - when nobody has the
-*  file open - tmp, loaded from the entry. Either way the call then works on
-*  a node, so the shell and every other caller by path see and change exactly
-*  what a program holding the file sees. fat_node_done() gives it back. */
+/* For a call by path: the open node of the entry a lookup found, with a
+*  reference held for the length of the call, or - when nobody has the file
+*  open - tmp, loaded from the entry. Either way the call then works on a
+*  node, so a caller by path sees exactly what a program holding the file
+*  sees. fat_node_done() gives it back. */
 static fat_node *fat_node_use(const fat_found *f, fat_node *tmp)
 {
     fat_node *n;
@@ -3330,9 +3329,9 @@ static int fat_mount_unlocked(int drive)
     {
         return fat_fail(TOS_EINVAL, "total sector count is zero - not a FAT volume");
     }
-    /* Kept, because fat_writable() has to be able to say whether the volume
-    *  the BPB describes actually fits on the drive before anything is
-    *  written to it. */
+    /* Kept, because fat_write_ready() has to be able to say whether the
+    *  volume the BPB describes actually fits on the drive before anything
+    *  is written to it. */
     fat_total_sectors = total_sectors;
 
     /* Layout. Root directory entries are 32 bytes each and the area is
@@ -4015,58 +4014,6 @@ static int fat_node_read_unlocked(fat_node *n, uint32_t offset, uint32_t len,
     return (int)done;
 }
 
-static int fat_read_unlocked(const char *path, uint32_t offset, uint32_t len,
-                             void *buf)
-{
-    fat_dir d;
-    fat_found f;
-    fat_node tmp;
-    fat_node *n;
-    int r;
-
-    if (!fat_is_mounted)
-        return fat_fail(TOS_ENODEV, "no volume mounted");
-
-    fat_err = "";
-    r = fat_lookup(path, &d, &f);
-    if (r < 0)
-        return r;
-    if (r == 2)
-        return fat_fail(TOS_ENOENT, "no such file or directory");
-    if (r == 1)
-        return fat_fail(TOS_EISDIR, "is a directory");
-
-    n = fat_node_use(&f, &tmp);
-    r = fat_node_read_unlocked(n, offset, len, buf);
-    fat_node_done(n, &tmp);
-    return r;
-}
-
-/* The whole read is one hold of the lock, from the path resolution to the
-*  last sector, and that is the point rather than a side effect: the chain
-*  walk caches a FAT sector, the copy out caches a data sector, and the two
-*  alternate. Letting go between sectors would hand the caches to somebody
-*  else and re-read both on every step - and worse, it would let another task
-*  delete the file half way through this one reading it.
-*
-*  The legacy SYS_READ capped a single read at a page, which bounded how long
-*  ring 3 could keep this held. It was retired in v0.8 -- programs read
-*  through descriptors (sysfile.c) now -- and nothing in the kernel calls
-*  this at the moment. */
-int fat_read(const char *path, uint32_t offset, uint32_t len, void *buf)
-{
-    int r;
-
-    r = fat_lock_acquire();
-    if (r < 0)
-        return r;
-
-    r = fat_read_unlocked(path, offset, len, buf);
-
-    fat_lock_release();
-    return r;
-}
-
 /* --- What stat() reports ----------------------------------------------------
 *
 *  FAT keeps local time, packed: a date of seven bits of year since 1980,
@@ -4217,6 +4164,14 @@ int fat_stat_path(const char *path, fat_stat *st)
 
 /* --- Open nodes, the read side ------------------------------------------- */
 
+/* The whole read is one hold of the lock, from the first sector to the last,
+*  and that is the point rather than a side effect: the chain walk caches a
+*  FAT sector, the copy out caches a data sector, and the two alternate.
+*  Letting go between sectors would hand the caches to somebody else and
+*  re-read both on every step - and worse, it would let another task cut the
+*  file short half way through this one reading it. What bounds the hold is
+*  the caller: read() moves at most TOS_IO_MAX bytes a call (proc.c), and
+*  the loader a page. */
 int fat_node_read(fat_node *n, uint32_t offset, uint32_t len, void *buf)
 {
     int r;
@@ -4378,11 +4333,11 @@ const char *fat_last_error(void)
 
 /* Can this volume be written to at all?
 *
-*  Three things have to hold, and they are checked here rather than at the
-*  first blk_write() because fat.h promises a caller can ask BEFORE the user
-*  has typed a filename - failing afterwards is a worse answer. On a
-*  removable device that promise is worth more than it ever was on a disk:
-*  the honest answer changes while the machine is running.
+*  Three things have to hold, and they are checked here, before an operation
+*  touches its first sector, rather than left to the first blk_write() to
+*  fail: an operation refused up front leaves nothing half done. On a
+*  removable device that is worth more than it ever was on a disk: the
+*  honest answer changes while the machine is running.
 *
 *    - something is mounted,
 *    - the device still reports a size, and
@@ -4403,12 +4358,11 @@ const char *fat_last_error(void)
 *  two chances to get it wrong. So there is no separate presence call below,
 *  and a stick that was pulled out reports zero sectors and fails here.
 *
-*  Split in two because it is one of the two places where a public entry point
-*  in this file reaches another one: fat_write_ready() asks this question with
-*  the lock already held, so the answer has to be reachable without taking it
-*  again. The shell below is what an outside caller gets, and the body is what
-*  fat_write_ready() calls. blk_sectors() is a cached number on both drivers,
-*  so neither version blocks on the device. */
+*  Called with the lock held, by fat_write_ready(), which is why it carries
+*  the _unlocked of a body: it used to have a shell of its own as well,
+*  fat_writable(), for a caller that wanted to ask before offering to save
+*  anything. Nobody asks that any more. blk_sectors() is a cached number on
+*  both drivers, so this never blocks on the device. */
 static int fat_writable_unlocked(void)
 {
     uint32_t sectors;
@@ -4432,23 +4386,6 @@ static int fat_writable_unlocked(void)
         return 0;
 
     return 1;
-}
-
-int fat_writable(void)
-{
-    int r;
-
-    /* Not writable is the answer a lock this call could not get has to give.
-    *  It is what fat.h asks this function for - can anything be saved - and
-    *  "no, and here is why" is a better thing to tell a user before they have
-    *  typed a filename than a yes that the next call will contradict. */
-    if (fat_lock_acquire() < 0)
-        return 0;
-
-    r = fat_writable_unlocked();
-
-    fat_lock_release();
-    return r;
 }
 
 uint32_t fat_bytes_written(void)
@@ -5752,46 +5689,8 @@ static int fat_create_file(const fat_dir *d, uint8_t *e, uint32_t *lba,
 *  moved, and it cannot change what the call returns - see
 *  fat_fsinfo_store(). */
 
-static int fat_create_unlocked(const char *path)
-{
-    fat_dir d;
-    fat_found f;
-    uint8_t e[DIR_ENTRY_SIZE];
-    uint32_t lba;
-    uint32_t within;
-    int r;
-
-    r = fat_write_ready();
-    if (r < 0)
-        return r;
-
-    r = fat_lookup(path, &d, &f);
-    if (r < 0)
-        return r;
-    if (r != 2)
-        return fat_fail(TOS_EEXIST, "file already exists");
-
-    return fat_create_file(&d, e, &lba, &within);
-}
-
-int fat_create(const char *path)
-{
-    int r;
-
-    r = fat_lock_acquire();
-    if (r < 0)
-        return r;
-
-    r = fat_create_unlocked(path);
-
-    fat_fsinfo_store();
-
-    fat_lock_release();
-    return r;
-}
-
-/* The file a path-based write call works on: it has to exist, be a file and
-*  not be read only. */
+/* The file fat_delete() works on: it has to exist, be a file and not be
+*  read only. */
 static int fat_lookup_writable_file(const char *path, fat_dir *d,
                                     fat_found *f)
 {
@@ -5807,89 +5706,6 @@ static int fat_lookup_writable_file(const char *path, fat_dir *d,
     if (f->e[DIR_Attr] & ATTR_READ_ONLY)
         return fat_fail(TOS_EACCES, "file is read only");
     return 0;
-}
-
-static int fat_write_unlocked(const char *path, uint32_t offset, uint32_t len,
-                              const void *buf)
-{
-    fat_dir d;
-    fat_found f;
-    fat_node tmp;
-    fat_node *n;
-    int err;
-    int r;
-
-    r = fat_write_ready();
-    if (r < 0)
-        return r;
-
-    r = fat_lookup_writable_file(path, &d, &f);
-    if (r < 0)
-        return r;
-
-    n = fat_node_use(&f, &tmp);
-    r = fat_node_write_unlocked(n, offset, len, buf, &err);
-    fat_node_done(n, &tmp);
-    return r;
-}
-
-/* fat.h's contract for this one is the old one: the bytes that landed, 0
-*  when none did - the legacy SYS_FWRITE read that as a full volume. It was
-*  the one caller, and v0.8 retired it; programs write through descriptors
-*  (sysfile.c). */
-int fat_write(const char *path, uint32_t offset, uint32_t len,
-              const void *buf)
-{
-    int r;
-
-    r = fat_lock_acquire();
-    if (r < 0)
-        return r;
-
-    r = fat_write_unlocked(path, offset, len, buf);
-
-    fat_fsinfo_store();
-
-    fat_lock_release();
-    return r;
-}
-
-static int fat_truncate_unlocked(const char *path, uint32_t size)
-{
-    fat_dir d;
-    fat_found f;
-    fat_node tmp;
-    fat_node *n;
-    int r;
-
-    r = fat_write_ready();
-    if (r < 0)
-        return r;
-
-    r = fat_lookup_writable_file(path, &d, &f);
-    if (r < 0)
-        return r;
-
-    n = fat_node_use(&f, &tmp);
-    r = fat_node_truncate_unlocked(n, size);
-    fat_node_done(n, &tmp);
-    return r;
-}
-
-int fat_truncate(const char *path, uint32_t size)
-{
-    int r;
-
-    r = fat_lock_acquire();
-    if (r < 0)
-        return r;
-
-    r = fat_truncate_unlocked(path, size);
-
-    fat_fsinfo_store();
-
-    fat_lock_release();
-    return r;
 }
 
 /* Removes a file.
