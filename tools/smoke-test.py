@@ -226,7 +226,8 @@ COMMANDS = [
             # HELLO_EXIT_STATUS in user/hello/hello.c. Asserting the number
             # rather than just the word makes this a check on the exit path:
             # the value travels from a "return" in main(), through _start() in
-            # user/lib/lib.c, through sys_exit(), to the shell.
+            # user/lib/crt/crt0.c and exit(), through the kernel, to the
+            # shell.
             "Goodbye - exiting with status 42.",
         ],
     ),
