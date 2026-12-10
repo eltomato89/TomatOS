@@ -1,0 +1,87 @@
+/* TomatOS - TLS for programs
+*  Desc: A TLS 1.2 client connection on top of a TCP handle, without waiting.
+*
+*  The library is user/lib/tls/tls.c, built on BearSSL (third_party/bearssl).
+*  A connection is opaque: everything BearSSL needs -- its engine, the
+*  certificate checker and 33 KB of record buffers -- lives in one block from
+*  malloc(), and a program only ever holds the pointer.
+*
+*  Nothing here waits. Every call does what can be done with the bytes that
+*  are already there, moves whatever the network will take, and comes back:
+*  TLS_AGAIN where a blocking library would have slept. The TCP handle must
+*  therefore be in the non-waiting mode -- sys_netopt(SYS_NETOPT_NOWAIT, 1) --
+*  and connected (sys_netstate() says SYS_NET_OPEN) before tls_open().
+*
+*  Errors are negative numbers in three ranges: the SYS_E* codes when the
+*  socket failed underneath, TLS_ERROR(x) for BearSSL's error x (a refused
+*  certificate, a broken record, an alert from the server), and TLS_ENOMEM.
+*  tls_strerror() turns the TLS ones into a sentence.
+*/
+#ifndef __USER_TLS_H
+#define __USER_TLS_H
+
+#include "stddef.h"
+
+/* "Not yet, ask again" -- the same number as SYS_EAGAIN, so a caller that
+*  handles both sockets and TLS needs one test. */
+#define TLS_AGAIN           (-15)
+
+/* Errors of the TLS layer itself. TLS_ERROR(x) holds BearSSL's error x, which
+*  is below 1024 (a received alert is 256 + its number, a sent one 512 +). */
+#define TLS_ERROR_BASE      1000
+#define TLS_ERROR(x)        (-(TLS_ERROR_BASE + (x)))
+#define TLS_IS_ERROR(e)     ((e) <= -TLS_ERROR_BASE && (e) > -(TLS_ERROR_BASE + 1024))
+#define TLS_ENOMEM          (-(TLS_ERROR_BASE + 1023))
+
+/* tls_open() flags. */
+#define TLS_INSECURE        0x01   /* accept ANY certificate. For a test
+                                   *  server with a self-made certificate,
+                                   *  nothing else: it lets anybody between
+                                   *  here and the server read and change
+                                   *  everything. */
+
+typedef struct tls_conn tls_conn;
+
+/* The roots a certificate chain must end in: Mozilla's list, generated into
+*  user/lib/tls/trust_anchors.c by tools/gen-trust-anchors.py. Declared with
+*  BearSSL's type only where BearSSL's header is included. */
+#ifdef BR_BEARSSL_H__
+extern const br_x509_trust_anchor *const tls_trust_anchors;
+extern const size_t tls_trust_anchors_count;
+#endif
+
+/* Starts a client handshake on an open TCP handle. host is the name the
+*  certificate must be issued for, and is sent to the server (SNI) so it can
+*  pick the right one. Returns the connection, or 0 with *err set. The
+*  connection owns the handle from here on: tls_close() closes both. */
+tls_conn *tls_open(int sock, const char *host, unsigned flags, int *err);
+
+/* Moves the handshake along. 0 once it is complete and the certificate was
+*  accepted, TLS_AGAIN while it is still going, or a negative error. */
+int tls_handshake(tls_conn *t);
+
+/* Decrypted bytes into buf. Returns how many (at most len), 0 at the end of
+*  the stream, TLS_AGAIN when nothing is there yet, or a negative error. The
+*  end of the stream is the server's close_notify or the TCP connection
+*  ending -- many servers skip the former, and HTTP's own framing is what says
+*  whether a body is complete. */
+int tls_read(tls_conn *t, void *buf, unsigned long len);
+
+/* Encrypts and queues up to len bytes. Returns how many were taken (fewer is
+*  normal; send the rest afterwards), TLS_AGAIN when there is no room yet
+*  (also during the handshake), or a negative error. */
+int tls_write(tls_conn *t, const void *buf, unsigned long len);
+
+/* Says goodbye if it can do so without waiting, closes the TCP handle and
+*  frees everything. t may be 0. */
+void tls_close(tls_conn *t);
+
+/* What was agreed, for a person: "TLS 1.2, ECDHE-RSA, AES-128-GCM, X25519".
+*  Meaningful once tls_handshake() returned 0. */
+void tls_describe(tls_conn *t, char *buf, size_t len);
+
+/* A TLS error as a sentence without a full stop, e.g. "the certificate has
+*  expired, or is not valid yet". 0 for a number that is not a TLS error. */
+const char *tls_strerror(int err);
+
+#endif

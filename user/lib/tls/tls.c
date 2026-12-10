@@ -1,0 +1,754 @@
+/* TomatOS - TLS for programs
+*  Desc: BearSSL's client engine, driven over a TCP handle that never waits.
+*
+*  BearSSL does no I/O of its own. Its engine is a state machine with four
+*  doors -- records to send, records wanted, application data to read, room
+*  for application data to write -- and the caller moves bytes through them.
+*  That is the property this file is built on: the doors are worked with the
+*  non-waiting network calls, so every function here returns as soon as
+*  neither the network nor the engine can move anything, and a program with
+*  an event loop (a browser, one day) can have a handshake in flight without
+*  being stuck inside it.
+*
+*  ------------------------------------------------------------------------
+*  What is offered, and what is left out
+*  ------------------------------------------------------------------------
+*  BearSSL's ready-made "full" client offers every suite it has, back to
+*  3DES and RSA key exchange, and links all of them. This one is set up by
+*  hand (tls_profile()) with what today's servers actually choose:
+*
+*    - TLS 1.2 only. BearSSL has no 1.3, and every server that speaks 1.3
+*      still speaks 1.2. Nothing older: 1.0 and 1.1 are switched off nearly
+*      everywhere, and supporting them would mean MD5 and the old PRF.
+*    - ECDHE key exchange with RSA or ECDSA signatures: forward secrecy, and
+*      the only exchange modern servers enable.
+*    - ChaCha20-Poly1305 first, then AES-128-GCM and AES-256-GCM. ChaCha20
+*      is fast in plain integer code; BearSSL's AES has to be the
+*      constant-time version without AES-NI here (BR_AES_X86NI=0, see
+*      third_party/bearssl/TOMATOS.txt) and is several times slower.
+*    - The curves BearSSL brings: X25519, P-256, P-384, P-521.
+*    - SHA-1 through SHA-512 for signatures, because certificate chains and
+*      servers still mix them.
+*
+*  Left out on purpose: CBC suites (servers that offer nothing else are
+*  rare and the MAC-then-encrypt code is large), static RSA key exchange (no
+*  forward secrecy), and everything older. A server that insists on one of
+*  those gets "no cipher in common", stated as such.
+*
+*  ------------------------------------------------------------------------
+*  Trust
+*  ------------------------------------------------------------------------
+*  A certificate is checked by BearSSL's "minimal" X.509 engine: the chain
+*  must end in one of tls_trust_anchors (Mozilla's roots, see
+*  tools/gen-trust-anchors.py), every signature on the way must verify,
+*  every certificate must be inside its validity dates, and the first one
+*  must be issued for the host name. Not checked: revocation. BearSSL has no
+*  OCSP or CRL support, and nothing here adds it.
+*
+*  The validity dates need the time. BearSSL wants UTC; SYS_TIME gives the
+*  local time and the offset the kernel applied, so this file takes it back
+*  out. A clock that is not set (no SYS_TIME_PLAUSIBLE) is not guessed at:
+*  the check fails with "the clock is not set", which is true.
+*
+*  TLS_INSECURE swaps the checker for one that takes the server's key from
+*  the first certificate and checks nothing at all (insecure_*). It exists
+*  for test servers with a self-made certificate and is labelled as what it
+*  is wherever it is used.
+*
+*  ------------------------------------------------------------------------
+*  Randomness
+*  ------------------------------------------------------------------------
+*  A TLS client needs 32 unpredictable bytes per connection: they become the
+*  client random and seed BearSSL's own generator, which makes the ECDHE
+*  secret. They come from SYS_GETRANDOM, the kernel's ChaCha20 generator
+*  (src/kernel/random.c). BearSSL's own system sources are switched off at
+*  build time, so without those bytes the handshake would refuse to start
+*  rather than run on something predictable.
+*/
+#include "lib.h"
+#include "syscall.h"
+#include "bearssl.h"
+#include "tls.h"
+
+/* The certificate "checker" of TLS_INSECURE: decodes the first certificate
+*  of the chain for its public key, which the handshake needs to verify the
+*  server's signature, and accepts the chain whatever it says. Laid out as
+*  BearSSL wants an X.509 engine: the class pointer first, so a pointer to
+*  the struct is a pointer to the vtable pointer. */
+typedef struct
+{
+	const br_x509_class    *vtable;
+	br_x509_decoder_context dec;
+	int                     certs;   /* certificates seen in this chain   */
+	int                     err;     /* BearSSL error of the first one, 0 */
+} insecure_x509;
+
+struct tls_conn
+{
+	br_ssl_client_context   sc;
+	br_x509_minimal_context xc;
+	insecure_x509           xi;
+	int                     sock;    /* the TCP handle, owned from tls_open() */
+	unsigned                flags;   /* TLS_*                              */
+	int                     eof;     /* the TCP stream has ended           */
+	int                     ready;   /* the handshake has completed        */
+	int                     error;   /* sticky: once failed, always failed */
+
+	/* Both directions' record buffers. Full-duplex, so a request can go out
+	*  while a record is half in; BearSSL's own figure for that is
+	*  BR_SSL_BUFSIZE_BIDI, about 33 KB. */
+	unsigned char           iobuf[BR_SSL_BUFSIZE_BIDI];
+};
+
+/* ------------------------------------------------------------------ */
+/* The TLS_INSECURE checker                                            */
+/* ------------------------------------------------------------------ */
+
+static insecure_x509 *insecure_of(const br_x509_class **ctx)
+{
+	return (insecure_x509 *)(void *)ctx;
+}
+
+static void insecure_start_chain(const br_x509_class **ctx, const char *name)
+{
+	insecure_x509 *x = insecure_of(ctx);
+
+	(void)name;
+	x->certs = 0;
+	x->err   = BR_ERR_X509_EMPTY_CHAIN;
+}
+
+static void insecure_start_cert(const br_x509_class **ctx, uint32_t length)
+{
+	insecure_x509 *x = insecure_of(ctx);
+
+	(void)length;
+	if(x->certs == 0) br_x509_decoder_init(&x->dec, 0, 0);
+}
+
+static void insecure_append(const br_x509_class **ctx,
+                            const unsigned char *buf, size_t len)
+{
+	insecure_x509 *x = insecure_of(ctx);
+
+	if(x->certs == 0) br_x509_decoder_push(&x->dec, buf, len);
+}
+
+static void insecure_end_cert(const br_x509_class **ctx)
+{
+	insecure_x509 *x = insecure_of(ctx);
+
+	if(x->certs == 0) x->err = br_x509_decoder_last_error(&x->dec);
+	x->certs++;
+}
+
+static unsigned insecure_end_chain(const br_x509_class **ctx)
+{
+	return (unsigned)insecure_of(ctx)->err;
+}
+
+static const br_x509_pkey *insecure_get_pkey(const br_x509_class *const *ctx,
+                                             unsigned *usages)
+{
+	insecure_x509 *x = (insecure_x509 *)(void *)ctx;
+
+	if(x->err != 0) return 0;
+
+	/* Whatever the certificate says it may be used for: nothing about it is
+	*  being believed anyway. */
+	if(usages != 0) *usages = BR_KEYTYPE_KEYX | BR_KEYTYPE_SIGN;
+	return br_x509_decoder_get_pkey(&x->dec);
+}
+
+static const br_x509_class insecure_vtable =
+{
+	sizeof(insecure_x509),
+	insecure_start_chain,
+	insecure_start_cert,
+	insecure_append,
+	insecure_end_cert,
+	insecure_end_chain,
+	insecure_get_pkey
+};
+
+/* ------------------------------------------------------------------ */
+/* Setting up                                                          */
+/* ------------------------------------------------------------------ */
+
+/* The client: see "What is offered" at the top. The order of the suites is
+*  this side's preference; most servers apply their own. */
+static void tls_profile(tls_conn *t)
+{
+	static const uint16_t suites[] =
+	{
+		BR_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+		BR_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+		BR_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+		BR_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+		BR_TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+		BR_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+	};
+
+	static const struct
+	{
+		int                  id;
+		const br_hash_class *impl;
+	} hashes[] =
+	{
+		{ br_sha1_ID,   &br_sha1_vtable   },
+		{ br_sha224_ID, &br_sha224_vtable },
+		{ br_sha256_ID, &br_sha256_vtable },
+		{ br_sha384_ID, &br_sha384_vtable },
+		{ br_sha512_ID, &br_sha512_vtable }
+	};
+
+	br_ssl_engine_context *eng = &t->sc.eng;
+	unsigned i;
+
+	br_ssl_client_zero(&t->sc);
+	br_ssl_engine_set_versions(eng, BR_TLS12, BR_TLS12);
+	br_ssl_engine_set_suites(eng, suites, sizeof(suites) / sizeof(suites[0]));
+
+	/* Signature checking, shared by the handshake (the server signs its
+	*  ECDHE share) and the certificate checker. */
+	br_ssl_engine_set_default_rsavrfy(eng);
+	br_ssl_engine_set_default_ecdsa(eng);
+
+	br_x509_minimal_init(&t->xc, &br_sha256_vtable,
+	                     tls_trust_anchors, tls_trust_anchors_count);
+	br_x509_minimal_set_rsa(&t->xc, br_ssl_engine_get_rsavrfy(eng));
+	br_x509_minimal_set_ecdsa(&t->xc, br_ssl_engine_get_ec(eng),
+	                          br_ssl_engine_get_ecdsa(eng));
+
+	for(i = 0; i < sizeof(hashes) / sizeof(hashes[0]); i++)
+	{
+		br_ssl_engine_set_hash(eng, hashes[i].id, hashes[i].impl);
+		br_x509_minimal_set_hash(&t->xc, hashes[i].id, hashes[i].impl);
+	}
+
+	br_ssl_engine_set_prf_sha256(eng, &br_tls12_sha256_prf);
+	br_ssl_engine_set_prf_sha384(eng, &br_tls12_sha384_prf);
+	br_ssl_engine_set_default_aes_gcm(eng);
+	br_ssl_engine_set_default_chapol(eng);
+
+	if(t->flags & TLS_INSECURE)
+	{
+		t->xi.vtable = &insecure_vtable;
+		br_ssl_engine_set_x509(eng, &t->xi.vtable);
+	} else {
+		br_ssl_engine_set_x509(eng, &t->xc.vtable);
+	}
+
+	br_ssl_engine_set_buffer(eng, t->iobuf, sizeof(t->iobuf), 1);
+}
+
+/* Days since 1 January of year 0 in the proleptic Gregorian calendar, which
+*  is how BearSSL counts. The civil-to-days arithmetic of Howard Hinnant's
+*  date algorithms: years are shifted to start in March, so the leap day is
+*  the last day of a "year" and needs no special case. Year 0 starts 60 days
+*  before its March (31 + 29: year 0 is a leap year), hence the +60. */
+static unsigned long days_since_year0(unsigned long y, unsigned long m,
+                                      unsigned long d)
+{
+	unsigned long era;
+	unsigned long yoe;
+	unsigned long doy;
+	unsigned long doe;
+
+	if(m <= 2) y--;
+	era = y / 400;
+	yoe = y - era * 400;
+	doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
+	doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+
+	return era * 146097 + doe + 60;
+}
+
+/* Tells the certificate checker what time it is, in UTC. Returns 0, or -1
+*  when the clock is not set -- the checker then fails with "time unknown",
+*  which is the honest answer. */
+static int set_clock(tls_conn *t)
+{
+	sys_datetime now;
+	unsigned long days;
+	long secs;
+
+	if(sys_time(&now) != 0 || !(now.flags & SYS_TIME_PLAUSIBLE)) return -1;
+	if(now.year < 2000 || now.month < 1 || now.month > 12) return -1;
+
+	days = days_since_year0(now.year, now.month, now.day);
+	secs = (long)(now.hour * 3600 + now.minute * 60 + now.second)
+	     - now.utc_offset_min * 60;
+
+	/* Taking the offset out can cross midnight either way. */
+	if(secs < 0)
+	{
+		secs += 86400;
+		days--;
+	}
+	else if(secs >= 86400)
+	{
+		secs -= 86400;
+		days++;
+	}
+
+	br_x509_minimal_set_time(&t->xc, (uint32_t)days, (uint32_t)secs);
+	return 0;
+}
+
+/* Is the name a dotted quad? Such a host gets no SNI when certificates are
+*  not checked: RFC 6066 forbids an address there, and a strict server can
+*  refuse it. When they ARE checked the address is passed on all the same --
+*  BearSSL uses the one name for both, and checking against it is what makes
+*  a certificate for some other name fail, as it must. */
+static int is_address(const char *s)
+{
+	int dots = 0;
+
+	for(; *s != '\0'; s++)
+	{
+		if(*s == '.') dots++;
+		else if(*s < '0' || *s > '9') return 0;
+	}
+
+	return dots == 3;
+}
+
+tls_conn *tls_open(int sock, const char *host, unsigned flags, int *err)
+{
+	unsigned char seed[32];
+	const char *sni;
+	tls_conn *t;
+	int rc;
+
+	t = (tls_conn *)malloc(sizeof(*t));
+	if(t == 0)
+	{
+		*err = TLS_ENOMEM;
+		return 0;
+	}
+
+	memset(t, 0, sizeof(*t));
+	t->sock  = sock;
+	t->flags = flags;
+
+	tls_profile(t);
+
+	/* Without the clock the strict checker fails with TIME_UNKNOWN at the
+	*  first certificate, which is the right outcome and the right message.
+	*  Nothing to do here. */
+	if(!(flags & TLS_INSECURE)) (void)set_clock(t);
+
+	rc = sys_getrandom(seed, (int)sizeof(seed));
+	if(rc != (int)sizeof(seed))
+	{
+		free(t);
+		*err = TLS_ERROR(BR_ERR_NO_RANDOM);
+		return 0;
+	}
+
+	br_ssl_engine_inject_entropy(&t->sc.eng, seed, sizeof(seed));
+	memset(seed, 0, sizeof(seed));
+
+	sni = host;
+	if((flags & TLS_INSECURE) && is_address(host)) sni = 0;
+
+	if(!br_ssl_client_reset(&t->sc, sni, 0))
+	{
+		*err = TLS_ERROR(br_ssl_engine_last_error(&t->sc.eng));
+		free(t);
+		return 0;
+	}
+
+	*err = 0;
+	return t;
+}
+
+/* ------------------------------------------------------------------ */
+/* Moving records                                                      */
+/* ------------------------------------------------------------------ */
+
+/* The engine has stopped: a clean close if it says "no error", a failure
+*  otherwise. Kept, so every later call answers the same. */
+static int engine_closed(tls_conn *t)
+{
+	int e = br_ssl_engine_last_error(&t->sc.eng);
+
+	if(e != BR_ERR_OK && t->error == 0) t->error = TLS_ERROR(e);
+	return t->error;
+}
+
+/* Moves records between the engine and the socket until neither side can
+*  take or give anything more right now. Returns 0, or a negative error
+*  (which is then also t->error).
+*
+*  sys_send() and sys_recv() move at most 4 KiB a call, and a record is up to
+*  16 KiB, so a record takes several turns of the loop; that is what the loop
+*  is for, not a sign of trouble. */
+static int pump(tls_conn *t)
+{
+	br_ssl_engine_context *eng = &t->sc.eng;
+	unsigned char *buf;
+	unsigned state;
+	size_t len;
+	int moved;
+	int n;
+
+	if(t->error != 0) return t->error;
+
+	do
+	{
+		moved = 0;
+		state = br_ssl_engine_current_state(eng);
+
+		if(state & BR_SSL_CLOSED) return engine_closed(t);
+		if(state & (BR_SSL_SENDAPP | BR_SSL_RECVAPP)) t->ready = 1;
+
+		if(state & BR_SSL_SENDREC)
+		{
+			buf = br_ssl_engine_sendrec_buf(eng, &len);
+			n = sys_send(t->sock, buf, (unsigned long)len);
+
+			if(n > 0)
+			{
+				br_ssl_engine_sendrec_ack(eng, (size_t)n);
+				moved = 1;
+			}
+			else if(n < 0 && n != SYS_EAGAIN)
+			{
+				t->error = n;
+				return n;
+			}
+		}
+
+		if((state & BR_SSL_RECVREC) && !t->eof)
+		{
+			buf = br_ssl_engine_recvrec_buf(eng, &len);
+			n = sys_recv(t->sock, buf, (unsigned long)len);
+
+			if(n > 0)
+			{
+				br_ssl_engine_recvrec_ack(eng, (size_t)n);
+				moved = 1;
+			}
+			else if(n == 0)
+			{
+				/* TCP ended. Not an error by itself -- a server may close
+				*  without a close_notify -- but nothing more will come, so
+				*  the callers decide what an end here means. */
+				t->eof = 1;
+			}
+			else if(n != SYS_EAGAIN)
+			{
+				t->error = n;
+				return n;
+			}
+		}
+	} while(moved);
+
+	return 0;
+}
+
+int tls_handshake(tls_conn *t)
+{
+	unsigned state;
+	int rc;
+
+	rc = pump(t);
+	if(rc != 0) return rc;
+
+	state = br_ssl_engine_current_state(&t->sc.eng);
+	if(state & (BR_SSL_SENDAPP | BR_SSL_RECVAPP)) t->ready = 1;
+	if(t->ready) return 0;
+
+	/* The server hung up in the middle. BearSSL has not failed -- it is
+	*  still waiting for the next handshake message -- so the end of the
+	*  stream is the error, and an I/O one: the conversation was cut, not
+	*  refused. */
+	if(t->eof)
+	{
+		t->error = TLS_ERROR(BR_ERR_IO);
+		return t->error;
+	}
+
+	return TLS_AGAIN;
+}
+
+int tls_read(tls_conn *t, void *buf, unsigned long len)
+{
+	br_ssl_engine_context *eng = &t->sc.eng;
+	unsigned char *app;
+	unsigned state;
+	size_t have;
+	int rc;
+
+	if(len == 0) return 0;
+
+	rc = pump(t);
+	if(rc != 0) return rc;
+
+	state = br_ssl_engine_current_state(eng);
+
+	if(state & BR_SSL_RECVAPP)
+	{
+		app = br_ssl_engine_recvapp_buf(eng, &have);
+		if(have > len) have = len;
+
+		memcpy(buf, app, have);
+		br_ssl_engine_recvapp_ack(eng, have);
+
+		/* The engine can take the next record now; get it moving. */
+		(void)pump(t);
+		return (int)have;
+	}
+
+	if(state & BR_SSL_CLOSED)
+	{
+		rc = engine_closed(t);
+		return rc != 0 ? rc : 0;
+	}
+
+	/* No more records can come. During the handshake that is a cut
+	*  conversation; after it, the end of the stream. */
+	if(t->eof)
+	{
+		if(!t->ready)
+		{
+			t->error = TLS_ERROR(BR_ERR_IO);
+			return t->error;
+		}
+		return 0;
+	}
+
+	return TLS_AGAIN;
+}
+
+int tls_write(tls_conn *t, const void *buf, unsigned long len)
+{
+	br_ssl_engine_context *eng = &t->sc.eng;
+	unsigned char *app;
+	unsigned state;
+	size_t room;
+	int rc;
+
+	if(len == 0) return 0;
+
+	rc = pump(t);
+	if(rc != 0) return rc;
+
+	state = br_ssl_engine_current_state(eng);
+
+	/* Closed, cleanly or not: either way nothing more can be sent, and a
+	*  clean close is still an error for a caller who wanted to write. */
+	if(state & BR_SSL_CLOSED)
+	{
+		rc = engine_closed(t);
+		return rc != 0 ? rc : TLS_ERROR(BR_ERR_IO);
+	}
+
+	if(!(state & BR_SSL_SENDAPP)) return t->eof ? TLS_ERROR(BR_ERR_IO) : TLS_AGAIN;
+
+	app = br_ssl_engine_sendapp_buf(eng, &room);
+	if(room > len) room = len;
+
+	memcpy(app, buf, room);
+	br_ssl_engine_sendapp_ack(eng, room);
+
+	/* Seal the record now instead of waiting for the buffer to fill: a
+	*  request is small and the other side is waiting for it. */
+	br_ssl_engine_flush(eng, 0);
+	rc = pump(t);
+	if(rc != 0) return rc;
+
+	return (int)room;
+}
+
+void tls_close(tls_conn *t)
+{
+	if(t == 0) return;
+
+	/* close_notify, if it can go out right now. Nobody waits for it: the
+	*  data that mattered has been read, and a server that misses the
+	*  goodbye sees the TCP close a moment later. */
+	if(t->error == 0)
+	{
+		br_ssl_engine_close(&t->sc.eng);
+		(void)pump(t);
+	}
+
+	sys_close(t->sock);
+
+	/* The record buffers held keys and plaintext. */
+	memset(t, 0, sizeof(*t));
+	free(t);
+}
+
+/* ------------------------------------------------------------------ */
+/* Saying what happened                                                */
+/* ------------------------------------------------------------------ */
+
+void tls_describe(tls_conn *t, char *buf, size_t len)
+{
+	br_ssl_session_parameters sp;
+	const char *kx;
+	const char *cipher;
+	const char *curve;
+
+	br_ssl_engine_get_session_parameters(&t->sc.eng, &sp);
+
+	switch(sp.cipher_suite)
+	{
+	case BR_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256:
+		kx = "ECDHE-ECDSA"; cipher = "ChaCha20-Poly1305"; break;
+	case BR_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256:
+		kx = "ECDHE-RSA";   cipher = "ChaCha20-Poly1305"; break;
+	case BR_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256:
+		kx = "ECDHE-ECDSA"; cipher = "AES-128-GCM"; break;
+	case BR_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256:
+		kx = "ECDHE-RSA";   cipher = "AES-128-GCM"; break;
+	case BR_TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384:
+		kx = "ECDHE-ECDSA"; cipher = "AES-256-GCM"; break;
+	case BR_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384:
+		kx = "ECDHE-RSA";   cipher = "AES-256-GCM"; break;
+	default:
+		kx = "?"; cipher = "?"; break;
+	}
+
+	switch(br_ssl_engine_get_ecdhe_curve(&t->sc.eng))
+	{
+	case BR_EC_curve25519: curve = "X25519"; break;
+	case BR_EC_secp256r1:  curve = "P-256";  break;
+	case BR_EC_secp384r1:  curve = "P-384";  break;
+	case BR_EC_secp521r1:  curve = "P-521";  break;
+	default:               curve = "?";      break;
+	}
+
+	snprintf(buf, len, "TLS 1.2, %s, %s, %s", kx, cipher, curve);
+}
+
+/* A TLS alert the server sent, by number (RFC 5246, 7.2). Only the ones a
+*  client actually meets are named. */
+static const char *alert_text(int alert)
+{
+	switch(alert)
+	{
+	case 40:  return "the server found nothing in common with this client "
+	                 "(handshake failure: no shared cipher, curve or version)";
+	case 42:
+	case 43:
+	case 44:
+	case 45:
+	case 46:  return "the server rejected something about the certificates";
+	case 47:  return "the server rejected a value in the handshake "
+	                 "(illegal parameter)";
+	case 48:  return "the server does not trust what it was shown "
+	                 "(unknown CA)";
+	case 70:  return "the server does not speak TLS 1.2 "
+	                 "(protocol version)";
+	case 71:  return "the server wants stronger security than this client "
+	                 "offers (insufficient security)";
+	case 80:  return "the server failed internally (internal error)";
+	case 112: return "the server does not know the name it was asked for "
+	                 "(unrecognized name)";
+	default:  return 0;
+	}
+}
+
+const char *tls_strerror(int err)
+{
+	static char other[96];
+	const char *s;
+	int e;
+
+	if(err == TLS_ENOMEM) return "there is no memory left for a TLS connection";
+	if(!TLS_IS_ERROR(err)) return 0;
+
+	e = -err - TLS_ERROR_BASE;
+
+	if(e >= BR_ERR_RECV_FATAL_ALERT && e < BR_ERR_SEND_FATAL_ALERT)
+	{
+		s = alert_text(e - BR_ERR_RECV_FATAL_ALERT);
+		if(s != 0) return s;
+
+		snprintf(other, sizeof(other),
+		         "the server broke off the connection (TLS alert %d)",
+		         e - BR_ERR_RECV_FATAL_ALERT);
+		return other;
+	}
+
+	if(e >= BR_ERR_SEND_FATAL_ALERT)
+	{
+		snprintf(other, sizeof(other),
+		         "this side broke off the connection (TLS alert %d)",
+		         e - BR_ERR_SEND_FATAL_ALERT);
+		return other;
+	}
+
+	switch(e)
+	{
+	/* --- the certificate ------------------------------------------- */
+	case BR_ERR_X509_NOT_TRUSTED:
+		return "the certificate is not signed by any authority this "
+		       "machine trusts (unknown issuer, or self-signed)";
+	case BR_ERR_X509_EXPIRED:
+		return "the certificate has expired, or is not valid yet -- or "
+		       "this machine's clock is wrong";
+	case BR_ERR_X509_BAD_SERVER_NAME:
+		return "the certificate was issued for a different name "
+		       "(host name mismatch)";
+	case BR_ERR_X509_TIME_UNKNOWN:
+		return "the clock is not set, so the certificate's dates cannot "
+		       "be checked";
+	case BR_ERR_X509_BAD_SIGNATURE:
+		return "a signature in the certificate chain does not verify";
+	case BR_ERR_X509_NOT_CA:
+		return "a certificate in the chain signs others without being "
+		       "allowed to (not a CA)";
+	case BR_ERR_X509_FORBIDDEN_KEY_USAGE:
+		return "the certificate's key is not allowed to be used for this";
+	case BR_ERR_X509_WEAK_PUBLIC_KEY:
+		return "the certificate's key is too short to be trusted";
+	case BR_ERR_X509_CRITICAL_EXTENSION:
+		return "the certificate has a critical extension this client "
+		       "does not understand";
+	case BR_ERR_X509_DN_MISMATCH:
+		return "the certificate chain is out of order or incomplete";
+	case BR_ERR_X509_EMPTY_CHAIN:
+		return "the server sent no certificate";
+	case BR_ERR_X509_UNSUPPORTED:
+	case BR_ERR_X509_WRONG_KEY_TYPE:
+		return "the certificate uses an algorithm this client does not have";
+	case BR_ERR_X509_LIMIT_EXCEEDED:
+		return "the certificate chain is too long";
+
+	/* --- the handshake ---------------------------------------------- */
+	case BR_ERR_UNSUPPORTED_VERSION:
+	case BR_ERR_BAD_VERSION:
+		return "the server chose a TLS version other than 1.2";
+	case BR_ERR_BAD_CIPHER_SUITE:
+		return "the server chose a cipher this client did not offer";
+	case BR_ERR_INVALID_ALGORITHM:
+		return "the server signed with an algorithm this client does not "
+		       "have";
+	case BR_ERR_BAD_SIGNATURE:
+		return "the server's signature on the handshake does not verify";
+	case BR_ERR_WRONG_KEY_USAGE:
+		return "the server's key is not allowed to be used this way";
+	case BR_ERR_NO_RANDOM:
+		return "no random numbers to start the handshake with";
+	case BR_ERR_BAD_MAC:
+		return "a record failed its integrity check -- the data was "
+		       "changed on the way";
+	case BR_ERR_IO:
+		return "the connection ended in the middle of the conversation";
+	default:
+		break;
+	}
+
+	if(e >= BR_ERR_X509_INVALID_VALUE && e <= BR_ERR_X509_BAD_TIME)
+		return "the certificate could not be read (malformed)";
+
+	snprintf(other, sizeof(other),
+	         "the TLS conversation failed (BearSSL error %d)", e);
+	return other;
+}

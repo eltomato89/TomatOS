@@ -1,102 +1,73 @@
-/* TomatOS - fetch: retrieve a page over HTTP
-*  Desc: An HTTP client in ring 3, standing on the kernel's five TCP calls.
+/* TomatOS - fetch: retrieve a page over HTTP or HTTPS
+*  Desc: The command line face of the HTTP library, user/lib/http/http.c.
 *
 *  This program is the reason TCP is not a shell command. The kernel gained
 *  sys_resolve(), sys_connect(), sys_send(), sys_recv() and sys_close(); what
-*  sits on top of them is a text protocol and a formatter for a human reader,
-*  and neither of those has any business running with the whole address space
-*  in reach. "ping" and "nslookup" stayed in the kernel because they ARE the
-*  protocol they speak; an HTTP client is a program that happens to use one.
+*  sits on top of them is a text protocol, a TLS library and a formatter for
+*  a human reader, and none of those has any business running with the whole
+*  address space in reach. "ping" and "nslookup" stayed in the kernel because
+*  they ARE the protocol they speak; an HTTP client is a program that happens
+*  to use one.
+*
+*  The protocol itself now lives in the library -- URLs, the request, the
+*  response parser with chunked decoding, TLS through BearSSL -- because a
+*  browser will need exactly those pieces and should not have to take them
+*  out of a command line tool. What is left here is what a person at the
+*  console needs: arguments, messages, the screen, the disk.
 *
 *  ------------------------------------------------------------------------
-*  The command line: three arguments, not a URL
+*  The command line: a URL, or the three old arguments
 *  ------------------------------------------------------------------------
-*      fetch [-i] HOST [PATH] [PORT]
+*      fetch [-i] [-k] [-o FILE] URL
+*      fetch [-i] [-o FILE] HOST [PATH] [PORT]
 *
-*  A URL parser would be friendlier to type at and it was seriously
-*  considered. What settled it is what each form costs at the point where the
-*  parts are actually used:
+*  fetch used to refuse URLs: splitting one meant a parser, and the three
+*  parts typed apart were exactly what the calls wanted. Redirects changed
+*  that. A Location: header IS a URL, often a relative one, so a URL parser
+*  had to exist anyway, and with it typing one is free. "https://" is also
+*  the only way to say "use TLS" that anybody would guess.
 *
-*    - sys_resolve() wants the host as a NUL terminated string of its own.
-*      With separate arguments argv[1] IS that string -- the kernel wrote the
-*      terminator when it built the argument vector. Splitting
-*      "example.com/index.html" means either writing a NUL into argv, which
-*      is memory this program did not create and has no promise about, or
-*      copying the host into a fixed buffer, which then needs its own length
-*      limit and its own error message for exceeding it.
-*    - The three parts are three things. A URL packs them into one string
-*      with punctuation, and the whole of the parser's output is the three
-*      strings that were typed in the first place, one character apart.
-*
-*  So the parts are typed apart. The one concession is that a URL is
-*  RECOGNISED and answered with the right form (see main()), because the
-*  alternative -- handing "example.com/index.html" to the resolver and
-*  printing "no such name" -- is a confusing way to report a punctuation
-*  mistake.
-*
-*  A host that is already a dotted quad is parsed here rather than sent to
-*  sys_resolve(). That is not an optimisation, it is what makes
-*  "fetch 10.0.2.2 / 8080" work on a machine that has an address but no DNS
-*  server yet -- the resolver would answer SYS_ENETDOWN for a name that never
-*  needed resolving.
+*  The old form still works and still means plain HTTP: one argument is a
+*  URL (http:// assumed when no scheme is given, so "example.com/x" works),
+*  two or three are HOST PATH PORT as before. Scripts and fingers that know
+*  "fetch 10.0.2.2 / 8080" keep working.
 *
 *  ------------------------------------------------------------------------
-*  Why HTTP/1.0
+*  HTTPS, and -k
 *  ------------------------------------------------------------------------
-*  HTTP/1.1 is the version everything speaks, and it is the wrong one to ask
-*  for here. 1.1 obliges the CLIENT to handle two things this program would
-*  otherwise not need to know about:
+*  An https URL gets TLS 1.2 and the server's certificate checked against
+*  Mozilla's list of roots: the chain, the signatures, the dates and the
+*  name. A certificate that fails any of it ends the fetch with the reason
+*  in words ("the certificate has expired", "issued for a different name"),
+*  before the request is sent -- a page from a server that cannot prove who
+*  it is is not shown at all.
 *
-*    - chunked transfer encoding, where the body arrives as a sequence of
-*      hex length prefixes and their payloads and a zero length chunk ends
-*      it. That is a second parser, with its own boundary cases, for the sole
-*      purpose of finding the end of something.
-*    - persistent connections. A 1.1 server keeps the connection open after
-*      the response, so "the peer closed" no longer means "the body ended",
-*      and the client must know the length in advance -- from Content-Length
-*      or from the chunk framing -- or it hangs.
-*
-*  HTTP/1.0 has neither. The body runs from the blank line after the headers
-*  to the moment the server closes the connection, and "the server closed the
-*  connection" is exactly what sys_recv() returning 0 already reports. The
-*  end of the body costs no code at all, which is the whole argument.
-*
-*  The request carries a Host: header even so, which 1.0 does not require.
-*  Name based virtual hosting means one address serves many sites and the
-*  server picks between them by that header alone; without it, most of the
-*  interesting servers on the internet answer with somebody else's page, or
-*  with 400. It also carries Connection: close, which is redundant under 1.0
-*  -- closing is the default when the client did not ask otherwise -- and
-*  which is sent anyway because a server that decides to hold the connection
-*  open is the one failure mode that would leave this program blocked in
-*  sys_recv() with nothing to report.
+*  -k turns the check off. It exists for test servers with a certificate of
+*  their own making, and the line that reports the handshake says, every
+*  time, that nothing was checked. It is not a way to "make an error go
+*  away": with -k, anybody between here and the server can read the page and
+*  change it.
 *
 *  ------------------------------------------------------------------------
-*  Where the headers end, and the bug that is worth the state machine
+*  Redirects are followed
 *  ------------------------------------------------------------------------
-*  The response is a status line, then headers, then a blank line, then the
-*  body. The blank line is "\r\n\r\n" -- four bytes -- and TCP has no
-*  obligation whatsoever to deliver them in one piece. A server that sends
-*  the header block and the body in separate segments will routinely split
-*  them, and a client that searches each received chunk for those four bytes
-*  works perfectly against one server and prints its own headers as page text
-*  against the next one. That is the classic defect in a first HTTP client
-*  and it is not reliably reproducible, which is what makes it expensive.
+*  This used to be a decision against: most redirects went to https, which
+*  this machine could not speak, so following them mostly moved the same
+*  error one connection later. With TLS that reason is gone. 301, 302, 303,
+*  307 and 308 are followed, up to FETCH_HOPS of them -- a loop between two
+*  addresses ends there and says so. Each hop's status line is printed,
+*  then where it leads; its body (a stub nobody reads) is not. -o applies to
+*  the page at the end of the chain.
 *
-*  The cure is to never look at a chunk. feed() below consumes ONE BYTE AT A
-*  TIME and keeps its state -- which line it is on, how much of that line it
-*  has -- in file scope variables that survive between calls. A split at any
-*  offset is then not a case at all: the second call resumes exactly where the
-*  first stopped. There is no chunk boundary in the parser because the parser
-*  never sees a chunk.
-*
-*  The blank line is found by counting, not by matching: a header line is
-*  ended by '\n', '\r' is discarded wherever it appears in the header block,
-*  and a line that ends having collected no characters IS the blank line.
-*  That accepts "\r\n\r\n" and also bare "\n\n", which is what a server
-*  hand-written against nc tends to emit, and it holds for a header line
-*  longer than the line buffer as well: the buffer stops growing but the line
-*  is still not empty, so the split cannot be triggered by a truncation.
+*  ------------------------------------------------------------------------
+*  Nothing waits
+*  ------------------------------------------------------------------------
+*  The library never blocks -- every network call answers SYS_EAGAIN instead
+*  -- so the waiting happens here, in a loop that steps the request, sleeps
+*  FETCH_POLL_MS when nothing moved, and looks at the keyboard every turn.
+*  A key stops the fetch at any point: during the name lookup, a handshake
+*  with a server that has gone quiet, or a page that will not end. With the
+*  old blocking calls a stuck receive could only be waited out.
 *
 *  ------------------------------------------------------------------------
 *  A page can be a JPEG
@@ -121,25 +92,10 @@
 *  The status line is always printed. A 404 or a 500 is the server answering
 *  the question that was asked; the transaction succeeded and the exit status
 *  says so. Exit 1 is kept for the cases where no answer arrived or the
-*  answer was cut off -- the name did not resolve, the connection failed, the
-*  stream ended inside the headers, a key press stopped the transfer. A
-*  program that treated a 404 as its own failure would be lying about which
-*  side of the wire the problem is on.
-*
-*  A redirect is NOT followed, and that is a decision rather than an omission:
-*
-*    - following one means a second round of resolve/connect/send/receive, a
-*      hop counter to stop a redirect loop, and a rule for the relative form
-*      ("Location: /elsewhere") that is a URL parser again;
-*    - and the overwhelming majority of redirects on today's internet are
-*      http -> https, which this program cannot follow at any hop count,
-*      because there is no TLS on this machine and no prospect of one. An
-*      automatic follower would therefore mostly turn one clear message into
-*      the same message one connection later.
-*
-*  So the target is printed, in full, as the thing to type next -- and when
-*  it is an https:// target, the reason it cannot be typed next is printed
-*  with it.
+*  answer was cut off -- the name did not resolve, the connection or the
+*  certificate failed, the stream ended inside the response, a key press
+*  stopped the transfer. A program that treated a 404 as its own failure
+*  would be lying about which side of the wire the problem is on.
 *
 *  ------------------------------------------------------------------------
 *  -o FILE: keeping the page instead of watching it go past
@@ -154,28 +110,31 @@
 *  Four decisions make up the feature, and each of them is a refusal to guess:
 *
 *    1. ONLY A 200 IS WRITTEN. 200 is the one code that means "here is the
-*       thing you asked for". A 404's body is an error page, a 301's is a stub
-*       nobody reads, and a reply that does not begin with "HTTP/" is not a
-*       response at all. In each of those cases the file is never created and
-*       the body is printed on the screen instead -- because the reader now
-*       needs to SEE what the server actually sent, which is exactly the
-*       information a saved file would have hidden. And because -o asks for a
-*       file and no file was produced, that exits non-zero, unlike a plain
-*       fetch of a 404 which is a perfectly successful transaction.
+*       thing you asked for". A 404's body is an error page, a 301 that is
+*       not followed has a stub nobody reads, and a reply that does not begin
+*       with "HTTP/" is not a response at all. In each of those cases the
+*       file is never created and the body is printed on the screen instead
+*       -- because the reader now needs to SEE what the server actually
+*       sent, which is exactly the information a saved file would have
+*       hidden. And because -o asks for a file and no file was produced,
+*       that exits non-zero, unlike a plain fetch of a 404 which is a
+*       perfectly successful transaction.
 *
 *    2. AN EXISTING FILE IS NOT OVERWRITTEN. sys_fcreate() refuses one on
-*       purpose (see user/include/syscall.h) and this program does not argue with it.
-*       What arrives over a network is not known in advance -- it can be a
-*       redirect stub, a captive portal or nothing at all -- and overwriting
-*       something that is already on the disk with it, unasked, is a trade of
-*       a certainty for a guess. "rm FILE" is how one says it was meant. The
-*       check is also made BEFORE the request goes out, so a name that cannot
-*       be written is discovered without spending a connection on it.
+*       purpose (see user/include/syscall.h) and this program does not argue
+*       with it. What arrives over a network is not known in advance -- it
+*       can be a redirect stub, a captive portal or nothing at all -- and
+*       overwriting something that is already on the disk with it, unasked,
+*       is a trade of a certainty for a guess. "rm FILE" is how one says it
+*       was meant. The check is also made BEFORE the request goes out, so a
+*       name that cannot be written is discovered without spending a
+*       connection on it.
 *
 *    3. THE FILE IS CREATED WHEN THE FIRST BODY BYTE IS DUE, not at startup.
-*       A fetch that fails at the resolver or the connect then leaves nothing
-*       behind; an empty file named after a page that was never retrieved is
-*       a small lie that outlives the message explaining it.
+*       A fetch that fails at the resolver, the connect or the certificate
+*       then leaves nothing behind; an empty file named after a page that
+*       was never retrieved is a small lie that outlives the message
+*       explaining it.
 *
 *    4. A SHORT sys_fwrite() IS NOT AN ERROR, it is the volume filling up.
 *       The write loop asks again for the remainder and only a return of zero
@@ -198,6 +157,7 @@
 */
 #include "syscall.h"
 #include "lib.h"
+#include "http.h"
 
 /* Exit statuses, as in ls and cat: 0 means the exchange completed, 1 means it
 *  did not, 2 means the command line was wrong and nothing was attempted. */
@@ -205,15 +165,25 @@
 #define FETCH_FAILED       1
 #define FETCH_USAGE        2
 
-/* The port assumed when none is given, and the range one may be given in. */
+/* The port of the old HOST PATH PORT form when none is given, and the range
+*  one may be given in. */
 #define FETCH_PORT         80
 #define FETCH_PORT_MAX     65535
 
-/* How much is asked for in one sys_recv(). A short return is normal and the
-*  loop simply asks again, so this is a throughput knob and nothing else: it
-*  is comfortably above one TCP segment, so an ordinary page costs a handful
-*  of traps rather than one per segment. */
-#define FETCH_RECV         2048
+/* How many redirects are followed before the chain is called a loop. Five
+*  is what curl's documentation suggests for interactive use and more than
+*  any well-run site needs (http -> https -> www. is three). */
+#define FETCH_HOPS         5
+
+/* How long the loop sleeps when a step moved nothing. Short enough that a
+*  page arriving in a stream of segments is not slowed by it noticeably --
+*  every step that DID move something is followed by the next at once -- and
+*  long enough that waiting for a slow server costs no processor. */
+#define FETCH_POLL_MS      10
+
+/* What the server is told this is. Some servers answer 403 to a request with
+*  no User-Agent at all, and Wikipedia asks for one that names the client. */
+#define FETCH_AGENT        "TomatOS-fetch/2.0"
 
 /* How much filtered output is staged before it is handed to the kernel. One
 *  sys_write() per 512 characters instead of one sys_putch() per character --
@@ -221,20 +191,6 @@
 *  byte. Well under the 1023 characters sys_write() accepts, so a full buffer
 *  is never refused. Copied from cat, for the same reason cat has it. */
 #define FETCH_OUT          512
-
-/* One line of the header block. Long enough for any status line and for the
-*  headers that matter here; a Set-Cookie can exceed it, and losing the tail
-*  of one is harmless because nothing in this program acts on it. What must
-*  NOT happen is that an over-long line breaks the header/body split, and it
-*  cannot: see the note on counting rather than matching, above. */
-#define FETCH_LINE         1024
-
-/* The request, and the redirect target kept out of a Location: header. */
-#define FETCH_REQUEST      768
-#define FETCH_LOCATION     512
-
-/* "host:port/path" as it is echoed in the trailer. */
-#define FETCH_TARGET       256
 
 /* How much body is staged before it is handed to sys_fwrite(). The kernel
 *  moves at most SYS_READ_MAX (4096) bytes per call and the filesystem writes
@@ -248,65 +204,54 @@
 *  note at the top on why -o writes nothing for any other. */
 #define FETCH_STATUS_OK    200
 
+/* Where fetch's own messages wrap: the width every message in this file is
+*  written to, so the sentences that come out of the HTTP and TLS libraries
+*  line up with the rest. */
+#define FETCH_WIDTH        72
+#define FETCH_INDENT       "       "
+
 /* cat's filter, byte for byte. */
 #define FETCH_FIRST_PRINT  0x20
 #define FETCH_LAST_PRINT   0x7E
 #define FETCH_REPLACEMENT  '.'
-
-/* sys_send() is documented to take fewer bytes than offered, which the loop
-*  in send_all() handles by asking again. It is not documented to take NONE,
-*  and if it ever does, a loop that assumes progress becomes a ring 3 spin
-*  with a wedged command and no way to type anything at it. So a stall is
-*  bounded: at most this many refusals, this many milliseconds apart. */
-#define FETCH_SEND_STALLS  200
-#define FETCH_SEND_PAUSE   10
-
-/* Where feed() is in the response. */
-#define ST_STATUS          0     /* still on the first line              */
-#define ST_HEADER          1     /* in the header block                  */
-#define ST_BODY            2     /* past the blank line; this is content */
 
 
 /* ------------------------------------------------------------------ */
 /* State                                                               */
 /* ------------------------------------------------------------------ */
 
-/* Every buffer here is at file scope, i.e. in .bss. That started as a
-*  necessity -- the user stack was ONE 4 KiB page, and the pair below would
-*  have run off its bottom into the guard page -- and stays as a preference
-*  now that the stack is 64 KiB (src/kernel/tasks.c): .bss costs nothing in
-*  the file on disk, the loader zeroes the difference between p_filesz and
-*  p_memsz. */
-static char recv_buf[FETCH_RECV];
+/* The request in flight -- the library's struct, which carries the parser,
+*  the URL and 4 KiB of receive buffer. In .bss, as every buffer here is:
+*  that started when the user stack was one 4 KiB page and stays as a
+*  preference now that it is 64 KiB (src/kernel/tasks.c), because .bss costs
+*  nothing in the file on disk. */
+static http_request req;
+static http_url next_url;               /* where the current reply redirects */
+static char target[HTTP_URL_MAX];       /* the URL, as text, for messages    */
+
 static char out_buf[FETCH_OUT + 1];      /* +1 for the NUL sys_write() wants */
-static char line_buf[FETCH_LINE];
-static char request[FETCH_REQUEST];
-static char location[FETCH_LOCATION];
-static char target[FETCH_TARGET];
 static char file_buf[FETCH_FILE];        /* body on its way to the disk      */
 
 static int out_held;                     /* characters staged in out_buf     */
-static int line_held;                    /* characters of the current line   */
-static int line_cut;                     /* that line was longer than fits   */
-static int state;                        /* ST_*                             */
 
 static int show_headers;                 /* -i was given                     */
-static int status_code = -1;             /* from the status line, -1 if none */
-static int not_http;                     /* the reply did not begin "HTTP/"  */
+static int insecure;                     /* -k was given                     */
+static int hops;                         /* redirects followed so far        */
+static int following;                    /* this reply is a redirect we take */
 
 /* -o. out_path is the name that was given, or 0 when the body goes to the
 *  screen as it always did -- so "out_path != 0" is the whole test for "this
 *  is a fetch that is meant to produce a file".
 *
-*  The three flags below are not one enum because they answer three different
-*  questions and a run can be in more than one of the states at once:
+*  The flags below are not one enum because they answer different questions
+*  and a run can be in more than one of the states at once:
 *
-*    to_file      where feed() sends a body byte right now. Decided once, at
-*                 the blank line, when the status code is finally known.
+*    to_file      where a body byte goes right now. Decided once, when the
+*                 headers are over and the status code is finally known.
 *    file_made    the file exists on the disk because this program created it.
 *                 What separates "nothing was written" from "something was".
 *    file_stop    writing has stopped and the reason has already been printed.
-*                 The receive loop watches this and gives up the transfer.
+*                 The main loop watches this and gives up the transfer.
 */
 static const char *out_path;             /* -o FILE, or 0                    */
 static int to_file;                      /* body bytes go to the file        */
@@ -316,10 +261,7 @@ static int file_refused;                 /* -o given, nothing may be saved   */
 static unsigned long file_written;       /* body bytes actually on the disk  */
 static int file_held;                    /* body bytes staged in file_buf    */
 
-static unsigned long received;           /* bytes off the wire, all of them  */
-static unsigned long body_bytes;         /* bytes after the blank line       */
 static unsigned long hidden;             /* body bytes not shown as themselves */
-static unsigned long dropped;            /* header bytes past FETCH_LINE     */
 static int at_margin = 1;                /* is the cursor at the left edge?  */
 
 
@@ -394,20 +336,18 @@ static void net_putc(unsigned char c, int count)
 	if(count) hidden++;
 }
 
-/* Prints the line currently in line_buf -- the status line, or a header
-*  under -i. Filtered like everything else that arrived from the network:
-*  the reason phrase and the header values are strings a server chose, and a
+/* Prints a line of the response head -- the status line, or a header under
+*  -i. Filtered like everything else that arrived from the network: the
+*  reason phrase and the header values are strings a server chose, and a
 *  server that puts a backspace in one must not be able to walk the cursor
 *  over the shell's screen. */
-static void show_line(void)
+static void show_line(const char *line, int cut)
 {
-	int i;
-
-	for(i = 0; i < line_held; i++) net_putc((unsigned char)line_buf[i], 0);
+	while(*line != '\0') net_putc((unsigned char)*line++, 0);
 
 	/* Said rather than hidden: a truncated header shown as if it were whole
 	*  would be a quiet lie about what the server sent. */
-	if(line_cut) out_text(" [...]");
+	if(cut) out_text(" [...]");
 
 	out_putc('\n');
 	at_margin = 1;
@@ -417,6 +357,46 @@ static void show_line(void)
 /* ------------------------------------------------------------------ */
 /* The file side, when -o was given                                    */
 /* ------------------------------------------------------------------ */
+
+/* "fetch: " and text, wrapped at FETCH_WIDTH with the continuation lines
+*  indented under it, as every hand-written message here is. For sentences
+*  this file did not write: the libraries' error texts, the TLS summary. */
+static void say(const char *text)
+{
+	char word[FETCH_WIDTH + 1];
+	const char *s;
+	int col;
+	int len;
+
+	printf("fetch:");
+	col = 6;
+
+	for(s = text; *s != '\0'; )
+	{
+		while(*s == ' ') s++;
+		if(*s == '\0') break;
+
+		len = 0;
+		while(s[len] != '\0' && s[len] != ' ' && len < FETCH_WIDTH) len++;
+		memcpy(word, s, (size_t)len);
+		word[len] = '\0';
+		s += len;
+
+		if(col + 1 + len > FETCH_WIDTH)
+		{
+			printf("\n%s", FETCH_INDENT);
+			col = (int)sizeof(FETCH_INDENT) - 1;
+		} else {
+			printf(" ");
+			col++;
+		}
+
+		printf("%s", word);
+		col += len;
+	}
+
+	printf("\n");
+}
 
 /* Every message about the file goes through the same explain() the network
 *  errors use, so that "fetch: OUT.TXT: ..." reads the same whether the disk
@@ -563,100 +543,77 @@ static void file_not_saved(void)
 
 	break_line();
 
-	if(not_http)
+	if(req.parser.not_http)
 	{
 		printf("fetch: nothing is written to %s -- the reply is not an HTTP\n",
 		       out_path);
 		printf("       response, so there is no body to separate from it.\n");
 	}
-	else if(status_code < 0)
+	else if(req.parser.status < 0)
 	{
 		printf("fetch: nothing is written to %s -- the status line could not\n",
 		       out_path);
 		printf("       be read, so what follows is not known to be the page.\n");
 	} else {
 		printf("fetch: the server answered %d, not %d, so nothing is written\n",
-		       status_code, FETCH_STATUS_OK);
+		       req.parser.status, FETCH_STATUS_OK);
 		printf("       to %s. What follows is the body it sent instead.\n",
 		       out_path);
 	}
 }
 
 
+
 /* ------------------------------------------------------------------ */
-/* Reading the response                                                */
+/* What the parser hands over                                          */
 /* ------------------------------------------------------------------ */
 
-/* The three digits after the first space of "HTTP/1.1 200 OK". Returns -1
-*  for anything that is not shaped like that, which is then reported as an
-*  unreadable status line rather than guessed at. */
-static int status_from(const char *line)
+/* Is the reply that just finished its headers a redirect this fetch will
+*  follow? Decided at the end of the head, before any body arrives, so the
+*  body of a hop never reaches the screen or the file. next_url is filled
+*  in when the answer is yes. */
+static int will_follow(void)
 {
-	const char *p;
-	int code;
-	int i;
+	const http_parser *p = &req.parser;
 
-	p = strchr(line, ' ');
-	if(p == 0) return -1;
-	p++;
+	if(p->status != 301 && p->status != 302 && p->status != 303 &&
+	   p->status != 307 && p->status != 308) return 0;
 
-	code = 0;
-	for(i = 0; i < 3; i++)
-	{
-		if(p[i] < '0' || p[i] > '9') return -1;
-		code = code * 10 + (p[i] - '0');
-	}
+	if(p->location[0] == '\0' || p->location_cut) return 0;
+	if(hops >= FETCH_HOPS) return 0;
 
-	return code;
+	return http_url_join(&next_url, &req.url, p->location) == 0;
 }
 
-static char lower(char c)
+/* The status line: always shown, and flushed at once -- on a slow server it
+*  is the only sign of life for as long as the body takes. An interim 1xx
+*  line comes through here too, followed later by the real one. */
+static void on_status(void *user, const char *line, int cut)
 {
-	if(c >= 'A' && c <= 'Z') return (char)(c - 'A' + 'a');
-	return c;
+	(void)user;
+
+	show_line(line, cut);
+	out_flush();
 }
 
-/* If the line is the named header, returns a pointer to its value with the
-*  leading whitespace stepped over; 0 otherwise. The comparison is case
-*  insensitive because header names are: "Location", "location" and
-*  "LOCATION" are the same header, and servers do not agree on which to
-*  send. */
-static const char *header_value(const char *line, const char *name)
+static void on_header(void *user, const char *line, int cut)
 {
-	size_t n;
-	size_t i;
-	const char *v;
+	(void)user;
 
-	n = strlen(name);
-
-	for(i = 0; i < n; i++)
-	{
-		if(line[i] == '\0') return 0;
-		if(lower(line[i]) != lower(name[i])) return 0;
-	}
-
-	if(line[n] != ':') return 0;
-
-	v = line + n + 1;
-	while(*v == ' ' || *v == '\t') v++;
-	return v;
+	if(show_headers) show_line(line, cut);
 }
 
-/* The line just completed is the first one. Either it names the protocol, or
-*  this is not an HTTP server and there are no headers to strip -- in which
-*  case everything that arrived is content and the line itself is the start
-*  of it. Stripping "up to the first blank line" from a reply that has no
-*  header block would eat real bytes, and this program's one promise about
-*  bytes it does not show is that it says so. */
-static void status_line_done(void)
+/* The head is over and not one byte of the body has been handed out yet:
+*  the one moment where the body's destination can be decided without
+*  routing a byte the wrong way. */
+static void on_head_done(void *user)
 {
-	int i;
+	const http_parser *p = &req.parser;
 
-	if(strncmp(line_buf, "HTTP/", 5) != 0)
+	(void)user;
+
+	if(p->not_http)
 	{
-		not_http = 1;
-		state = ST_BODY;
-
 		out_flush();
 		printf("fetch: the reply does not begin with \"HTTP/\", so it is not\n");
 		printf("       an HTTP response and nothing is stripped from it --\n");
@@ -665,48 +622,23 @@ static void status_line_done(void)
 		/* -o writes a page, and this is not one. Nothing is created; the
 		*  bytes go to the screen, where they can at least be looked at. */
 		if(out_path != 0) file_not_saved();
-
-		for(i = 0; i < line_held; i++) net_putc((unsigned char)line_buf[i], 1);
-		net_putc((unsigned char)'\n', 1);
-		body_bytes += (unsigned long)line_held + 1;
 		return;
 	}
 
-	status_code = status_from(line_buf);
-	show_line();
+	following = will_follow();
+	if(following) return;
 
-	/* Flushed here and not left to fill the buffer: on a slow server the
-	*  status line is the only sign of life for as long as the body takes,
-	*  and a status line sitting in a staging buffer is no sign at all. */
-	out_flush();
-
-	state = ST_HEADER;
-}
-
-/* One header line. */
-static void header_line(void)
-{
-	const char *v;
-
-	if(show_headers) show_line();
-
-	v = header_value(line_buf, "location");
-	if(v != 0) strlcpy(location, v, sizeof(location));
-}
-
-/* The blank line: the headers are over and everything after this is content.
-*
-*  This is also where -o decides, and it is the only place it could: the
-*  status code is known by now and not one byte of the body has been consumed
-*  yet, so the choice between the disk and the screen is made once and no byte
-*  can be routed the wrong way. */
-static void headers_done(void)
-{
-	state = ST_BODY;
+	if(p->compressed)
+	{
+		out_flush();
+		printf("fetch: the server compressed the body although it was asked\n");
+		printf("       not to (Content-Encoding), and fetch cannot unpack it.\n");
+		printf("       What follows is the compressed bytes.\n");
+	}
 
 	if(out_path != 0)
 	{
-		if(status_code == FETCH_STATUS_OK)
+		if(p->status == FETCH_STATUS_OK)
 		{
 			to_file = 1;
 			if(!file_begin())
@@ -714,8 +646,8 @@ static void headers_done(void)
 				/* Nothing to write to. The transfer is abandoned rather than
 				*  quietly turned back into a screen dump: -o asked for a
 				*  file, and pulling the page down to print it instead is not
-				*  what was asked for. to_file stays set so feed() drops what
-				*  is already in flight. */
+				*  what was asked for. to_file stays set so on_body() drops
+				*  what is already in flight. */
 				file_stop = 1;
 			}
 		} else {
@@ -732,211 +664,36 @@ static void headers_done(void)
 	out_flush();
 }
 
-/* Called once for every line of the header block, however many reads it took
-*  to assemble. line_held == 0 is the blank line and the end of the block --
-*  and it is reached by counting characters, so a line that overflowed
-*  line_buf still ends with line_held at the buffer's cap and can never be
-*  mistaken for the empty one. */
-static void line_done(void)
+/* Body bytes, chunked coding already removed by the parser. To the screen
+*  through the filter, or to the file unfiltered and uncounted: the filter and
+*  the "not printable" tally exist to keep the SCREEN honest about bytes it
+*  could not show, and a file shows every byte it is given. A redirect's body
+*  goes nowhere. */
+static void on_body(void *user, const unsigned char *data, unsigned long len)
 {
-	line_buf[line_held] = '\0';
+	unsigned long i;
 
-	if(state == ST_STATUS)      status_line_done();
-	else if(line_held == 0)     headers_done();
-	else                        header_line();
+	(void)user;
 
-	line_held = 0;
-	line_cut = 0;
-}
+	if(following) return;
 
-/* One byte of the header block into the current line. Bytes past the end of
-*  the buffer are counted, not silently forgotten. */
-static void line_push(char c)
-{
-	if(line_held < FETCH_LINE - 1)
+	for(i = 0; i < len; i++)
 	{
-		line_buf[line_held++] = c;
-		return;
-	}
-
-	line_cut = 1;
-	dropped++;
-}
-
-/* THE function this program is built around: everything that arrives goes
-*  through here, one byte at a time, and all of the parser's state lives
-*  outside it. Where the chunk boundaries fall is therefore not a case that
-*  has to be handled, because from in here there are no chunks.
-*
-*  Note what is NOT done to the body: nothing. Once state is ST_BODY every
-*  byte goes to the filter unexamined. '\r' is dropped in the header block
-*  because it is protocol there -- the CR of a CR LF -- and dropped in the
-*  body because cat drops it, but only the body's is counted.
-*
-*  Under -o the body goes to file_putc() instead, unfiltered and uncounted:
-*  the filter and the "not printable" tally exist to keep the SCREEN honest
-*  about bytes it could not show, and a file shows every byte it is given. */
-static void feed(const unsigned char *data, int n)
-{
-	int i;
-	unsigned char c;
-
-	for(i = 0; i < n; i++)
-	{
-		c = data[i];
-
-		if(state == ST_BODY)
+		if(to_file)
 		{
-			if(to_file)
-			{
-				/* Writing has stopped and has said why. The rest of this
-				*  chunk is dropped and the receive loop, which checks
-				*  file_stop, ends the transfer. */
-				if(file_stop) return;
-
-				body_bytes++;
-				file_putc(c);
-				continue;
-			}
-
-			body_bytes++;
-			net_putc(c, 1);
+			/* Writing has stopped and has said why. The rest is dropped
+			*  and the main loop, which checks file_stop, ends the
+			*  transfer. */
+			if(file_stop) return;
+			file_putc(data[i]);
 			continue;
 		}
 
-		if(c == '\r') continue;
-
-		if(c == '\n')
-		{
-			line_done();
-			continue;
-		}
-
-		line_push((char)c);
+		net_putc(data[i], 1);
 	}
 }
 
-
-/* ------------------------------------------------------------------ */
-/* Talking to the other end                                            */
-/* ------------------------------------------------------------------ */
-
-/* Sends the whole buffer. sys_send() returns how many bytes it TOOK, which
-*  may be fewer than were offered -- the send window is finite and the kernel
-*  is under no obligation to wait for it. A single call is therefore never
-*  enough, and getting this wrong is not a visible bug: the server receives
-*  the front of a request, finds no blank line at the end of it, and waits for
-*  the rest, so the symptom is a fetch that hangs until a timeout rather than
-*  anything that says "truncated".
-*
-*  Returns 0, or the negative error the kernel gave. */
-static int send_all(int handle, const char *buf, unsigned long len)
-{
-	unsigned long done;
-	int stalls;
-	int n;
-
-	done = 0;
-	stalls = 0;
-
-	while(done < len)
-	{
-		n = sys_send(handle, buf + done, len - done);
-
-		if(n < 0) return n;
-
-		if(n == 0)
-		{
-			/* No progress. See FETCH_SEND_STALLS. */
-			stalls++;
-			if(stalls > FETCH_SEND_STALLS) return SYS_ETIMEDOUT;
-			sys_sleep(FETCH_SEND_PAUSE);
-			continue;
-		}
-
-		/* A send that claims to have taken more than it was offered is the
-		*  one number here that came from the other side of the privilege
-		*  boundary. It cannot happen, and it is checked anyway. */
-		if((unsigned long)n > len - done) return SYS_EINVAL;
-
-		stalls = 0;
-		done += (unsigned long)n;
-	}
-
-	return 0;
-}
-
-/* Milliseconds since a mark. sys_uptime() is an int of milliseconds since
-*  boot and wraps after about 24.8 days; a negative difference means the wrap
-*  happened during the fetch, and reporting 0 ms for it is a better answer
-*  than reporting three weeks. */
-static int since(int mark)
-{
-	int now;
-
-	now = sys_uptime();
-	if(now < mark) return 0;
-	return now - mark;
-}
-
-
-/* ------------------------------------------------------------------ */
-/* Addresses                                                           */
-/* ------------------------------------------------------------------ */
-
-/* "10.0.2.2" -> 0x0A000202. Returns 1 on success, 0 if the string is not a
-*  dotted quad -- in which case it is a name and the resolver gets it.
-*
-*  Strict: four parts, one to three digits each, no part above 255, nothing
-*  before or after. "10.0.2" and "10.0.2.2." are names as far as this is
-*  concerned, and the DNS lookup that follows will say so. */
-static int parse_ipv4(const char *s, unsigned long *out)
-{
-	unsigned long ip;
-	int part;
-	int digits;
-	int value;
-
-	ip = 0;
-
-	for(part = 0; part < 4; part++)
-	{
-		if(part != 0)
-		{
-			if(*s != '.') return 0;
-			s++;
-		}
-
-		value = 0;
-		digits = 0;
-
-		while(*s >= '0' && *s <= '9')
-		{
-			value = value * 10 + (*s - '0');
-			digits++;
-			if(value > 255 || digits > 3) return 0;
-			s++;
-		}
-
-		if(digits == 0) return 0;
-
-		ip = (ip << 8) | (unsigned long)value;
-	}
-
-	if(*s != '\0') return 0;
-
-	*out = ip;
-	return 1;
-}
-
-/* Host order in, dotted quad out -- the byte order the kernel uses
-*  everywhere outside a packed header (see the README's network chapter). */
-static void print_ip(unsigned long ip)
-{
-	printf("%lu.%lu.%lu.%lu",
-	       (ip >> 24) & 0xFF, (ip >> 16) & 0xFF,
-	       (ip >> 8) & 0xFF, ip & 0xFF);
-}
+static const http_sink sink = { on_status, on_header, on_head_done, on_body };
 
 
 /* ------------------------------------------------------------------ */
@@ -945,17 +702,23 @@ static void print_ip(unsigned long ip)
 
 static void usage(void)
 {
-	printf("Syntax: fetch [-i] [-o FILE] HOST [PATH] [PORT]\n");
-	printf("          HOST     a name or a dotted quad\n");
+	printf("Syntax: fetch [-i] [-k] [-o FILE] URL\n");
+	printf("        fetch [-i] [-o FILE] HOST [PATH] [PORT]\n");
+	printf("          URL      http://... or https://...; http:// if no\n");
+	printf("                   scheme is given\n");
+	printf("          HOST     a name or a dotted quad, over plain HTTP\n");
 	printf("          PATH     what to ask for, \"/\" if not given\n");
 	printf("          PORT     the TCP port, %d if not given\n", FETCH_PORT);
 	printf("          -i       print the response headers too\n");
+	printf("          -k       https WITHOUT checking the certificate --\n");
+	printf("                   for test servers only\n");
 	printf("          -o FILE  write the body to FILE instead of the screen.\n");
 	printf("                   Only a %d is saved, and an existing FILE is\n",
 	       FETCH_STATUS_OK);
 	printf("                   never overwritten -- \"rm FILE\" first.\n");
-	printf("        The parts are separate arguments, not a URL:\n");
-	printf("          fetch example.com /index.html\n");
+	printf("        Redirects are followed, up to %d. A key stops it.\n",
+	       FETCH_HOPS);
+	printf("          fetch https://example.com/\n");
 	printf("          fetch -o /P.TXT 10.0.2.2 /page.txt 8080\n");
 }
 
@@ -1067,8 +830,34 @@ static void explain(const char *what, int rc)
 			break;
 
 		default:
-			printf("fetch: %s: failed with error %d.\n", what, rc);
+		{
+			/* The library's own errors -- TLS and HTTP -- come with a
+			*  sentence of their own. */
+			char text[256];
+			const char *why = http_strerror(rc);
+
+			if(why != 0)
+			{
+				snprintf(text, sizeof(text), "%s: %s.", what, why);
+				say(text);
+			}
+			else printf("fetch: %s: failed with error %d.\n", what, rc);
 			break;
+		}
+	}
+}
+
+
+/* Which step a failure belongs to, for the start of its message. */
+static const char *phase_name(int phase)
+{
+	switch(phase)
+	{
+	case HTTP_RESOLVING:  return req.url.host;
+	case HTTP_CONNECTING: return "connect";
+	case HTTP_HANDSHAKE:  return "TLS";
+	case HTTP_SENDING:    return "sending the request";
+	default:              return "receiving";
 	}
 }
 
@@ -1084,9 +873,13 @@ static void explain(const char *what, int rc)
 *  answered, this program did its job. */
 static void report_status(void)
 {
-	if(status_code < 0)
+	const http_parser *p = &req.parser;
+	const char *why;
+	int status = p->status;
+
+	if(status < 0)
 	{
-		if(!not_http)
+		if(!p->not_http)
 		{
 			printf("fetch: the status line could not be read. The reply began\n");
 			printf("       with \"HTTP/\" but what followed was not a code.\n");
@@ -1094,35 +887,45 @@ static void report_status(void)
 		return;
 	}
 
-	if(status_code >= 300 && status_code < 400)
+	if(status >= 300 && status < 400)
 	{
-		if(location[0] == '\0')
+		if(p->location[0] == '\0')
 		{
 			printf("fetch: %d is a redirect, but the reply named no Location:\n",
-			       status_code);
+			       status);
 			printf("       header, so there is nothing to redirect to.\n");
 			return;
 		}
 
-		printf("fetch: %d is a redirect. The page is at\n", status_code);
-		printf("         %s\n", location);
-
-		if(strncmp(location, "https:", 6) == 0)
+		if(p->location_cut)
 		{
-			printf("       which cannot be fetched from here: https means TLS\n");
-			printf("       and this machine has none. Nothing above is broken;\n");
-			printf("       the page is simply not reachable over plain HTTP.\n");
-		} else {
-			printf("       fetch does not follow redirects -- ask for that\n");
-			printf("       address directly.\n");
+			printf("fetch: %d is a redirect to an address too long to follow.\n",
+			       status);
+			return;
 		}
+
+		printf("fetch: %d is a redirect. The page is at\n", status);
+		printf("         %s\n", p->location);
+
+		if(hops >= FETCH_HOPS)
+		{
+			printf("       fetch has followed %d redirects already and stops\n"
+			       "       here -- a chain this long is usually a loop.\n",
+			       FETCH_HOPS);
+			return;
+		}
+
+		/* A redirect fetch would have followed if it could: the address
+		*  is one it cannot fetch (ftp://, a user name, IPv6). */
+		why = http_strerror(http_url_join(&next_url, &req.url, p->location));
+		if(why != 0) printf("       which fetch cannot follow: %s.\n", why);
 		return;
 	}
 
-	if(status_code >= 400)
+	if(status >= 400)
 	{
 		printf("fetch: %d is the server's answer to the request, not a fault\n",
-		       status_code);
+		       status);
 		printf("       here. What is printed above is the page it sent\n");
 		printf("       instead of the one that was asked for.\n");
 	}
@@ -1134,17 +937,21 @@ static void report_status(void)
 *  out of 1256 bytes is a page that is exactly what it appeared to be. */
 static void report_transfer(int ms)
 {
+	const http_parser *p = &req.parser;
+
 	printf("[%s: ", target);
 
-	if(status_code >= 0) printf("%d, ", status_code);
-	else                 printf("no status, ");
+	if(p->status >= 0) printf("%d, ", p->status);
+	else               printf("no status, ");
 
-	printf("%lu bytes received", received);
+	printf("%lu bytes received", req.received);
 
-	if(!not_http) printf(", %lu body", body_bytes);
+	if(!p->not_http) printf(", %lu body", p->body_bytes);
+	if(p->chunked == 1) printf(" (chunked)");
 	if(file_made) printf(", %lu written", file_written);
 	if(hidden != 0) printf(", %lu not printable", hidden);
-	if(dropped != 0) printf(", %lu dropped from an over-long line", dropped);
+	if(p->dropped != 0) printf(", %lu dropped from an over-long line", p->dropped);
+	if(hops != 0) printf(", %d redirect%s", hops, hops == 1 ? "" : "s");
 
 	printf(", %d ms]\n", ms);
 }
@@ -1242,36 +1049,193 @@ static int prepare_output(void)
 }
 
 
+
+/* ------------------------------------------------------------------ */
+/* Running one request                                                 */
+/* ------------------------------------------------------------------ */
+
+/* Milliseconds since a mark. sys_uptime() is an int of milliseconds since
+*  boot and wraps after about 24.8 days; a negative difference means the wrap
+*  happened during the fetch, and reporting 0 ms for it is a better answer
+*  than reporting three weeks. */
+static int since(int mark)
+{
+	int now;
+
+	now = sys_uptime();
+	if(now < mark) return 0;
+	return now - mark;
+}
+
+/* Host order in, dotted quad out -- the byte order the kernel uses
+*  everywhere outside a packed header (see the README's network chapter). */
+static void print_ip(unsigned long ip)
+{
+	printf("%lu.%lu.%lu.%lu",
+	       (ip >> 24) & 0xFF, (ip >> 16) & 0xFF,
+	       (ip >> 8) & 0xFF, ip & 0xFF);
+}
+
+/* A phase has just ended; say what it achieved. */
+static void phase_done(int phase, int started)
+{
+	char text[HTTP_HOST_MAX + 192];
+	char tls[96];
+
+	switch(phase)
+	{
+	case HTTP_RESOLVING:
+		printf("fetch: %s is ", req.url.host);
+		print_ip(req.ip);
+		printf(", connecting to port %d\n", req.url.port);
+		break;
+
+	case HTTP_HANDSHAKE:
+		tls_describe(req.tls, tls, sizeof(tls));
+		if(insecure)
+			snprintf(text, sizeof(text), "%s -- the certificate was NOT "
+			         "checked (-k): anyone on the way could read or change "
+			         "this page", tls);
+		else
+			snprintf(text, sizeof(text), "%s, certificate verified for %s",
+			         tls, req.url.host);
+		say(text);
+		break;
+
+	case HTTP_SENDING:
+		printf("fetch: connected and %lu bytes sent in %d ms\n",
+		       req.sent, since(started));
+		break;
+
+	default:
+		break;
+	}
+}
+
+/* Steps the request until it is over, sleeping when nothing moves and
+*  watching the keyboard throughout. Returns 0 when the reply is complete,
+*  1 when it is not -- and in that case why has been printed. */
+static int run_request(int started)
+{
+	int phase;
+	int moved;
+
+	if(http_start(&req) != 0)
+	{
+		explain("the request", req.error);
+		return 1;
+	}
+
+	for(;;)
+	{
+		/* A page has no length limit, this console has no pager, and a
+		*  server can go quiet at any point: the way out is a key, and it
+		*  works in every phase now that nothing blocks. */
+		if(sys_peekch() != 0)
+		{
+			http_stop(&req);
+			out_flush();
+			if(!at_margin) printf("\n");
+			printf("fetch: stopped by a key press -- the page is incomplete.\n");
+			return 1;
+		}
+
+		phase = req.phase;
+		moved = http_step(&req);
+
+		if(req.phase != phase && req.phase != HTTP_FAILED)
+			phase_done(phase, started);
+
+		/* The disk gave up: the volume filled, a write failed, or the file
+		*  could not be created at all. All three have already printed what
+		*  happened. Pulling the rest of the page down a wire to drop it on
+		*  the floor would cost the reader time and buy nothing. */
+		if(file_stop)
+		{
+			http_stop(&req);
+			return 1;
+		}
+
+		if(req.phase == HTTP_FINISHED) return 0;
+
+		if(req.phase == HTTP_FAILED)
+		{
+			out_flush();
+			if(!at_margin) printf("\n");
+			at_margin = 1;
+			explain(phase_name(phase), req.error);
+			return 1;
+		}
+
+		if(!moved) sys_sleep(FETCH_POLL_MS);
+	}
+}
+
+
 /* ------------------------------------------------------------------ */
 /* main                                                                */
 /* ------------------------------------------------------------------ */
 
+/* The old form, HOST [PATH] [PORT], into a URL. Plain http, as it always
+*  was; a path without its leading slash gets one, as before. */
+static int legacy_url(http_url *u, const char *host, const char *path,
+                      const char *port_text)
+{
+	char text[HTTP_URL_MAX];
+	int port;
+	int n;
+
+	port = FETCH_PORT;
+
+	if(port_text != 0)
+	{
+		if(!parse_int(port_text, &port) || port < 1 || port > FETCH_PORT_MAX)
+		{
+			printf("fetch: \"%s\" is not a port number between 1 and %d.\n",
+			       port_text, FETCH_PORT_MAX);
+			return FETCH_USAGE;
+		}
+	}
+
+	if(strstr(host, "://") != 0 || strchr(host, '/') != 0)
+	{
+		printf("fetch: \"%s\" is a URL, and a URL comes alone -- the path\n",
+		       host);
+		printf("       and the port go inside it.\n");
+		return FETCH_USAGE;
+	}
+
+	n = snprintf(text, sizeof(text), "http://%s:%d%s%s", host, port,
+	             path[0] == '/' ? "" : "/", path);
+	if(n < 0 || (size_t)n >= sizeof(text))
+	{
+		printf("fetch: the host and path together are too long.\n");
+		return FETCH_USAGE;
+	}
+
+	n = http_url_parse(u, text);
+	if(n != 0)
+	{
+		printf("fetch: \"%s\": %s.\n", host, http_strerror(n));
+		return FETCH_USAGE;
+	}
+
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
-	const char *host;
-	const char *path;
-	const char *slash;
-	unsigned long ip;
-	int port;
-	int handle;
-	int rest;
-	int arg;
-	int len;
-	int rc;
-	int got;
 	int started;
 	int elapsed;
 	int failed;
+	int rest;
+	int arg;
+	int rc;
 
-	host = 0;
-	path = "/";
-	port = FETCH_PORT;
-	failed = 0;
-
-	/* The options, and they come before the host. Two of them is still not
-	*  enough to justify a parser: the loop below is the parser, it accepts
-	*  them in either order, and anything it does not recognise is a mistake
-	*  rather than a host that begins with a dash -- no such host exists. */
+	/* The options, and they come before the URL. The loop below is the
+	*  parser: it accepts them in any order, and anything it does not
+	*  recognise is a mistake rather than a host that begins with a dash --
+	*  no such host exists. */
 	arg = 1;
 
 	while(arg < argc && argv[arg][0] == '-')
@@ -1279,6 +1243,13 @@ int main(int argc, char **argv)
 		if(strcmp(argv[arg], "-i") == 0)
 		{
 			show_headers = 1;
+			arg++;
+			continue;
+		}
+
+		if(strcmp(argv[arg], "-k") == 0)
+		{
+			insecure = 1;
 			arg++;
 			continue;
 		}
@@ -1295,9 +1266,9 @@ int main(int argc, char **argv)
 			out_path = argv[arg + 1];
 
 			/* "fetch -o -i example.com" would otherwise create a file called
-			*  "-i" and then fail to resolve "example.com" as a path. A file
-			*  name beginning with a dash cannot exist on a FAT volume
-			*  anyway, so this rules out nothing anybody could have meant. */
+			*  "-i" and then fetch the wrong thing. A file name beginning with
+			*  a dash cannot exist on a FAT volume anyway, so this rules out
+			*  nothing anybody could have meant. */
 			if(out_path[0] == '-')
 			{
 				printf("fetch: \"%s\" looks like an option, not a file name\n",
@@ -1327,7 +1298,7 @@ int main(int argc, char **argv)
 
 	if(rest < 1)
 	{
-		printf("fetch: no host given.\n");
+		printf("fetch: no URL given.\n");
 		usage();
 		return FETCH_USAGE;
 	}
@@ -1340,235 +1311,70 @@ int main(int argc, char **argv)
 		return FETCH_USAGE;
 	}
 
-	host = argv[arg];
-	if(rest >= 2) path = argv[arg + 1];
-
-	if(rest == 3)
+	if(rest == 1)
 	{
-		if(!parse_int(argv[arg + 2], &port) ||
-		   port < 1 || port > FETCH_PORT_MAX)
+		rc = http_url_parse(&req.url, argv[arg]);
+		if(rc != 0)
 		{
-			printf("fetch: \"%s\" is not a port number between 1 and %d.\n",
-			       argv[arg + 2], FETCH_PORT_MAX);
+			char text[160];
+
+			snprintf(text, sizeof(text), "\"%.60s\": %s.", argv[arg],
+			         http_strerror(rc));
+			say(text);
 			return FETCH_USAGE;
 		}
+	} else {
+		rc = legacy_url(&req.url, argv[arg], argv[arg + 1],
+		                rest == 3 ? argv[arg + 2] : 0);
+		if(rc != 0) return rc;
 	}
 
-	if(host[0] == '\0')
-	{
-		printf("fetch: the host is empty.\n");
-		usage();
-		return FETCH_USAGE;
-	}
-
-	/* A URL is not accepted, and is recognised so that the reader is told
-	*  the shape rather than watching the resolver fail on a name that
-	*  contains a slash. */
-	if(strncmp(host, "http://", 7) == 0 ||
-	   strncmp(host, "https://", 8) == 0 ||
-	   strchr(host, '/') != 0)
-	{
-		printf("fetch: \"%s\" is a URL; the parts are separate here.\n", host);
-		printf("       \"fetch example.com /index.html\", not\n");
-		printf("       \"fetch http://example.com/index.html\".\n");
-		return FETCH_USAGE;
-	}
-
-	/* A path must be absolute in a request line. Prepending the slash is not
-	*  a guess about what was meant -- there is no other thing "index.html"
-	*  could be asking for -- and every browser does the same. */
-	slash = (path[0] == '/') ? "" : "/";
-
-	/* Kept for the trailer, so the summary names what was actually asked for
-	*  rather than what was typed. The port is shown only when it is not the
-	*  default, since "example.com:80/" is noise. */
-	if(port == FETCH_PORT)
-		snprintf(target, sizeof(target), "%s%s%s", host, slash, path);
-	else
-		snprintf(target, sizeof(target), "%s:%d%s%s", host, port, slash, path);
+	req.flags = insecure ? HTTP_INSECURE : 0;
+	req.agent = FETCH_AGENT;
+	req.sink  = &sink;
+	req.user  = 0;
 
 	/* Before the network, not after it: see prepare_output(). */
 	if(out_path != 0 && !prepare_output()) return FETCH_FAILED;
 
 	started = sys_uptime();
 
-	/* An address that is already an address does not go to DNS. Without
-	*  this, "fetch 10.0.2.2 / 8080" on a machine with an address but no
-	*  nameserver would fail at the one step it did not need. */
-	if(!parse_ipv4(host, &ip))
-	{
-		rc = sys_resolve(host, &ip);
-		if(rc != 0)
-		{
-			explain(host, rc);
-			return FETCH_FAILED;
-		}
-	}
-
-	printf("fetch: %s is ", host);
-	print_ip(ip);
-	printf(", connecting to port %d\n", port);
-
-	handle = sys_connect(ip, port);
-	if(handle < 0)
-	{
-		explain("connect", handle);
-		return FETCH_FAILED;
-	}
-
-	/* HTTP/1.0 and a Host: header -- see the note at the top of this file
-	*  for why both, and why Connection: close is spelled out although 1.0
-	*  already implies it. The User-Agent is not decoration: a fair number of
-	*  servers answer 403 to a request that carries none. */
-	if(port == FETCH_PORT)
-		len = snprintf(request, sizeof(request),
-		               "GET %s%s HTTP/1.0\r\n"
-		               "Host: %s\r\n"
-		               "User-Agent: TomatOS-fetch/1.0\r\n"
-		               "Connection: close\r\n"
-		               "\r\n",
-		               slash, path, host);
-	else
-		len = snprintf(request, sizeof(request),
-		               "GET %s%s HTTP/1.0\r\n"
-		               "Host: %s:%d\r\n"
-		               "User-Agent: TomatOS-fetch/1.0\r\n"
-		               "Connection: close\r\n"
-		               "\r\n",
-		               slash, path, host, port);
-
-	/* snprintf() returns the length the request WOULD have had, so this is
-	*  the truncation test. A truncated request would be a GET for half a
-	*  path with no blank line after it, which the server would wait on
-	*  rather than reject. */
-	if(len < 0 || (unsigned)len >= sizeof(request))
-	{
-		printf("fetch: the request does not fit in %u bytes -- the host and\n",
-		       (unsigned)sizeof(request));
-		printf("       path together are too long.\n");
-		sys_close(handle);
-		return FETCH_FAILED;
-	}
-
-	rc = send_all(handle, request, (unsigned long)len);
-	if(rc != 0)
-	{
-		explain("sending the request", rc);
-		sys_close(handle);
-		return FETCH_FAILED;
-	}
-
-	printf("fetch: connected and %d bytes sent in %d ms\n",
-	       len, since(started));
-
-	/* The receive loop. sys_recv() returning 0 is the END OF THE STREAM --
-	*  the peer closed and everything it sent has been read -- and under
-	*  HTTP/1.0 that is precisely the end of the body. It is not "nothing
-	*  arrived yet": sys_recv() blocks, so there is no such answer. Reading
-	*  it the other way round would give a client that never terminates on a
-	*  page that ended perfectly normally. */
+	/* One request per hop. A hop that is a redirect we follow ends with
+	*  "following" set and next_url filled in; anything else is the last. */
 	for(;;)
 	{
-		/* A page has no length limit and this console has no pager, so the
-		*  way out of a stream that is longer than anybody wanted is a key.
-		*  Checked once per chunk rather than per byte: sys_peekch() is a
-		*  trap, and a trap per byte would cost more than the transfer. */
-		if(sys_peekch() != 0)
-		{
-			out_flush();
-			if(!at_margin) printf("\n");
-			printf("fetch: stopped by a key press -- the page is incomplete.\n");
-			failed = 1;
-			break;
-		}
+		http_url_format(&req.url, target, sizeof(target));
+		following = 0;
 
-		got = sys_recv(handle, recv_buf, FETCH_RECV);
+		/* "connected and sent in N ms" is about this hop's connection;
+		*  the trailer's time is the whole chain's. */
+		failed = run_request(sys_uptime());
+		if(failed || !following) break;
 
-		if(got == 0) break;
+		hops++;
+		out_flush();
+		if(!at_margin) printf("\n");
+		at_margin = 1;
 
-		if(got < 0)
-		{
-			out_flush();
-			if(!at_margin) printf("\n");
-			explain("receiving", got);
-			failed = 1;
-			break;
-		}
+		http_url_format(&next_url, target, sizeof(target));
+		printf("fetch: %d -- following it to %s\n", req.parser.status, target);
 
-		/* As in send_all(): the count crossed the privilege boundary, and
-		*  believing one larger than the buffer would mean having already
-		*  read past the end of it. */
-		if(got > FETCH_RECV)
-		{
-			out_flush();
-			if(!at_margin) printf("\n");
-			printf("fetch: the kernel returned %d bytes for a %d byte buffer.\n",
-			       got, FETCH_RECV);
-			failed = 1;
-			break;
-		}
-
-		received += (unsigned long)got;
-		feed((const unsigned char *)recv_buf, got);
-
-		/* The disk gave up: the volume filled, a write failed, or the file
-		*  could not be created at all. All three have already printed what
-		*  happened. Pulling the rest of the page down a wire to drop it on
-		*  the floor would cost the reader time and buy nothing, so the
-		*  transfer ends here. */
-		if(file_stop)
-		{
-			failed = 1;
-			break;
-		}
+		req.url = next_url;
 	}
 
-	/* The clock is read HERE, before the close and before anything is
-	*  reported, because the number is meant to answer "how long did the page
-	*  take" and sys_close() is not part of that. It waits for our FIN to be
-	*  acknowledged, which is a round trip that happens after the last byte
-	*  has already been printed -- measured on QEMU's user network that is
-	*  two seconds against a fetch of three hundred milliseconds, so counting
-	*  it would report a number that is almost entirely the goodbye. */
+	/* The clock is read HERE, before anything is reported: the number is
+	*  meant to answer "how long did the page take", redirects included. */
 	elapsed = since(started);
-
-	sys_close(handle);
 
 	/* Whatever the last chunk left staged, on either side. The tail of a page
 	*  reaches the screen -- or the disk -- this way almost always, so both of
-	*  these are the normal path and not an exceptional one.
-	*
-	*  The file is flushed after the clock has been read on purpose: elapsed
-	*  answers "how long did the page take to arrive", and the last write to a
-	*  disk this program has already finished waiting for is not part of that
-	*  question. What the write costs is not hidden -- it simply is not
-	*  reported as network time. */
+	*  these are the normal path and not an exceptional one. The file is
+	*  flushed after the clock was read: what the last write costs is not
+	*  hidden, it simply is not reported as network time. */
 	if(to_file && file_flush() != 0) failed = 1;
 
 	out_flush();
 	if(!at_margin) printf("\n");
-
-	/* A stream that ended before the blank line did not deliver a response.
-	*  Worth its own message: the trailer would otherwise report a perfectly
-	*  healthy looking byte count for a page that was never shown. */
-	if(state != ST_BODY && !failed)
-	{
-		if(received == 0)
-		{
-			/* The handshake completed and then the peer closed without
-			*  saying anything. Worth telling apart from a truncated reply:
-			*  it usually means something is listening on that port that is
-			*  not a web server. */
-			printf("fetch: the connection was accepted and then closed without\n");
-			printf("       a single byte being sent. Something is listening on\n");
-			printf("       port %d, but it did not answer an HTTP request.\n",
-			       port);
-		} else {
-			printf("fetch: the reply ended inside its headers -- there was no\n");
-			printf("       blank line, so no body was ever reached.\n");
-		}
-		failed = 1;
-	}
 
 	/* Without -o, a 404 is a successful fetch: the server answered the
 	*  question that was asked and this program printed the answer. With -o
@@ -1578,8 +1384,15 @@ int main(int argc, char **argv)
 	*  see, and it must not say "fine" about an empty hand. */
 	if(out_path != 0 && !file_made) failed = 1;
 
-	report_transfer(elapsed);
-	report_status();
+	/* The trailer and the verdict on the status only when a reply was being
+	*  read: a failed lookup, connect or handshake has said everything
+	*  already, and a trailer of zeroes would add nothing. */
+	if(req.parser.seen != 0)
+	{
+		report_transfer(elapsed);
+		if(!failed || req.parser.status >= 0) report_status();
+	}
+
 	report_file(failed);
 
 	return failed ? FETCH_FAILED : FETCH_OK;
