@@ -16,7 +16,10 @@
 *      card are driven by clocks and people the processor's cycle counter
 *      knows nothing about, so the low bits of the count at which each one
 *      arrives are noise. Where the processor has RDRAND, its output goes
-*      in as well, at boot and at every reseed.
+*      in as well, at boot and at every reseed. At boot the CMOS clock and
+*      the time stamp counter go in too. That is all: random_mix() is there
+*      for per-machine constants such as the MAC address, but nothing calls
+*      it yet, so today the MAC address is NOT part of the pool.
 *    - A KEY of 32 bytes drives ChaCha20, whose output is what callers get.
 *      The pool is folded into the key whenever enough new events have
 *      arrived, through ChaCha20 itself so that the key never contains pool
@@ -57,6 +60,26 @@
 #define DOMAIN_RESEED	1
 
 #define ROTL(v, n)	(((v) << (n)) | ((v) >> (32 - (n))))
+
+/* Zeroes key material in a buffer that is about to go out of scope.
+*
+*  A plain loop of "= 0" does not do that. The buffer is never read again,
+*  so to the compiler those are dead stores, and -O1 already drops them:
+*  objdump of chacha_block() and reseed() showed no zeroing at all. What was
+*  left on the stack for whoever reads kernel memory later was the final
+*  ChaCha state -- subtract it from the output and the key falls out -- and
+*  the reseed block, which IS the new key. A store through a volatile
+*  pointer is one the compiler must perform whatever it can prove about the
+*  object behind it, so the wipe happens because it is written, not because
+*  today's optimiser happens to keep it. */
+static void wipe(uint32_t *p, int words)
+{
+	volatile uint32_t *v;
+	int i;
+
+	v = p;
+	for(i = 0; i < words; i++) v[i] = 0;
+}
 
 #define QR(a, b, c, d)	do {					\
 		a += b; d ^= a; d = ROTL(d, 16);		\
@@ -108,7 +131,7 @@ static void chacha_block(uint32_t lo, uint32_t hi, uint32_t domain,
 	}
 
 	for(i = 0; i < 16; i++) out[i] += x[i];
-	for(i = 0; i < 16; i++) x[i] = 0;
+	wipe(x, 16);
 }
 
 static uint32_t tsc_low(void)
@@ -167,7 +190,7 @@ static void reseed(void)
 
 	chacha_block(reseeds++, tsc_low(), DOMAIN_RESEED, blk);
 	for(i = 0; i < 8; i++) key[i] = blk[i];
-	for(i = 0; i < 16; i++) blk[i] = 0;
+	wipe(blk, 16);
 
 	pool_events = 0;
 }
@@ -275,7 +298,7 @@ void random_bytes(void *out, uint32_t len)
 	chacha_block(counter_lo, counter_hi, DOMAIN_OUTPUT, blk);
 	if(++counter_lo == 0) counter_hi++;
 	for(i = 0; i < 8; i++) key[i] = blk[i];
-	for(i = 0; i < 16; i++) blk[i] = 0;
+	wipe(blk, 16);
 
 	unlock(flags);
 }

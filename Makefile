@@ -933,14 +933,24 @@ all: $(KERNEL) user
 # ldmxcsr in cpu.c, all of which handle the PROGRAMS' state -- name no
 # register and are not on the list. Symbol names in operands are stripped
 # first, so a function called fadd_something cannot trip it.
+#
+# An instruction line is recognised by the address it starts with, and the
+# address is cut off and everything after it taken as the instruction --
+# rather than reading one tab separated field -- because the two objdumps
+# lay a line out differently. GNU's (the Docker build) prints mnemonic and
+# operands in one field after the address; LLVM's (macOS's /usr/bin/objdump)
+# puts a tab between them, so a check on the second field alone saw only
+# "movaps" and let "movaps %xmm0,..." through. Symbol lines ("c0100000
+# <start>:") and headers do not start with "address:" and never get looked at.
 FP_MNEMONICS := ^f(i?ld|i?st|add|sub|mul|div|com|ucom|chs|abs|sqrt|xch|prem|scale|rndint|sin|cos|ptan|patan|yl2x|tst|xam|free|incstp|decstp|cmov)
 
 $(KERNEL): $(OBJS) $(LINKER_SCRIPT) | $(BUILD_DIR)
 	@echo "  LD      $@"
 	$(LD) $(LDFLAGS) -o $@ $(OBJS) $(LIBGCC)
-	@objdump -d --no-show-raw-insn $@ | awk -F'\t' 'NF >= 2 { \
-		ops = $$2; gsub(/<[^>]*>/, "", ops); split(ops, w, " "); \
-		if (w[1] ~ /$(FP_MNEMONICS)/ || ops ~ /%(xmm|mm[0-7]|st)/) { print; bad = 1 } } \
+	@objdump -d --no-show-raw-insn $@ | awk '/^ *[0-9a-f]+:/ { \
+		ins = $$0; sub(/^ *[0-9a-f]+:[ \t]*/, "", ins); gsub(/\t/, " ", ins); \
+		gsub(/<[^>]*>/, "", ins); split(ins, w, " "); \
+		if (w[1] ~ /$(FP_MNEMONICS)/ || ins ~ /%(xmm|mm[0-7]|st)/) { print; bad = 1 } } \
 		END { exit bad }' || { echo "  kernel.elf uses the FPU -- see the floating point check in the Makefile"; rm -f $@; exit 1; }
 	@echo "  Kernel ready: $@"
 
