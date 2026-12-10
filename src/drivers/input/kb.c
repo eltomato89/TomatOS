@@ -140,10 +140,6 @@ static const kb_altgr_key kb_altgr_keys[] =
 
 #define KB_ALTGR_KEYS (sizeof(kb_altgr_keys) / sizeof(kb_altgr_keys[0]))
 
-/* What Ctrl+C turns into -- see kb_char() -- and what scan() answers with an
-*  abandoned line. */
-#define KB_CTRL_C 3
-
 /* The character one key press produces, for both keyboards.
 *
 *  Each driver looks the key up in its own two tables and hands both answers
@@ -804,22 +800,45 @@ int console_interrupted(void)
 *  Unix shell: what was typed stays on the screen with ^C after it, and the
 *  caller gets an EMPTY line back. main() already answers an empty line with
 *  nothing but a fresh prompt, so there is no new case for it to learn.
-*  scan_h() below does the same, so a masked input can be backed out of too. */
+*  scan_h() below does the same, so a masked input can be backed out of too.
+*
+*  And Ctrl+R, which nobody types: getch() hands it over when the screen
+*  comes back to the console from a program that had it (CON_KEY_REDRAW in
+*  system.h). The line being typed was on the Terminal's window until then,
+*  and the console's screen has none of it, so the prompt and what is in
+*  the buffer are printed again on a line of their own. The prompt is the
+*  caller's, given to scan_prompt(); with none given the line alone is. */
+static const char *scan_redraw_prompt;
+
+void scan_prompt(const char *prompt)
+{
+	scan_redraw_prompt = prompt;
+}
+
 void scan(char* var)
   {
     unsigned char ky;
     static char ret[SCAN_BUFSZ];
     int i=0;
+    int j;
 
     do
     {
       ky = getch();
 
-      if(ky == KB_CTRL_C)
+      if(ky == CON_KEY_INTR)
       {
         printf("^C");
         i = 0;
         break;
+      }
+
+      if(ky == CON_KEY_REDRAW)
+      {
+        printf("\n%s", scan_redraw_prompt != 0 ? scan_redraw_prompt : "");
+        for(j = 0; j < i; j++)
+          putch(ret[j]);
+        continue;
       }
 
       if(ky >= 32 && ky != 127)
@@ -863,7 +882,7 @@ void scan(char* var)
     {
       ky = getch();
 
-      if(ky == KB_CTRL_C)
+      if(ky == CON_KEY_INTR)
       {
         printf("^C");
         i = 0;
