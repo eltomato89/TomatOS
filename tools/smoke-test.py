@@ -206,16 +206,15 @@ COMMANDS = [
     (
         "ls",
         [
-            # The header ls prints before the listing, with the path it was
-            # given -- so this is also the proof that argv arrived.
+            # The header ls prints before the listing. Without a path it
+            # lists the working directory and names it the way getcwd()
+            # does, and a program the shell starts begins at the root.
             "Directory of /",
-            # The directory the programs live in, put there from sysroot/.
-            # Upper case 8.3 on purpose, and that is the point of asserting on
-            # it: mtools writes a VFAT long name entry for anything that is not
-            # valid 8.3, and the kernel's directory reader skips those. A name
-            # that stopped being 8.3 would still be copied onto the image, take
-            # up clusters, and be invisible to every program that lists a
-            # directory -- a failure with no other symptom.
+            # The directory the programs live in, put there from sysroot/,
+            # and listed as "BIN/" -- the slash is how ls marks a
+            # directory. It is upper case 8.3 from the days when the
+            # kernel's directory reader skipped long names; since v0.8 ls
+            # lists those too (tools/smoke_steps/files.py checks one).
             "BIN",
         ],
     ),

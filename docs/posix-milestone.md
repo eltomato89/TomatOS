@@ -168,8 +168,8 @@ Collected from the streams' reports, so that nothing gets lost:
   - `fat_read`, `fat_create`, `fat_write`, `fat_truncate` and
     `fat_writable` have no kernel callers left.
   - `run_path()` in `main.c` still limits a typed command to 8 characters.
-  - Stale comments: `fat.c:489` (`sysnet_dns_take`), `syscall.c:177`
-    (the 20 is now 50), and `tools/smoke-test.py:213` (long names).
+  - Stale comments: `fat.c:489` (`sysnet_dns_take`) and `syscall.c:177`
+    (the 20 is now 50).
 
 ## How a stream finishes
 

@@ -4,11 +4,11 @@ fstest runs from /BIN (it is not a boot module) and prints "fstest: OK" when
 every check held; any "fstest: FAIL" line names the one that did not. It
 leaves two files in /fstest on purpose:
 
-  Notizen.txt          the legacy programs ls, cat, cp and rm work on it next,
-                       through the old path calls -- a long name that fits
-                       their sixteen byte directory entry, reached in any
-                       case; cp makes a copy under a long name that does not
-                       fit, which ls then shows by its 8.3 name
+  Notizen.txt          the commands ls, cat, cp and rm work on it next, the
+                       way a person would at the prompt: a long name in a
+                       subdirectory, typed in lower case and reached in any
+                       case; cp makes a copy of it under a name too long for
+                       8.3, which ls then lists by that long name
   Ein langer Name.txt  read back here on the host once QEMU has quit, with
                        mtools, which knows nothing of TomatOS: a long name the
                        kernel wrote has to be a long name to everybody else
@@ -26,10 +26,10 @@ NOTES_TEXT = "fstest was here"
 
 # Lower case only: the smoke test types with sendkey, which has no shift
 # for letters (KEYMAP in smoke-test.py). Too long for 8.3, so cp creates it
-# with a long name, and too long for the legacy listing's sixteen bytes, so
-# ls shows the 8.3 name the kernel generated for it.
+# with a long name, and ls has to list it by that name: the legacy ls saw
+# sixteen bytes of a name and showed the 8.3 alias the kernel generated
+# instead, and that would now be a regression.
 COPY_NAME = "eine-kopie-davon.txt"
-COPY_SHORT = "EINE-K~1.TXT"
 
 
 def console(servers):
@@ -39,7 +39,7 @@ def console(servers):
         ("cat /fstest/notizen.txt", [NOTES_TEXT]),
         ("cp /fstest/notizen.txt /fstest/" + COPY_NAME,
          ["cp: copied 16 bytes"]),
-        ("ls /fstest", [COPY_SHORT]),
+        ("ls /fstest", [COPY_NAME]),
         ("cat /fstest/" + COPY_NAME, [NOTES_TEXT]),
         ("rm /fstest/" + COPY_NAME, ["rm: removed"]),
     ]

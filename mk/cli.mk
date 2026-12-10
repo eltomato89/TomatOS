@@ -12,3 +12,4 @@
 # modules, and the module area pays for every byte (user/hello/hello.c
 # explains it where the code is).
 USER_FLAVOR_hello   := newlib
+USER_FLAVOR_ls      := newlib
