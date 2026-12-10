@@ -399,6 +399,7 @@ extern uint32_t task_wake_count(void);
 extern uint32_t taskmgr_task_gen(int pid);
 
 /* Milliseconds a task has spent on the CPU since it started; kinfo(TASK). */
+extern int taskmgr_task_is_user(int pid);
 extern uint32_t taskmgr_task_cpu_ms(int pid);
 
 /* A task's name and its priority; "" and 0 for a pid that names no slot. */

@@ -175,12 +175,10 @@ static int ki_task(uint32_t index, tos_ki_task *t)
 	*  image, heap and stack. The framebuffer the desktop maps lies above
 	*  RAM and is not memory it holds. A kernel task has no space and
 	*  lives on the kernel heap, which kinfo(MEM) reports as a whole. */
+	if (taskmgr_task_is_user(slot)) t->flags |= TOS_KI_TASK_USER;
 	space = taskmgr_task_space(slot);
 	if (space != 0)
-	{
-		t->flags |= TOS_KI_TASK_USER;
 		t->mem_kib = vmm_space_frames(space, DIRECT_MAP_LIMIT) * 4;
-	}
 	ki_text(t->name, (int)sizeof(t->name), taskmgr_task_name(slot));
 	return (int)sizeof(*t);
 }
@@ -396,7 +394,7 @@ static int ki_netif(uint32_t index, tos_ki_netif *n)
 	n->mtu = KI_ETH_MTU;
 	n->rx_packets = net_rx_packets();
 	n->tx_packets = net_tx_packets();
-	n->rx_dropped = net_rx_dropped();
+	n->rx_dropped = net_rx_overrun() + net_rx_dropped();
 	return (int)sizeof(*n);
 }
 

@@ -4,7 +4,8 @@
 *  The first command to type on a new machine: it says what the kernel saw
 *  before any driver had a say, so a card that does not work is either not
 *  in this list (the bus never showed it) or in it with no driver (the
-*  kernel drives an RTL8139, 10ec:8139, and UHCI USB, nothing else).
+*  kernel drives an Intel e1000 or an RTL8139 network card and UHCI USB,
+*  nothing else).
 */
 #include <stdio.h>
 #include <tomatos/sys.h>

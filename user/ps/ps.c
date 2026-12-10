@@ -49,7 +49,7 @@ int main(int argc, char **argv)
 		rc = tos_kinfo(TOS_KI_TASK, i, &t, sizeof(t));
 		if (rc < 0) break;
 
-		if (t.flags & TOS_KI_TASK_USER)
+		if ((t.flags & TOS_KI_TASK_USER) && t.state != TOS_KI_TASK_ZOMBIE)
 			siprintf(mem, "%lu", (unsigned long)t.mem_kib);
 		else
 			siprintf(mem, "-");

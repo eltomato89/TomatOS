@@ -270,6 +270,12 @@ static uint32_t task_gen[MAX_TASKS];
 *  reads it at ("ps", the Activity window). Cleared by occupy_slot(). */
 static uint32_t task_cpu_ticks[MAX_TASKS];
 
+/* Whether the slot's task was given an address space of its own: a
+*  program rather than a kernel task. Kept past the end, when the space is
+*  already gone, so that "ps" still calls an ended program a program. Set
+*  by occupy_slot(). */
+static uint8_t task_user[MAX_TASKS];
+
 /* Kills held back -- see taskmgr_task_kill(). task_nokill counts how deep
 *  the task is in sections that must not be cut short; a kill that arrives
 *  while it is above 0 is parked in task_kill_pending (with its number in
@@ -1725,6 +1731,7 @@ static void occupy_slot(int slot, const char *name, int prio, addrspace_t space)
 	*  one no search picks anyway. */
 	__asm__ __volatile__ ("pushfl; popl %0; cli" : "=r" (flags) : : "memory");
 	task_space[slot] = space;
+	task_user[slot] = (space != 0);
 	tasks[slot].state = TASK_STATE_SUSPENDED;
 	task_reserved[slot] = 0;
 	__asm__ __volatile__ ("pushl %0; popfl" : : "r" (flags) : "memory", "cc");
@@ -2471,6 +2478,15 @@ uint32_t taskmgr_task_cpu_ms(int pid)
 	if(pid < 0 || pid > MAX_TASKS-1) return 0;
 
 	return task_cpu_ticks[pid];
+}
+
+//Whether the slot's task is or was a program with a space of its own --
+//see task_user[]. 0 for a pid that names no slot.
+int taskmgr_task_is_user(int pid)
+{
+	if(pid < 0 || pid > MAX_TASKS-1) return 0;
+
+	return task_user[pid];
 }
 
 //A task's name and priority, for kinfo(TASK). "" and 0 for a pid that names

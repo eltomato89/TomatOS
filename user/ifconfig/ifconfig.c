@@ -90,7 +90,7 @@ static int show(void)
 	if (rc == -TOS_ENOENT)
 	{
 		iprintf("ifconfig: no network card is driven -- \"lspci\" shows what\n");
-		iprintf("          the bus has (the kernel drives an RTL8139, 10ec:8139).\n");
+		iprintf("          the bus has (the kernel drives e1000 and RTL8139).\n");
 		return IFC_FAILED;
 	}
 	if (rc < 0)
