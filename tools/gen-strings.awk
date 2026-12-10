@@ -13,9 +13,26 @@
 # A line that is not "KEY = text" with KEY of A-Z, 0-9 and _ stops the
 # build with the line number, rather than becoming a key nobody can name.
 
-function cstr(s) {
-	gsub(/"/, "\\\"", s)
-	return "\"" s "\""
+# The text as a C literal that means what strtab.c's unescape() makes of
+# the same text read from a file: \n, \t and \\ are escapes there and stay
+# them here; any other backslash is a backslash, and a quote is a quote.
+function cstr(s,    out, i, c, d) {
+	out = ""
+	for (i = 1; i <= length(s); i++) {
+		c = substr(s, i, 1)
+		d = substr(s, i + 1, 1)
+		if (c == "\\" && (d == "n" || d == "t" || d == "\\")) {
+			out = out c d
+			i++
+		} else if (c == "\\") {
+			out = out "\\\\"
+		} else if (c == "\"") {
+			out = out "\\\""
+		} else {
+			out = out c
+		}
+	}
+	return "\"" out "\""
 }
 
 BEGIN {

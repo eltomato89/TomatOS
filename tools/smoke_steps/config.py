@@ -132,6 +132,10 @@ def console_session(ctx):
     keys.run(ctx, "date", [" UTC 20"])
     keys.run(ctx, "sysconf -r", ["read %s again" % CONFIG])
     keys.run(ctx, "date", [" %s 20" % zone])
+    # "sysconf -r" read the file again, and the file says the hostname
+    # written above: put the running system's name back, as promised.
+    keys.run(ctx, "sysconf hostname tomatos",
+             ["hostname = tomatos (until the reboot)"])
     ctx.report("date", "%s, UTC after timezone UTC0, %s again" % (zone, zone))
 
 

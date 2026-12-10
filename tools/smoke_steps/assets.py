@@ -61,14 +61,16 @@ def console(servers):
 def console_session(ctx):
     # The first desktop of the boot printed it, long before this hook; the
     # whole log is searched.
-    text = ctx.expect("the desktop's start line saying all eight faces "
-                      "came from files (desk_init(), gfx_load_stats())",
-                      GUI_LINE, 0)
-    match = re.search(r"gui: 8 fonts, (\d+) pictures", text)
+    ctx.expect("the desktop's start line saying all eight faces "
+               "came from files (desk_init(), gfx_load_stats())",
+               GUI_LINE, 0)
+    match = ctx.wait_line("the desktop's start line did not say how many "
+                          "pictures came from files",
+                          r"gui: 8 fonts, (\d+) pictures")
     wanted = _wanted_pictures()
-    if match is None or int(match.group(1)) < wanted:
+    if int(match.group(1)) < wanted:
         raise ctx.failure("the desktop loaded %s pictures from files, it "
                           "should have at least %d: the wallpaper, the "
                           "volume and one icon per dock entry"
-                          % (match.group(1) if match else "no", wanted))
+                          % (match.group(1), wanted))
     ctx.report("gui assets", "8 fonts, %s pictures" % match.group(1))

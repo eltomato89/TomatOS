@@ -553,6 +553,24 @@ class StepContext(object):
     def mark(self):
         return len(read_log(self.log_path))
 
+    def wait_line(self, what, pattern, since=0, seconds=5.0):
+        """The first match of the regex pattern in the log after since,
+        waited for briefly.
+
+        For a line whose front expect() has already seen: COM1 is written
+        a character at a time, so a number at the end of the line can
+        still be on its way when expect() returns. Raises a StepFailure
+        naming what if the match has not come after seconds.
+        """
+        deadline = time.time() + seconds
+        while True:
+            match = re.search(pattern, read_log(self.log_path)[since:])
+            if match is not None:
+                return match
+            if time.time() >= deadline:
+                raise StepFailure(what)
+            time.sleep(0.1)
+
     def report(self, label, detail=""):
         print("  ok      : %-14s %.1f s%s"
               % (label, time.time() - self.started,

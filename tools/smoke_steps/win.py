@@ -37,25 +37,10 @@ def _window_number(ctx, since):
     ctx.expect("wdemo to put up its window -- win_create() from a "
                "program started in the Terminal",
                "wdemo: window up (window ", since)
-    # expect() returns as soon as the needle is in the log, which can be
-    # before the rest of the line is: COM1 is written a character at a
-    # time. So the number is waited for, briefly, rather than read at once.
-    deadline = time.time() + 5.0
-    while True:
-        text = read_log_text(ctx)
-        match = re.search(r"wdemo: window up \(window (\d+),", text[since:])
-        if match is not None:
-            return match.group(1)
-        if time.time() >= deadline:
-            raise ctx.failure("wdemo said its window was up but not which one")
-        time.sleep(0.1)
-
-
-def read_log_text(ctx):
-    """The log as the harness's read_log() gives it -- CRs taken out, so
-    that offsets from ctx.mark() mean the same here."""
-    with open(ctx.log_path, "rb") as handle:
-        return handle.read().decode("utf-8", errors="replace").replace("\r", "")
+    # The number at the end of the line may still be on its way.
+    return ctx.wait_line("wdemo said its window was up but not which one",
+                         r"wdemo: window up \(window (\d+),",
+                         since).group(1)
 
 
 def desktop(ctx):

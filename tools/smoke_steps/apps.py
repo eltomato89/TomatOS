@@ -45,14 +45,14 @@ DESKTOP_UP = "gui: desktop up"
 def _start(ctx, name, command):
     since = ctx.mark()
     ctx.monitor.type_line(command)
-    text = ctx.expect("%s to put up its window -- a program started in the "
-                      "Terminal" % name, "%s: window up (window " % name,
-                      since)
-    match = re.search(r"%s: window up \(window (\d+)," % name, text[since:])
-    if match is None:
-        raise ctx.failure("%s said its window was up but not which one"
-                          % name)
-    number = match.group(1)
+    ctx.expect("%s to put up its window -- a program started in the "
+               "Terminal" % name, "%s: window up (window " % name,
+               since)
+    # The number at the end of the line may still be on its way.
+    number = ctx.wait_line("%s said its window was up but not which one"
+                           % name,
+                           r"%s: window up \(window (\d+)," % name,
+                           since).group(1)
     ctx.expect("the desktop to show %s's window (wm_poll(), wm_map())"
                % name, "gui: window %s opened" % number, since)
     ctx.expect("the prompt to come back in the Terminal after \"%s\""
