@@ -16,7 +16,9 @@
 *      every other connection slot is taken: the slot is still the
 *      socket's, ENOBUFS for the one too many, and the page reads whole
 *    - the closed port: ECONNREFUSED from a blocking connect, and from a
-*      non-blocking one POLLOUT with POLLERR and SO_ERROR ECONNREFUSED
+*      non-blocking one POLLOUT with POLLERR and SO_ERROR ECONNREFUSED --
+*      or ECONNREFUSED from connect() again, once, after which the next
+*      connect() starts a new handshake
 *    - the errors for descriptors that are not sockets, families and types
 *      there are none of, and options nobody knows
 *
@@ -378,6 +380,36 @@ static void test_refused(int port)
 		check(rc == TOS_ECONNREFUSED, "SO_ERROR says ECONNREFUSED", rc);
 		rc = so_error(fd);
 		check(rc == 0, "SO_ERROR is cleared by reading it", rc);
+
+		tos_close(fd);
+	}
+
+	/* The other way to learn the outcome: connect() again, which says
+	*  what SO_ERROR would have, and clears it. The connect() after that
+	*  starts a new handshake, refused in its turn. */
+	fd = tos_socket(TOS_AF_INET, TOS_SOCK_STREAM | TOS_SOCK_NONBLOCK, 0);
+	if (fd >= 0)
+	{
+		rc = tos_connect(fd, &sa, sizeof(sa));
+		check(rc == -TOS_EINPROGRESS, "a non-blocking connect(), to ask twice",
+		      rc);
+
+		revents = wait_for(fd, TOS_POLLOUT);
+		check(revents & TOS_POLLOUT, "poll(POLLOUT) once refused", revents);
+
+		rc = tos_connect(fd, &sa, sizeof(sa));
+		check(rc == -TOS_ECONNREFUSED, "connect() again says ECONNREFUSED", rc);
+		rc = so_error(fd);
+		check(rc == 0, "SO_ERROR is cleared by that connect()", rc);
+
+		rc = tos_connect(fd, &sa, sizeof(sa));
+		check(rc == -TOS_EINPROGRESS, "the connect() after it starts afresh",
+		      rc);
+		revents = wait_for(fd, TOS_POLLOUT);
+		check((revents & TOS_POLLOUT) && (revents & TOS_POLLERR),
+		      "poll() says the new one was refused too", revents);
+		rc = tos_connect(fd, &sa, sizeof(sa));
+		check(rc == -TOS_ECONNREFUSED, "and connect() says so again", rc);
 
 		tos_close(fd);
 	}

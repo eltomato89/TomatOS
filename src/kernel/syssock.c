@@ -388,9 +388,9 @@ static int sysnet_resolve(const char *name, uint32_t *result)
 *  ERRORS THAT HAPPEN WHILE NOBODY ASKS -- a non-blocking connect() refused
 *  while the program was in poll(), a reset while it waited for data -- are
 *  kept in error, which is SO_ERROR and what POLLERR stands for. Whichever
-*  call reports one first clears it -- getsockopt(SO_ERROR), recv() or
-*  send(). Each error is told once, as on Linux, and after it the stream
-*  has simply ended.
+*  call reports one first clears it -- getsockopt(SO_ERROR), recv(),
+*  send(), or for a connect() that failed, connect() again. Each error is
+*  told once, as on Linux, and after it the stream has simply ended.
 *
 *  THE TCP HANDLE is tcp.c's own number, and its slot is the socket's until
 *  the socket gives it back -- sock_fail() or the last close. tcp.c never
@@ -986,7 +986,9 @@ int sys_socket(struct regs *r)
 /* connect(fd, const tos_sockaddr_in *, len). Blocking: until the handshake
 *  is done, refused (ECONNREFUSED) or ten seconds have passed (ETIMEDOUT).
 *  Non-blocking: EINPROGRESS once the SYN is out, and the outcome later
-*  through poll(POLLOUT) and SO_ERROR. */
+*  through poll(POLLOUT) and SO_ERROR -- or through connect() again, which
+*  says EALREADY while the handshake runs, EISCONN once it is done, and
+*  the error if it failed. */
 int sys_sock_connect(struct regs *r)
 {
 	tos_sockaddr_in sa;
@@ -1033,6 +1035,21 @@ int sys_sock_connect(struct regs *r)
 	{
 		net_unlock();
 		return -TOS_EISCONN;
+	}
+
+	/* A non-blocking connect() that failed while nobody asked. Calling
+	*  connect() again is the other way programs ask -- "connect, wait for
+	*  POLLOUT, connect again: EISCONN means it worked" -- and the answer
+	*  is the failure, told here and cleared like any pending error, as on
+	*  Linux. Starting a new handshake instead would answer EINPROGRESS,
+	*  and the program would wait for a connection to a port that has
+	*  just refused it. Once the error has been told, by this or by
+	*  SO_ERROR, the next connect() does start afresh. */
+	if(s->state == SOCK_FAILED && s->error != 0)
+	{
+		e = sock_take_error(s);
+		net_unlock();
+		return -e;
 	}
 
 	khandle = tcp_connect(ip, port);
