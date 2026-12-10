@@ -1,6 +1,6 @@
 """The C library: a program built against newlib, run at the console prompt.
 
-nltest (user/nltest, the "newlib" flavour of mk/newlib.mk) goes through the
+nltest (user/nltest; the library is in mk/newlib.mk) goes through the
 whole stack a ported C program stands on -- crt0, newlib's printf with
 floating point, its malloc on the kernel's break, localtime() with the TZ
 rule crt0 provides, constructors and atexit handlers -- and checks each part

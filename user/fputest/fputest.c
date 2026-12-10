@@ -24,12 +24,13 @@
 *  ------------------------------------------------------------------------
 *  Why the sleeps are raw system calls, and not usleep()
 *  ------------------------------------------------------------------------
-*  This is a newlib program, and newlib and libtomatos are compiled with
-*  SSE2 for floating point like everything else. That is the hazard this
-*  test has to be built around: if anything of the C library ran between
-*  "the registers were loaded" and "the registers were read back", a changed
-*  register could be the library's doing as easily as the kernel's, and an
-*  unchanged one would prove nothing about the kernel either.
+*  This program links newlib like every other, and newlib and libtomatos
+*  are compiled with SSE2 for floating point like everything else. That is
+*  the hazard this test has to be built around: if anything of the C
+*  library ran between "the registers were loaded" and "the registers were
+*  read back", a changed register could be the library's doing as easily as
+*  the kernel's, and an unchanged one would prove nothing about the kernel
+*  either.
 *
 *    - In the register test the load, the sleep and the read are ONE piece
 *      of assembly, and the sleep is the int 0x80 itself, issued from inside

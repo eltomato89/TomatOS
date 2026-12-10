@@ -17,11 +17,11 @@
 *    - the errors for descriptors that are not sockets, families and types
 *      there are none of, and options nobody knows
 *
-*  Built against newlib (USER_FLAVOR_socktest in mk/proc.mk) for printf and
-*  the string functions, and talking to the kernel through tomatos/sys.h
-*  directly rather than through the C library's socket calls, so every
-*  result is the raw -TOS_Exxx, with no errno in between. Prints
-*  "socktest: OK" at the end, or "socktest: FAIL ...".
+*  Uses newlib for printf and the string functions, and talks to the
+*  kernel through tomatos/sys.h directly rather than through the C
+*  library's socket calls, so every result is the raw -TOS_Exxx, with no
+*  errno in between. Prints "socktest: OK" at the end, or
+*  "socktest: FAIL ...".
 */
 #include <errno.h>
 #include <stdint.h>

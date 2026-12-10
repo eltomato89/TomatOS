@@ -6,8 +6,8 @@
 *  directory entry looks like and what a DIR is. Its own copy of this file
 *  is a deliberate "#error <dirent.h> not supported", for targets without
 *  directories. This one is found first because user/libc-include comes
-*  before newlib's include directory on the newlib flavour's command line
-*  (mk/newlib.mk).
+*  before newlib's include directory in the programs' header search
+*  (USER_CFLAGS in the Makefile).
 *
 *  The entry is the shape programs expect -- d_name, and d_type so that a
 *  directory walk does not have to stat() every name to tell directories

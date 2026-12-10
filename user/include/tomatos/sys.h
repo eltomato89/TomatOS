@@ -6,8 +6,8 @@
 *  library (libtomatos, under newlib) is built on top of it and turns the
 *  negative results into errno and -1, as POSIX wants; a program that
 *  includes this header directly gets the kernel's answer unfiltered, which
-*  is what the test programs want and what a small legacy program can live
-*  with.
+*  is what the test programs want: they compare the kernel's own codes, not
+*  what the library made of them.
 *
 *  The names are tos_* so that they never collide with the C library's own
 *  open(), read() and the rest, which a program may include in the same
@@ -18,9 +18,10 @@
 *  structures and constants come from abi/tomatos/abi.h, the one header
 *  both the kernel and user space build against; nothing is copied here.
 *
-*  Up to five arguments: ebx, ecx, edx, esi, edi. ebp stays out of it -- the
-*  programs keep their frame pointer, and nothing in the ABI needs a sixth
-*  argument (a call that would take more takes a structure).
+*  Up to five arguments: ebx, ecx, edx, esi, edi. ebp stays out of it -- GCC
+*  cannot hand it to an asm statement in a function that needs a frame
+*  pointer -- and nothing in the ABI needs a sixth argument (a call that
+*  would take more takes a structure).
 */
 #ifndef TOMATOS_SYS_H
 #define TOMATOS_SYS_H

@@ -1,17 +1,13 @@
 # ============================================================================
-#  newlib -- the C library of the "newlib" flavoured programs
+#  newlib -- the C library every program is built against
 #
-#  Included by the Makefile right after the program lists. A program becomes
-#  a newlib program with one line,
-#
-#      USER_FLAVOR_<name> := newlib
-#
-#  and is then compiled against newlib's headers instead of user/include and
-#  linked with crt0, libtomatos.a and newlib instead of lib.o and the legacy
-#  libc.a. Every program without that line stays "legacy" and is built
-#  exactly as before. The flavour switch itself -- which flags, which link
-#  line -- is in the Makefile, next to the user link rule; this file has
-#  what is particular to newlib. docs/libc.md is the user's guide.
+#  Included by the Makefile right after the program lists. Every program in
+#  USER_PROGS and USER_DISK_PROGS is compiled against newlib's headers and
+#  linked with crt0, libtomatos.a and newlib; there is no other way to build
+#  one. The compile flags (USER_CFLAGS) and the link line are in the
+#  Makefile, with the rest of how a program is built; this file has what is
+#  particular to the library: which release, how it gets built, and the
+#  layer between it and the kernel. docs/libc.md is the user's guide.
 #
 #  third_party/newlib/TOMATOS.txt says which release this is, where it comes
 #  from, why newlib, and why it is configured the way it is.
@@ -68,11 +64,12 @@ newlib: $(NEWLIB_STAMP)
 # as a stub that says "not supported" (<sys/dirent.h>), or has with less in
 # it than TomatOS provides (<time.h> without clock_gettime, <stdio.h>
 # without getline; those two #include_next newlib's and add to it).
-# Searched before newlib's own include directory.
+# Searched before newlib's own include directory (USER_CFLAGS in the
+# Makefile).
 USER_LIBC_INC_DIR := $(USER_DIR)/libc-include
 
-# The program side of the system: the startup code every newlib program
-# begins with, and libtomatos.a, the system calls newlib calls (read, write,
+# The program side of the system: the startup code every program begins
+# with, and libtomatos.a, the system calls newlib calls (read, write,
 # sbrk, ...) plus the POSIX functions newlib does not provide. An archive,
 # so a program carries only what it calls.
 NEWLIB_CRT0       := $(USER_OBJ_DIR)/lib/crt/crt0.o
@@ -84,85 +81,6 @@ $(LIBTOMATOS_A): $(LIBTOMATOS_OBJS)
 	@echo "  AR/U    $@"
 	@rm -f $@
 	@$(AR) rcs $@ $^
-
-# How a newlib program is compiled. Lazy (=), because GCC_INC is defined
-# further down the Makefile. The flags are the legacy programs' where the
-# reason is the same -- see the comment over USER_CFLAGS -- and differ where
-# a hosted C library changes the answer:
-#
-#   no -ffreestanding, no -fno-builtin
-#       There is a C library now, a complete one, so the compiler may treat
-#       printf, memcpy and strlen as what the standard says they are:
-#       inline a short memcpy, turn printf("x\n") into puts("x"), fold
-#       strlen("abc") to 3.
-#   -std=gnu11
-#       The legacy programs are gnu89 for the sake of 2011 sources; new
-#       code and ported code is C11 at least.
-#   -nostdinc, then the directories in the order GCC searches them:
-#       -I abi                       The kernel's ABI, <tomatos/abi.h>, and
-#                                    nothing else, so first costs nothing.
-#       -isystem user/libc-include   TomatOS's additions to newlib's
-#                                    headers: what the generic target lacks
-#                                    (sockets, poll, termios ...) and a few
-#                                    that stand in front of newlib's own and
-#                                    #include_next it (time.h, stdio.h, and
-#                                    sys/dirent.h, which replaces newlib's
-#                                    "#error" stub).
-#       -isystem <newlib>/include    The C library.
-#       -isystem $(GCC_INC)          What only the compiler has: stddef.h,
-#                                    stdarg.h, float.h, the intrinsics.
-#       -idirafter user/include      The legacy program headers, LAST. They
-#                                    include a string.h, stdlib.h, stdint.h,
-#                                    ctype.h and limits.h of their own, which
-#                                    must never stand in for newlib's -- and
-#                                    searched last, they cannot, because
-#                                    newlib or GCC has every one of those
-#                                    names. What is found there is only what
-#                                    nobody else has: <tomatos/sys.h>, the
-#                                    kernel's calls for programs that want
-#                                    them raw, and the legacy syscall.h that
-#                                    libtomatos still needs for exit, brk,
-#                                    getpid and getrandom. (-iquote would
-#                                    hide the legacy copies too, but only
-#                                    from <> includes, and <tomatos/sys.h>
-#                                    is a <> include.)
-#       No /usr/include: the host's glibc headers describe the host.
-#   -U__linux__ ... -Uunix
-#       The host GCC announces Linux, newlib's headers believe it and
-#       change structure layouts. newlib itself is built with the same list
-#       (tools/build-newlib.sh has the details); the two must agree.
-#   -fno-stack-protector -U_FORTIFY_SOURCE -fcf-protection=none
-#   -fno-stack-clash-protection
-#       Ubuntu's defaults, off: the canary is read from %gs:0x14 and a
-#       program here has no %gs, and the others want a run time or a CPU
-#       feature TomatOS does not have. Arch's GCC has fewer of them on; the
-#       flags make both produce the same code.
-#   -ffunction-sections -fdata-sections, and --gc-sections at the link
-#       One section per function and per object, and the linker drops what
-#       nothing calls. newlib is built the same way; that is most of what
-#       keeps a newlib hello world in the tens of kilobytes rather than the
-#       hundreds.
-NEWLIB_HOST_UNDEFS := -U__linux__ -U__linux -Ulinux -U__gnu_linux__ \
-                      -U__unix__ -U__unix -Uunix
-
-NEWLIB_USER_CFLAGS = \
-	-m32 \
-	-std=gnu11 \
-	-msse2 -mfpmath=sse \
-	-fno-pic -fno-pie \
-	-fno-stack-protector -U_FORTIFY_SOURCE -fcf-protection=none \
-	-fno-stack-clash-protection \
-	-fno-asynchronous-unwind-tables \
-	-ffunction-sections -fdata-sections \
-	-O1 \
-	-Wall \
-	-nostdinc \
-	-I $(ABI_DIR) \
-	-isystem $(USER_LIBC_INC_DIR) \
-	-isystem $(NEWLIB_SYSROOT)/include \
-	-isystem $(GCC_INC) \
-	-idirafter $(USER_INC_DIR) \
-	$(NEWLIB_HOST_UNDEFS)
 
 # --start-group because the three libraries call each other in both
 # directions: newlib calls read() and sbrk() in libtomatos.a, libtomatos.a
@@ -178,4 +96,3 @@ NEWLIB_LINK_LIBS = --start-group $(LIBTOMATOS_A) $(NEWLIB_LIBS) $(LIBGCC) --end-
 # the console prompt on every smoke test. A disk program: it is for testing,
 # and the boot image's module area is for commands.
 USER_DISK_PROGS += nltest
-USER_FLAVOR_nltest := newlib

@@ -23,11 +23,10 @@
 *  the keyboard, and in the desktop's Terminal, where they come through the
 *  window's queue. Prints "ttytest: OK" at the end, or "ttytest: FAIL ...".
 *
-*  Built against newlib (USER_FLAVOR_ttytest in mk/proc.mk) for printf, and
-*  reading and setting the terminal through tomatos/sys.h directly rather
-*  than through read() and tcsetattr(), so every result is the kernel's own.
-*  stdin's FILE is never touched: its buffer would take keys a later step
-*  is waiting for.
+*  Uses newlib for printf, and reads and sets the terminal through
+*  tomatos/sys.h directly rather than through read() and tcsetattr(), so
+*  every result is the kernel's own. stdin's FILE is never touched: its
+*  buffer would take keys a later step is waiting for.
 */
 #include <stdint.h>
 #include <stdio.h>

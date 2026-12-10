@@ -12,14 +12,14 @@
 *  gone - the proof that a long name written here is a long name to every
 *  other system as well.
 *
-*  Built against newlib (USER_FLAVOR_fstest in mk/files.mk) for printf and
-*  the string functions, and talking to the kernel through tomatos/sys.h
-*  directly rather than through the C library's open() and read(), so every
-*  result is the raw -TOS_Exxx, with no errno and no stdio buffer in
-*  between, and can be compared exactly -- and so the timing check below
-*  times the kernel and the driver, not a library's buffering. Prints "fstest: OK" at the end,
-*  which is what the smoke test looks for, or "fstest: FAIL ..." for every
-*  check that does not hold.
+*  Uses newlib for printf and the string functions, and talks to the
+*  kernel through tomatos/sys.h directly rather than through the C
+*  library's open() and read(), so every result is the raw -TOS_Exxx, with
+*  no errno and no stdio buffer in between, and can be compared exactly --
+*  and so the timing check below times the kernel and the driver, not a
+*  library's buffering. Prints "fstest: OK" at the end, which is what the
+*  smoke test looks for, or "fstest: FAIL ..." for every check that does
+*  not hold.
 *
 *  Lives on the disk only (USER_DISK_PROGS in mk/files.mk).
 */

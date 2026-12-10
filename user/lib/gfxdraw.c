@@ -28,20 +28,17 @@
 *  ------------------------------------------------------------------------
 *  Why rows are copied by hand
 *  ------------------------------------------------------------------------
-*  It was NOT WITH memcpy() when this was written: the legacy library's
-*  memcpy() was a byte at a time loop and said so in as many words --
-*  "nothing in a user program moves enough memory for it to matter" was true
-*  of every program on this disk until the desktop. Eight million byte loads
-*  and eight million byte stores per frame is four times the memory traffic
-*  a dword copy needs and four times the loop overhead. gfx_copy_row() below
-*  is that dword copy; gfx_copy(), gfx_copy_at() and gfxscreen.c's blit all
-*  go through it.
+*  A full screen at 1920x1080x32 is eight million bytes, and the desktop
+*  moves that much in every frame that repaints all of it. A byte at a time
+*  loop would make that eight million loads and eight million stores: four
+*  times the memory traffic a dword copy needs, and four times the loop
+*  overhead. gfx_copy_row() below is that dword copy; gfx_copy(),
+*  gfx_copy_at() and gfxscreen.c's blit all go through it.
 *
-*  The library is built against newlib now (mk/gfx.mk), whose memcpy() for
-*  i386 is a "rep movsl" and would do the same work. The loop stays anyway:
-*  it is what Activity's copy and paint figures were measured with, and a
-*  change of C library is not the moment to change the hottest loop in the
-*  desktop as well.
+*  newlib's memcpy() for i386 is a "rep movsl" and would do the same work.
+*  The loop stays anyway: Activity's copy and paint figures are measured
+*  with it, and the hottest loop in the desktop is not one to swap for
+*  another without measuring again.
 *
 *  ------------------------------------------------------------------------
 *  Where the glyphs come from
@@ -1115,9 +1112,9 @@ int gfx_text_width(const char *text, int scale)
 /* One row of a copy: gfxpriv.h's promise, for this file and gfxscreen.c.
 *
 *  Dwords first, then whatever is left over. Four bytes at a time is four
-*  times fewer loop iterations and four times fewer bus transactions than the
-*  byte loop the legacy library's memcpy() was, and on a full screen that is
-*  the difference between a frame and a slideshow.
+*  times fewer loop iterations and four times fewer bus transactions than a
+*  byte loop, and on a full screen that is the difference between a frame
+*  and a slideshow.
 *
 *  The dword accesses are NOT guaranteed to be aligned. Two surfaces have
 *  different pitches and a copy starts at an arbitrary column, so either

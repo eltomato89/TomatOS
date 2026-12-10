@@ -2,9 +2,9 @@
 *  Desc: Proves that a program built against newlib starts, computes, prints
 *        and exits the way a C program anywhere else does.
 *
-*  The newlib flavour (mk/newlib.mk) puts a whole C library between a
-*  program and the kernel -- crt0, newlib, libtomatos.a -- and each layer has
-*  ways to be wrong that compile and link without a word: a printf without
+*  Every program has a whole C library between it and the kernel -- crt0,
+*  newlib, libtomatos.a (mk/newlib.mk) -- and each layer has ways to be
+*  wrong that compile and link without a word: a printf without
 *  floating point support prints "%f" literally, a malloc on a misaligned
 *  break faults on the first SSE store, a localtime() without its TZ rule is
 *  an hour out, a missing .init_array KEEP drops every constructor, and an

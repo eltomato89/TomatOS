@@ -8,12 +8,11 @@
 *  spawnv() and waitpid() give when there is nothing to start or nothing to
 *  wait for, and that nanosleep() sleeps as long as it was asked to.
 *
-*  Built against newlib (USER_FLAVOR_proctest in mk/proc.mk) for printf and
-*  the string functions, and talking to the kernel through tomatos/sys.h
-*  directly rather than through posix_spawn() and waitpid(), so every result
-*  is the raw -TOS_Exxx, with no errno in between, and can be compared
-*  exactly. Prints "proctest: OK" at the end, or "proctest: FAIL ..." for
-*  every check that does not hold.
+*  Uses newlib for printf and the string functions, and talks to the
+*  kernel through tomatos/sys.h directly rather than through posix_spawn()
+*  and waitpid(), so every result is the raw -TOS_Exxx, with no errno in
+*  between, and can be compared exactly. Prints "proctest: OK" at the end,
+*  or "proctest: FAIL ..." for every check that does not hold.
 *
 *  The children that fault make the kernel print "Task N aborted: ..." on
 *  the console. That is expected: it is the fault handler saying what it

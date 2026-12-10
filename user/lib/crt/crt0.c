@@ -1,9 +1,8 @@
-/* TomatOS - Program startup for the newlib flavour
+/* TomatOS - Program startup
 *  Desc: _start: the environment, the constructors, main(), exit().
 *
-*  A program built with USER_FLAVOR_<name> := newlib links this first (see
-*  mk/newlib.mk), then itself, then libtomatos.a and newlib. The legacy
-*  programs have their own _start in user/lib/lib.c and never see this file.
+*  Every program links this first, then itself, then libtomatos.a and
+*  newlib (the link rule in the Makefile says why in that order).
 *
 *  ------------------------------------------------------------------------
 *  What the kernel hands over

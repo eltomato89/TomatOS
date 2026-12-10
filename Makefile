@@ -34,13 +34,17 @@ USER_OBJ_DIR := $(BUILD_DIR)/user
 
 # Each program is a directory of its own, and every .c in it is part of that
 # program -- so a command that outgrows one file needs no change here. The
-# two directories that are not programs:
+# three directories that are not programs:
 #
-#   include/   the headers a program may see, and the whole of its world.
-#   lib/       the C library every program links, plus the ones it can opt
-#              into. Sources here are never picked up by a program's own
-#              wildcard, which is what keeps "one directory, one program"
-#              true rather than approximately true.
+#   include/        TomatOS's own headers for programs, all of them under
+#                   tomatos/: the raw system calls, windows, drawing, HTTP
+#                   and TLS. The C library's headers are newlib's.
+#   libc-include/   what TomatOS adds to newlib's headers (mk/newlib.mk).
+#   lib/            the layer every program links under newlib -- crt0 and
+#                   libtomatos -- plus the libraries a program can opt
+#                   into. Sources here are never picked up by a program's
+#                   own wildcard, which is what keeps "one directory, one
+#                   program" true rather than approximately true.
 USER_INC_DIR := $(USER_DIR)/include
 USER_LIB_DIR := $(USER_DIR)/lib
 
@@ -220,52 +224,19 @@ USER_DISK_PROGS := fputest
 # before there were fragments.
 #
 # A fragment that compiles library sources of its own adds the objects to
-# USER_MK_OBJS, so that their dependency files are read with everyone else's.
+# USER_MK_OBJS, so that their dependency files are read with everyone else's
+# and they are rebuilt with everyone else's when newlib is (USER_ALL_OBJS
+# below).
 .DEFAULT_GOAL := all
 include $(sort $(wildcard mk/*.mk))
 
 USER_ALL_PROGS  := $(USER_PROGS) $(USER_DISK_PROGS)
-
-# Which C library each program is built against: USER_FLAVOR_<name>, set
-# next to the program's entry in a list or in its mk/ fragment.
-#
-#   legacy   (the default) user/include and user/lib/lib.c, libc.c and
-#            malloc.c: the small freestanding library every program here
-#            was written against. Compiled -ffreestanding -std=gnu89.
-#   newlib   newlib, a complete ISO C library, with crt0 and libtomatos.a
-#            underneath -- see mk/newlib.mk and docs/libc.md. For new
-#            programs and for ported ones.
-#
-# The two do not mix inside one program: their headers disagree on what
-# FILE, size_t's friends and errno are, and both define printf and malloc.
-# Anything else is refused here rather than taken for "legacy", so a typo
-# in the name of a flavour is an error and not a program that was silently
-# built the old way.
-user_flavor = $(or $(USER_FLAVOR_$(1)),legacy)
-$(foreach p,$(USER_ALL_PROGS),$(if $(filter-out legacy newlib,$(call user_flavor,$(p))), \
-  $(error USER_FLAVOR_$(p) is "$(USER_FLAVOR_$(p))"; it must be legacy or newlib)))
-USER_NEWLIB_PROGS := $(foreach p,$(USER_ALL_PROGS),$(if $(filter newlib,$(call user_flavor,$(p))),$(p)))
 
 # The sources and the objects of one program, by name. Wildcarded, so adding
 # a second file to a program is dropping it in that program's directory.
 #   $(1) = program name
 user_srcs = $(sort $(wildcard $(USER_DIR)/$(1)/*.c))
 user_objs = $(patsubst $(USER_DIR)/%.c,$(USER_OBJ_DIR)/%.o,$(call user_srcs,$(1)))
-
-# The C library every program links against: user/lib/lib.c, holding _start
-# (which calls main), printf, the string routines and the file helpers. It is
-# a plain object rather than an archive, because every program uses it and
-# _start has to be in every program whether anything calls it or not.
-USER_LIB_OBJ := $(USER_OBJ_DIR)/lib/lib.o
-
-# The rest of the C library -- malloc and friends, and the string and number
-# functions ported code wants -- IS an archive, and for the opposite reason:
-# most programs use none of it. The linker takes an object out of an archive
-# only when something on the line refers to it, so "ls" does not carry a heap
-# because a TLS library needed one. It goes after everything a program links,
-# so whatever they refer to is known by the time the archive is searched.
-USER_LIBC_OBJS := $(USER_OBJ_DIR)/lib/malloc.o $(USER_OBJ_DIR)/lib/libc.o
-USER_LIBC_A    := $(USER_OBJ_DIR)/libc.a
 
 # GCC's own header directory, for what only the compiler has: <stddef.h>,
 # <stdarg.h>, and the <x86intrin.h> and <cpuid.h> BearSSL includes. Asked
@@ -286,81 +257,127 @@ GCC_INC         = $(shell $(CC) -m32 -print-file-name=include)
 USER_ELFS       := $(patsubst %,$(BUILD_DIR)/%.elf,$(USER_ALL_PROGS))
 USER_DEBUG_ELFS := $(patsubst %,$(BUILD_DIR)/debug/%.elf,$(USER_ALL_PROGS))
 USER_OBJS  := $(foreach p,$(USER_ALL_PROGS),$(call user_objs,$(p)))
-USER_DEPS  := $(USER_OBJS:.o=.d) $(USER_LIB_OBJ:.o=.d) $(USER_MK_OBJS:.o=.d) \
-              $(USER_LIBC_OBJS:.o=.d) \
-              $(NEWLIB_CRT0:.o=.d) $(LIBTOMATOS_OBJS:.o=.d)
 
-# Everything compiled against newlib's headers: the newlib programs' own
-# objects and the two halves of the system underneath them. They get the
-# flavour's flags in place of USER_CFLAGS -- the one compile rule below
-# serves both -- and they depend on newlib's stamp, because -MMD records no
-# header from an -isystem directory: when newlib is rebuilt, nothing else
-# would tell make that every one of these was compiled against headers that
-# have changed.
-#
-# A library that newlib programs link -- libgfx, http and tls, BearSSL --
-# is compiled against newlib's headers too, or its idea of size_t, FILE
-# and errno would not be the program's. Such a library says so from its
-# own mk/ fragment with "USER_NEWLIB_LIB_OBJS += <its objects>", which
-# keeps the list here from being a line every library edits.
-USER_NEWLIB_OBJS := $(foreach p,$(USER_NEWLIB_PROGS),$(call user_objs,$(p))) \
-                    $(NEWLIB_CRT0) $(LIBTOMATOS_OBJS) $(USER_NEWLIB_LIB_OBJS)
+# Every object of user space: the programs' own, the two halves of the
+# system underneath them (crt0 and libtomatos, mk/newlib.mk), and what the
+# fragments compile for the libraries a program opts into -- libgfx, http
+# and tls, BearSSL. All of it is compiled against newlib's headers, the
+# libraries included, or a library's idea of size_t, FILE and errno would
+# not be the program's. So all of it depends on newlib's stamp: -MMD records
+# no header from an -isystem directory, and when newlib is rebuilt nothing
+# else would tell make that every one of these was compiled against headers
+# that have changed.
+USER_ALL_OBJS := $(USER_OBJS) $(NEWLIB_CRT0) $(LIBTOMATOS_OBJS) $(USER_MK_OBJS)
+USER_DEPS     := $(USER_ALL_OBJS:.o=.d)
 
-$(USER_NEWLIB_OBJS): USER_CFLAGS = $(NEWLIB_USER_CFLAGS)
-$(USER_NEWLIB_OBJS): $(NEWLIB_STAMP)
+$(USER_ALL_OBJS): $(NEWLIB_STAMP)
 
 # The objects deliberately land in a directory of their own. Nothing forces
-# the separation otherwise: both sides are -m32 freestanding ELF objects, and
-# a stray $(BUILD_DIR)/*.o in the user link line would happily pull kernel
-# code into a ring 3 binary that would then fault on its first privileged
-# instruction -- or worse, not fault at all and quietly work.
+# the separation otherwise: both sides are -m32 ELF objects, and a stray
+# $(BUILD_DIR)/*.o in the user link line would happily pull kernel code into
+# a ring 3 binary that would then fault on its first privileged instruction
+# -- or worse, not fault at all and quietly work.
 #
-# The flags are the kernel's, minus what does not apply, plus floating point:
+# How a program is compiled. Every program is a hosted C program on newlib
+# (mk/newlib.mk; docs/libc.md is the guide), and every library a program
+# links is compiled with the same flags: mk/net.mk derives BearSSL's from
+# these, and adds BearSSL's header directory for the two objects that
+# include it. Lazy (=), so that GCC_INC is asked only when something is
+# compiled, as LIBGCC is.
 #
-#   -msse2 -mfpmath=sse   Programs may use floating point, and do it in SSE2.
-#                         The kernel enables x87 and SSE for ring 3 and saves
-#                         both with every task switch (src/kernel/cpu.c and
-#                         schedule() in tasks.c), so a double in a program is
-#                         as safe as an int. SSE2 rather than the x87 for
-#                         float and double because it is what every compiler
-#                         and library written this century expects; long
-#                         double still uses the x87. SSE2 is the ceiling:
-#                         AVX would need XSAVE, which the kernel does not do,
-#                         so never -march=native here. The kernel itself
-#                         stays -mgeneral-regs-only -- see CFLAGS -- so it
-#                         never touches a program's registers.
-#   -fno-pic -fno-pie     The loader maps an ET_EXEC at fixed addresses and
-#                         performs no relocations at all. Position
-#                         independent code would need a GOT and someone to
-#                         fill it in; there is nobody.
-#   -nostdinc -I $(USER_INC_DIR)
-#                         No system headers, and NOT $(INC_DIR): a user
-#                         program must not be able to reach kernel internals
-#                         even by accident. What is in user/include/ is the
-#                         whole of its world -- and now that this is a
-#                         directory rather than the whole of user/, a program
-#                         cannot reach another program's headers either.
-USER_CFLAGS := \
+#   -std=gnu11
+#       C11 with GNU extensions, which is what new code and ported code are
+#       written to. The kernel's gnu89 is there for its 2011 sources;
+#       nothing here needs it.
+#   no -ffreestanding, no -fno-builtin
+#       There is a complete C library, so the compiler may treat printf,
+#       memcpy and strlen as what the standard says they are: inline a short
+#       memcpy, turn printf("x\n") into puts("x"), fold strlen("abc") to 3.
+#   -msse2 -mfpmath=sse
+#       Programs may use floating point, and do it in SSE2. The kernel
+#       enables x87 and SSE for ring 3 and saves both with every task switch
+#       (src/kernel/cpu.c and schedule() in tasks.c), so a double in a
+#       program is as safe as an int. SSE2 rather than the x87 for float and
+#       double because it is what every compiler and library written this
+#       century expects; long double still uses the x87. newlib is built the
+#       same way (tools/build-newlib.sh). SSE2 is the ceiling: AVX would need
+#       XSAVE, which the kernel does not do, so never -march=native here. The
+#       kernel itself stays -mgeneral-regs-only -- see CFLAGS -- so it never
+#       touches a program's registers.
+#   -fno-pic -fno-pie
+#       The loader maps an ET_EXEC at fixed addresses and performs no
+#       relocations at all. Position independent code would need a GOT and
+#       someone to fill it in; there is nobody.
+#   -fno-stack-protector -U_FORTIFY_SOURCE -fcf-protection=none
+#   -fno-stack-clash-protection
+#       Ubuntu's defaults, off: the canary is read from %gs:0x14 and a
+#       program here has no %gs, and the others want a run time or a CPU
+#       feature TomatOS does not have. Arch's GCC has fewer of them on; the
+#       flags make both produce the same code.
+#   -ffunction-sections -fdata-sections, and --gc-sections at the link
+#       One section per function and per object, and the linker drops what
+#       nothing calls. newlib is built the same way; that is most of what
+#       keeps a hello world in the tens of kilobytes rather than the
+#       hundreds.
+#   -nostdinc, then the directories in the order GCC searches them:
+#       -I abi                       The kernel's ABI, <tomatos/abi.h>.
+#       -I user/include              TomatOS's headers for programs:
+#                                    <tomatos/sys.h>, the raw system calls,
+#                                    and twin.h, gfxlib.h, http.h, tls.h.
+#       -isystem user/libc-include   TomatOS's additions to newlib's
+#                                    headers: what the generic target lacks
+#                                    (sockets, poll, termios ...) and a few
+#                                    that stand in front of newlib's own and
+#                                    #include_next it (time.h, stdio.h, and
+#                                    sys/dirent.h, which replaces newlib's
+#                                    "#error" stub).
+#       -isystem <newlib>/include    The C library.
+#       -isystem $(GCC_INC)          What only the compiler has: stddef.h,
+#                                    stdarg.h, float.h, the intrinsics.
+#       The first two hold nothing but a tomatos/ directory, so being
+#       searched first costs nothing: no header of the C library's can be
+#       found there instead of the real one. As -I rather than -isystem
+#       directories, their headers are recorded by -MMD, and a change to one
+#       recompiles what includes it.
+#       Not $(INC_DIR): a program must not be able to reach kernel internals
+#       even by accident. Not user/ either, only user/include: a program
+#       cannot reach another program's headers. And no /usr/include: the
+#       host's glibc headers describe the host.
+#   -U__linux__ ... -Uunix
+#       The host GCC announces Linux, newlib's headers believe it and change
+#       structure layouts. newlib itself is built with the same list
+#       (tools/build-newlib.sh has the details); the two must agree.
+USER_HOST_UNDEFS := -U__linux__ -U__linux -Ulinux -U__gnu_linux__ \
+                    -U__unix__ -U__unix -Uunix
+
+USER_CFLAGS = \
 	-m32 \
-	-std=gnu89 \
+	-std=gnu11 \
 	-msse2 -mfpmath=sse \
 	-fno-pic -fno-pie \
-	-ffreestanding -fno-builtin -nostdinc \
-	-I $(USER_INC_DIR) -I $(ABI_DIR) \
-	-fno-strict-aliasing \
-	-fno-stack-protector \
+	-fno-stack-protector -U_FORTIFY_SOURCE -fcf-protection=none \
+	-fno-stack-clash-protection \
 	-fno-asynchronous-unwind-tables \
+	-ffunction-sections -fdata-sections \
 	-O1 \
-	-fno-omit-frame-pointer \
-	-Wall
+	-Wall \
+	-nostdinc \
+	-I $(ABI_DIR) \
+	-I $(USER_INC_DIR) \
+	-isystem $(USER_LIBC_INC_DIR) \
+	-isystem $(NEWLIB_SYSROOT)/include \
+	-isystem $(GCC_INC) \
+	$(USER_HOST_UNDEFS)
 
+# --gc-sections: see -ffunction-sections above.
+#
 # --no-warn-rwx-segments: user.ld puts text, rodata and bss into a single
 # read-write-execute PT_LOAD, which newer ld warns about by default. The
 # warning is sound advice on a system with an NX bit; 32-bit x86 without PAE
 # has none, so the split would cost the loader a second segment and buy
 # nothing. See the comment in user/user.ld.
 USER_LDFLAGS := -m elf_i386 -T $(USER_LINKER_SCRIPT) -nostdlib -no-pie -static \
-                --no-warn-rwx-segments
+                --gc-sections --no-warn-rwx-segments
 
 # Keyboard layout. The kernel carries a German keymap (src/drivers/input/kb.c), so QEMU has
 # to deliver German scancodes. Under Wayland QEMU does not pass raw scancodes
@@ -1021,48 +1038,43 @@ $(BUILD_DIR):
 # --- user space programs ---------------------------------------------------
 user: $(USER_ELFS) $(USER_MODULES) $(BEARSSL_A)
 
-# The program plus the libraries, and nothing else on the link line: no
-# kernel objects and no crt files. What comes out is a static ET_EXEC with a
-# single PT_LOAD segment and not one relocation -- verify with
-# "readelf -l" and "readelf -r".
+# Every program is linked the same way, in this order:
 #
-# libgcc goes last. It holds what GCC calls instead of emitting code -- 64-bit
-# division (__udivdi3 and friends) above all -- and is an archive, so a
-# program that divides no long longs takes nothing from it.
+#   crt0.o            _start, which sets up the environment and the
+#                     constructors and calls main(). A plain object rather
+#                     than an archive member, because nothing calls _start:
+#                     ENTRY(_start) in user.ld names it, and it has to be in
+#                     every program whatever the program calls.
+#   the program       every object of its own directory.
+#   USER_LIBS_<name>  the libraries only that program links (mk/gfx.mk,
+#                     mk/net.mk).
+#   the group         libtomatos.a, newlib's libc.a and libm.a, and libgcc,
+#                     which holds what GCC calls instead of emitting code --
+#                     64-bit division (__udivdi3 and friends) above all.
+#                     Searched as a group because they call each other in
+#                     both directions (NEWLIB_LINK_LIBS in mk/newlib.mk).
 #
-# lib.o carries _start, so it has to be on the line even for a program that
-# never calls anything else in it; ENTRY(_start) in user.ld would otherwise
-# have no symbol to resolve.
-#
-# A newlib program (see USER_FLAVOR_ above and mk/newlib.mk) links its own
-# runtime instead: crt0.o first, with the _start that sets up the
-# environment and the constructors, then the program, then libtomatos.a,
-# newlib's libc.a and libm.a and libgcc as one group. --gc-sections drops
-# every function and object nothing refers to -- newlib and the programs are
-# compiled one section per function for this -- which is what makes linking
-# a library of that size affordable for a small program. The legacy line is
-# unchanged; its objects have one section per file, and nothing to gain.
+# and nothing else: no kernel objects, and none of the host's crt files or
+# libraries (-nostdlib). What comes out is a static ET_EXEC with a single
+# PT_LOAD segment and not one relocation -- verify with "readelf -l" and
+# "readelf -r". --gc-sections, in USER_LDFLAGS, drops every function and
+# object nothing refers to -- newlib and the programs are compiled one
+# section per function for this -- which is what makes linking a library of
+# newlib's size affordable for a small program.
 #
 # Two things here are chosen by the target's own name, which is what the
 # secondary expansion is for: every object of the program's own directory,
-# and USER_LIBS_<name>, the libraries only that program links. A third is
-# chosen by its flavour: the runtime on the prerequisite line and the link
-# command in the recipe.
-user_runtime_legacy = $(USER_LIB_OBJ) $(USER_LIBC_A)
-user_runtime_newlib = $(NEWLIB_CRT0) $(LIBTOMATOS_A) $(NEWLIB_STAMP)
-
-user_link_legacy = $(LD) $(USER_LDFLAGS) -o $@ $(call user_objs,$*) $(USER_LIB_OBJ) \
-                   $(USER_LIBS_$*) $(USER_LIBC_A) $(LIBGCC)
-user_link_newlib = $(LD) $(USER_LDFLAGS) --gc-sections -o $@ $(NEWLIB_CRT0) \
-                   $(call user_objs,$*) $(USER_LIBS_$*) $(NEWLIB_LINK_LIBS)
-
+# and USER_LIBS_<name>. newlib's stamp is a prerequisite so that a rebuilt
+# newlib relinks every program.
 .SECONDEXPANSION:
 $(USER_DEBUG_ELFS): $(BUILD_DIR)/debug/%.elf: $$(call user_objs,$$*) \
-                                  $$(user_runtime_$$(call user_flavor,$$*)) \
-                                  $$(USER_LIBS_$$*) $(USER_LINKER_SCRIPT)
+                                  $$(USER_LIBS_$$*) $(NEWLIB_CRT0) \
+                                  $(LIBTOMATOS_A) $(NEWLIB_STAMP) \
+                                  $(USER_LINKER_SCRIPT)
 	@mkdir -p $(dir $@)
 	@echo "  LD/U    $@"
-	$(user_link_$(call user_flavor,$*))
+	$(LD) $(USER_LDFLAGS) -o $@ $(NEWLIB_CRT0) $(call user_objs,$*) \
+	      $(USER_LIBS_$*) $(NEWLIB_LINK_LIBS)
 
 # --strip-all keeps the program headers and every allocated section, which is
 # all the loader in src/kernel/exec.c reads, so the stripped file runs exactly
@@ -1070,11 +1082,6 @@ $(USER_DEBUG_ELFS): $(BUILD_DIR)/debug/%.elf: $$(call user_objs,$$*) \
 $(USER_ELFS): $(BUILD_DIR)/%.elf: $(BUILD_DIR)/debug/%.elf | $(BUILD_DIR)
 	@echo "  STRIP   $@"
 	$(OBJCOPY) --strip-all $< $@
-
-$(USER_LIBC_A): $(USER_LIBC_OBJS)
-	@echo "  AR/U    $@"
-	@rm -f $@
-	$(AR) rcs $@ $^
 
 # The bare-name alias QEMU loads (see the Multiboot module block at the top).
 # Relative symlink, so moving $(BUILD_DIR) does not break it.

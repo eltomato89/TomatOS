@@ -11,9 +11,10 @@
 *  instead. Code that tests "#ifdef CLOCK_MONOTONIC" finds it; code that
 *  tests _POSIX_TIMERS does without timers, which is right.
 *
-*  This file is found before newlib's because user/libc-include comes first
-*  on the newlib flavour's include path (mk/newlib.mk), and #include_next
-*  then fetches newlib's own.
+*  This file is found before newlib's because user/libc-include comes
+*  before newlib's include directory in the programs' header search
+*  (USER_CFLAGS in the Makefile), and #include_next then fetches newlib's
+*  own.
 */
 #ifndef TOMATOS_TIME_H
 #define TOMATOS_TIME_H

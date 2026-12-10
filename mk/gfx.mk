@@ -21,13 +21,11 @@
 #                area on the boot disk, so a program that draws only
 #                rectangles does not carry them.
 #
-# None of it is in USER_LIB_OBJ, which every program links whole.
-#
-# The library and both programs that link it, the desktop here and wdemo
-# in mk/win.mk, are built against newlib (docs/libc.md). The library's
-# objects say so through USER_NEWLIB_LIB_OBJS: compiled against the
-# legacy headers instead, their idea of size_t, errno and the string
-# functions would not be the programs'.
+# None of it is in libtomatos.a, which every program links: only the two
+# programs that draw, the desktop here and wdemo in mk/win.mk, name it in
+# USER_LIBS_<name>. Its objects are compiled by the Makefile's user rule,
+# with the programs' own flags, and go on USER_MK_OBJS like any fragment's,
+# so that their dependency files are read and newlib's stamp rebuilds them.
 
 LIBGFX_OBJS := $(USER_OBJ_DIR)/lib/gfxdraw.o $(USER_OBJ_DIR)/lib/gfxscreen.o \
                $(USER_OBJ_DIR)/lib/gfxaa.o \
@@ -35,10 +33,8 @@ LIBGFX_OBJS := $(USER_OBJ_DIR)/lib/gfxdraw.o $(USER_OBJ_DIR)/lib/gfxscreen.o \
                  $(sort $(wildcard $(USER_LIB_DIR)/fonts/*.c)))
 LIBGFX_A    := $(USER_OBJ_DIR)/libgfx.a
 
-USER_MK_OBJS         += $(LIBGFX_OBJS)
-USER_NEWLIB_LIB_OBJS += $(LIBGFX_OBJS)
-USER_LIBS_gui        := $(LIBGFX_A)
-USER_FLAVOR_gui      := newlib
+USER_MK_OBJS  += $(LIBGFX_OBJS)
+USER_LIBS_gui := $(LIBGFX_A)
 
 $(LIBGFX_A): $(LIBGFX_OBJS)
 	@echo "  AR/U    $@"

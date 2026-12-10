@@ -21,8 +21,8 @@
 *  allocates a little on the desktop's behalf: stdout's buffer, and a DIR
 *  while Files reads a folder.)
 *
-*  The desktop is built against newlib (mk/gfx.mk): the C library for
-*  printf, strings and the time of day, and tomatos/sys.h for what POSIX
+*  The desktop uses the C library, newlib, for printf, strings and the
+*  time of day, and tomatos/sys.h for what POSIX
 *  has no word for -- the screen, raw input, the console's stream and the
 *  kernel's counters. Those calls answer -TOS_Exxx and set no errno.
 */

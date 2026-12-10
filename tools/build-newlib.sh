@@ -1,6 +1,6 @@
 #!/bin/sh
 #
-# TomatOS - build newlib, the C library of the "newlib" flavoured programs
+# TomatOS - build newlib, the C library every program is built against
 #
 #     tools/build-newlib.sh          (run by make; see mk/newlib.mk)
 #
@@ -129,8 +129,8 @@ CONFIGURE_ARGS="--target=i686-elf
 #       different jmp_buf. Undefined, the predefined macros are what a real
 #       i686-elf GCC has -- the configuration newlib's i686-elf target is
 #       written for. The programs are compiled with the same list (see
-#       NEWLIB_USER_CFLAGS in mk/newlib.mk), so the library and the code
-#       calling it agree on every structure.
+#       USER_CFLAGS in the Makefile), so the library and the code calling
+#       it agree on every structure.
 #
 #   -fno-stack-protector -U_FORTIFY_SOURCE -fcf-protection=none
 #   -fno-stack-clash-protection
@@ -173,9 +173,8 @@ CONFIGURE_ARGS="--target=i686-elf
 #       The programs here use SSE2, whose 16-byte loads and stores (movaps,
 #       movdqa) fault on anything less, and a compiler may use them on any
 #       16-byte aligned type -- an __m128, a long double, a max_align_t --
-#       that lives in a malloc()ed structure. The legacy malloc
-#       (user/lib/malloc.c) aligns to 16 for the same reason; this makes
-#       newlib's do the same, at the cost of up to 8 bytes per block.
+#       that lives in a malloc()ed structure. This makes newlib's malloc
+#       align to 16, at the cost of up to 8 bytes per block.
 #
 #   -Wno-error=...
 #       GCC 14 promoted three warnings to errors that code written before it

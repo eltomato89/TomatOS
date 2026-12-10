@@ -1,5 +1,5 @@
 /* TomatOS - Link script for user space programs
-*  Desc: Turns a freestanding object file into an ET_EXEC the loader can map.
+*  Desc: Turns a program and its libraries into an ET_EXEC the loader can map.
 *
 *  ------------------------------------------------------------------------
 *  Why 0x00400000
@@ -69,9 +69,9 @@ SECTIONS
     *  is more than one line here. Code GCC knows to be cold, startup-only
     *  or hot goes into groups of its own, and .text.sorted.* -- sections a
     *  compiler or a profile asked to have placed in a fixed order -- is
-    *  SORTed by name as they ask. The legacy programs are compiled without
-    *  -ffunction-sections and have none of these, so for them all of this
-    *  collapses into the single *(.text) it was before. */
+    *  SORTed by name as they ask. Everything else -- with
+    *  -ffunction-sections, every other function in a section of its own,
+    *  .text.<name> -- goes in the last line. */
     .text : {
         *(.text.unlikely .text.*_unlikely .text.unlikely.*)
         *(.text.exit .text.exit.*)
@@ -96,9 +96,9 @@ SECTIONS
     *  nothing to say so. The numbered .init_array.NNNNN sections carry a
     *  priority and go first, in priority order.
     *
-    *  PROVIDE_HIDDEN, because newlib declares these symbols weak and a
-    *  legacy program, which has no crt0 and no newlib, does not refer to
-    *  them at all; they are defined only for whoever asks. */
+    *  PROVIDE_HIDDEN, as in GNU ld's own default script: each symbol is
+    *  defined only if something refers to it -- newlib's two walkers do,
+    *  through weak declarations -- and stays local to the program. */
     .preinit_array : {
         PROVIDE_HIDDEN(__preinit_array_start = .);
         KEEP(*(.preinit_array))

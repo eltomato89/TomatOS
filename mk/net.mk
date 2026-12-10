@@ -1,8 +1,8 @@
 # ============================================================================
 #  The network programs: fetch, and the libraries under it
 #
-#  fetch is a boot module (USER_PROGS in the Makefile) and a newlib program.
-#  Under it are three libraries that a browser will want as well:
+#  fetch is a boot module (USER_PROGS in the Makefile). Under it are three
+#  libraries that a browser will want as well:
 #
 #    user/lib/http   URLs, the request, the response parser, and the step
 #                    function that drives one GET over a non-blocking socket
@@ -15,11 +15,9 @@
 #
 #  All three are compiled against newlib's headers, like the program that
 #  links them: a library's idea of size_t, errno and FILE has to be the
-#  program's. So their objects are on USER_NEWLIB_LIB_OBJS, which gives them
-#  newlib's flags and makes them depend on newlib's stamp.
+#  program's. Their objects are on USER_MK_OBJS, which makes them depend on
+#  newlib's stamp like every other object of user space.
 # ============================================================================
-
-USER_FLAVOR_fetch := newlib
 
 # --- BearSSL ----------------------------------------------------------------
 #
@@ -36,14 +34,14 @@ BEARSSL_CONFIG := -DBR_USE_URANDOM=0 -DBR_USE_WIN32_RAND=0 -DBR_RDRAND=0 \
                   -DBR_AES_X86NI=0 -DBR_SSE2=0 -DBR_POWER8=0 \
                   -DBR_64=0 -DBR_INT128=0 -DBR_UMUL128=0
 
-# BearSSL's flags: the newlib programs' flags -- the same header search,
-# the same list of host macros taken back, the same hardening switched off,
-# one section per function -- with BearSSL's own C dialect, -O2 and its
-# configuration in place of what is ours. Taken from NEWLIB_USER_CFLAGS
-# rather than written out again, because the two must not drift apart: a
-# library that disagrees with the program about the headers it was built
-# against is the bug the flavour exists to prevent. Lazy (=), because that
-# variable is defined after this file is read.
+# BearSSL's flags: the programs' flags -- the same header search, the same
+# list of host macros taken back, the same hardening switched off, one
+# section per function -- with BearSSL's own C dialect, -O2 and its
+# configuration in place of what is ours. Taken from USER_CFLAGS rather than
+# written out again, because the two must not drift apart: a library that
+# disagrees with the program about the headers it was built against is a
+# bug neither the compiler nor the linker reports. Lazy (=), because
+# USER_CFLAGS is defined after this file is read.
 #
 #   -std=gnu99 -O2         BearSSL's own expectation, and the handshake's
 #                          public key arithmetic is the one hot path TomatOS
@@ -55,10 +53,10 @@ BEARSSL_CONFIG := -DBR_USE_URANDOM=0 -DBR_USE_WIN32_RAND=0 -DBR_RDRAND=0 \
 #   no -Wall               the code is not ours to change, so a warning in
 #                          it is not ours to fix either.
 #
-# GCC's header directory is part of the newlib flags already; BearSSL's x86
-# parts include <x86intrin.h> and <cpuid.h> from it even with the code
+# GCC's header directory is part of the programs' flags already; BearSSL's
+# x86 parts include <x86intrin.h> and <cpuid.h> from it even with the code
 # behind them switched off.
-BEARSSL_CFLAGS = $(filter-out -std=% -O% -Wall,$(NEWLIB_USER_CFLAGS)) \
+BEARSSL_CFLAGS = $(filter-out -std=% -O% -Wall,$(USER_CFLAGS)) \
 	-std=gnu99 -O2 -fno-strict-aliasing \
 	-I $(BEARSSL_DIR)/inc -I $(BEARSSL_DIR)/src \
 	$(BEARSSL_CONFIG)
@@ -77,16 +75,15 @@ $(BEARSSL_A): $(BEARSSL_OBJS)
 #
 # Two plain objects rather than archives: every program that links one uses
 # all of it. tls.c and trust_anchors.c include BearSSL's header; nothing
-# else needs its directory on the include path. It is added to
-# NEWLIB_USER_CFLAGS for these two objects alone, because USER_CFLAGS is
-# set for every newlib object further down the Makefile and that later
-# assignment would replace anything appended to it here.
+# else needs its directory on the include path, so it is added to
+# USER_CFLAGS for these two objects alone. A target-specific "+=" appends to
+# whatever the variable holds when the object is compiled, so it does not
+# matter that the Makefile defines USER_CFLAGS after this file is read.
 USER_HTTP_OBJ  := $(USER_OBJ_DIR)/lib/http/http.o
 USER_TLS_OBJS  := $(USER_OBJ_DIR)/lib/tls/tls.o $(USER_OBJ_DIR)/lib/tls/trust_anchors.o
 
-$(USER_TLS_OBJS): NEWLIB_USER_CFLAGS += -I $(BEARSSL_DIR)/inc
+$(USER_TLS_OBJS): USER_CFLAGS += -I $(BEARSSL_DIR)/inc
 
 USER_LIBS_fetch := $(USER_HTTP_OBJ) $(USER_TLS_OBJS) $(BEARSSL_A)
 
-USER_NEWLIB_LIB_OBJS += $(USER_HTTP_OBJ) $(USER_TLS_OBJS) $(BEARSSL_OBJS)
-USER_MK_OBJS         += $(USER_HTTP_OBJ) $(USER_TLS_OBJS) $(BEARSSL_OBJS)
+USER_MK_OBJS += $(USER_HTTP_OBJ) $(USER_TLS_OBJS) $(BEARSSL_OBJS)

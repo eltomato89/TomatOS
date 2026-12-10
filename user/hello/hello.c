@@ -8,12 +8,9 @@
 *  address, that the kernel maps into an address space of its own -- either
 *  from a Multiboot module or from a file on the mounted volume.
 *
-*  It used to hand-roll its own decimal conversion, because the only header a
-*  program got was the raw "int 0x80" wrappers; then it had the small legacy
-*  library in user/lib. Now it is built against newlib (USER_FLAVOR_hello in
-*  mk/cli.mk), and it is the C program it looks like: main() with arguments,
-*  printf, getpid(), clock_gettime() and usleep(). What it demonstrates has
-*  not changed:
+*  It is built against newlib like every program, and it is the C program
+*  it looks like: main() with arguments, printf, getpid(), clock_gettime()
+*  and usleep(). What it demonstrates:
 *
 *    - argv arrives where the calling convention says it is; the loader puts
 *      it on the stack and crt0 hands it to main() untouched.

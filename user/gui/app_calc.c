@@ -26,9 +26,8 @@
 *  Results keep fifteen significant digits and the display shows nine,
 *  rounded. 64-bit multiplication is an inline instruction sequence on
 *  i386, and 64-bit division is a call into libgcc (__udivdi3 and
-*  friends). libgcc was not linked when this was written, and the divisions
-*  went through a shift-and-subtract helper of the legacy library's; every
-*  program links it now, so "/" and "%" are what they look like.
+*  friends), which every program links, so "/" and "%" are what they look
+*  like.
 *
 *  ------------------------------------------------------------------------
 *  What the keys do

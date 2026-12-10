@@ -31,8 +31,8 @@
 #include <stddef.h>
 
 /* The v0.8 calls, raw: tos_open() and friends return the kernel's answer,
-*  >= 0 or -TOS_Exxx, and set no errno. Found in user/include, which the
-*  newlib flavour searches last (mk/newlib.mk says why last). */
+*  >= 0 or -TOS_Exxx, and set no errno. Found in user/include (USER_CFLAGS
+*  in the Makefile). */
 #include <tomatos/sys.h>
 
 /* A v0.8 result as POSIX wants it: >= 0 passes through, -TOS_Exxx becomes

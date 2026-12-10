@@ -192,7 +192,7 @@ jobs:
           echo "gcc=$(gcc -dumpfullversion)-$(gcc -dumpmachine)" >> "$GITHUB_OUTPUT"
 
       - name: Restore newlib
-        # newlib, the C library of the "newlib" flavoured programs, is not in
+        # newlib, the C library every program is built against, is not in
         # the repository: tools/build-newlib.sh downloads the pinned release,
         # checks its SHA-256 and builds it into build/newlib/install, which
         # costs a few minutes per run. Cached here by everything that decides
