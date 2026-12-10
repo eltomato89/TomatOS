@@ -130,17 +130,29 @@ Collected from the streams' reports, so that nothing gets lost:
   for them. None of them is in the list of calls to retire. Give them names
   in `abi.h` under their existing numbers, then drop the include.
 - **`isatty()` fallback.** `user/lib/tomatos/syscalls.c` treats a
-  character device as a terminal when TCGETS fails with ENOTTY. Remove the
-  fallback once the console answers TCGETS (stream B).
+  character device as a terminal when TCGETS fails with ENOTTY. The
+  console answers TCGETS since stream B, so the fallback can go.
 - **twin.c.** Move it from `user/lib/twin/` into `user/lib/tomatos/`; that
   directory's wildcard adds it to libtomatos.a.
-- **twin waits by polling.** Until `poll()` exists (stream B), twin's
-  event wait is a non-blocking read with 10 ms sleeps; its poll path is
-  written but untested. Switch it over and test it once B is in.
+- **twin waits by polling.** twin's event wait is a non-blocking read with
+  10 ms sleeps because it was written before `poll()` existed; its poll
+  path is written but untested. poll() is in since stream B: switch over.
 - **Windows, not covered by the smoke test.** The smoke test can only send
   keys, so mouse clicks into a client window, the close button and the
   File menu's "New Demo Window" are untested there. Test them by hand in
   QEMU, together with desktop + two wdemo + fetch at once (the 64 MB case).
+
+- **Stream B's decisions to keep or revisit:**
+  - close() and a normal exit close sockets gracefully; only an aborted
+    program's connections are reset.
+  - There are no send or receive timeouts.
+  - Each parent keeps eight exit records and drops the oldest when full.
+  - There is one set of terminal settings, owned by the last program that
+    changed them.
+  - VT100 arrow keys in raw mode are missing: kb.c delivers nothing for
+    those keys.
+  - A Ctrl+C typed with ISIG off and never read could reach the next
+    program as an interrupt.
 
 ## How a stream finishes
 
