@@ -15,7 +15,12 @@
 *  shorter.
 *
 *  The list is sorted folders first and then by name, which ls does not
-*  do -- ls streams, this has the whole folder in hand.
+*  do -- ls streams, this has the whole folder in hand. Names compare
+*  without regard to case, because FAT does too: a short name comes back
+*  in capitals (HELLO.ELF) and a long one as it was typed (notizen.txt),
+*  and a strict byte order would put every capitalised name above every
+*  lower-case one. The kind of a file is its LAST extension, also without
+*  regard to case, now that a name can have more than one dot.
 *
 *  SCROLLING has no wheel to come from (the kernel's mouse driver reads
 *  three-byte packets), so it is the scroll bar: drag the thumb, or click
@@ -24,6 +29,7 @@
 #include "ui.h"
 #include <dirent.h>
 #include <errno.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 
@@ -80,11 +86,20 @@ static char   free_text[24];
 /* Reading                                                             */
 /* ------------------------------------------------------------------ */
 
+/* Folders first, then by name without regard to case; two names that
+*  differ only in case (FAT will not hold both, other file systems might)
+*  fall back to the bytes, so the order does not depend on the order they
+*  were read in. */
 static int before(const fentry *a, const fentry *b)
 {
+	int c;
+
 	if(a->dir != b->dir)
 		return a->dir;
-	return strcmp(a->name, b->name) < 0;
+	c = strcasecmp(a->name, b->name);
+	if(c == 0)
+		c = strcmp(a->name, b->name);
+	return c < 0;
 }
 
 /* dir/name into buf; 0 when it does not fit, which a name the kernel
@@ -316,26 +331,33 @@ static void thumb_rect(const gfx_rect *b, gfx_rect *t)
 	t->y = l.y + (l.h - h) * scroll / max_scroll(b);
 }
 
+/* Whether the name ends in ext (".elf"), in any case. The last dot
+*  counts: "notes.2024.txt" is text. A name that is nothing but its
+*  extension (".txt") is a hidden file on other systems and nothing in
+*  particular here, so the dot has to have something before it. */
+static int has_ext(const char *name, const char *ext)
+{
+	const char *dot = strrchr(name, '.');
+
+	return dot != 0 && dot != name && strcasecmp(dot, ext) == 0;
+}
+
 static const char *kind_of(const fentry *e)
 {
-	const char *dot = strchr(e->name, '.');
-
 	if(e->dir)
 		return S(STR_F_FOLDER);
-	if(dot && strcmp(dot, ".ELF") == 0)
+	if(has_ext(e->name, ".elf"))
 		return S(STR_F_PROGRAM);
-	if(dot && strcmp(dot, ".TXT") == 0)
+	if(has_ext(e->name, ".txt"))
 		return S(STR_F_TEXT);
 	return S(STR_F_DOCUMENT);
 }
 
 static const gfx_image *icon_of(const fentry *e)
 {
-	const char *dot = strchr(e->name, '.');
-
 	if(e->dir)
 		return &img_folder16;
-	if(dot && strcmp(dot, ".ELF") == 0)
+	if(has_ext(e->name, ".elf"))
 		return &img_program16;
 	return &img_document16;
 }
