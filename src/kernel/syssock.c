@@ -564,6 +564,8 @@ static void sysnet_fresh(void)
 	net_queue_drain();
 }
 
+static int sysnet_resolve(const char *name, uint32_t *result, int nowait);
+
 /* resolve(name, uint32_t *ip) -- a host name to an address, in host order.
 *
 *  The address is written through a user pointer, so both arguments are checked
@@ -593,17 +595,39 @@ int sys_resolve(struct regs *r)
 	char name[SYS_HOST_MAX];
 	uint32_t out;
 	uint32_t ip;
-	uint32_t start;
-	uint32_t asked;
-	int down;
-	int state;
-	int ours;
+	int rc;
 
 	out = (uint32_t)r->ecx;
 
 	if(copy_string_from_user((uint32_t)r->ebx, name, SYS_HOST_MAX) < 0)
 		return SYS_EFAULT;
 	if(!user_range_ok(out, (uint32_t)sizeof(uint32_t), 1)) return SYS_EFAULT;
+
+	rc = sysnet_resolve(name, &ip, sysnet_nowait());
+	if(rc != 0) return rc;
+
+	/* Checked once on the way in and once here. The invariant that makes one
+	*  check enough elsewhere in this file -- only the caller edits the caller's
+	*  half, and the caller is parked inside this call -- still holds, but it is
+	*  being leaned on for up to eighteen seconds rather than for the length of
+	*  a disk read, and the re-test is two compares and a page table walk. */
+	if(!user_range_ok(out, (uint32_t)sizeof(ip), 1)) return SYS_EFAULT;
+
+	copy_to_user(out, &ip, (uint32_t)sizeof(ip));
+	return 0;
+}
+
+/* The lookup itself, for SYS_RESOLVE above and resolve4() below: name to
+*  *ip, host order. 0, or a SYS_E* code. nowait is the SYS_NETOPT_NOWAIT
+*  behaviour: one step, SYS_EAGAIN while the answer is still out. */
+static int sysnet_resolve(const char *name, uint32_t *result, int nowait)
+{
+	uint32_t ip;
+	uint32_t start;
+	uint32_t asked;
+	int down;
+	int state;
+	int ours;
 
 	if(name[0] == '\0') return SYS_EINVAL;
 
@@ -618,13 +642,13 @@ int sys_resolve(struct regs *r)
 		/* Usually how a no-wait lookup ends: the drain task parsed the
 		*  answer into the cache, and the resolver is still ours. */
 		dns_lookup_collected(name);
-		copy_to_user(out, &ip, (uint32_t)sizeof(ip));
+		*result = ip;
 		return 0;
 	}
 
 	/* Not waiting: one step. The lookup goes on without us -- the drain task
 	*  polls the resolver -- and the next call collects it. */
-	if(sysnet_nowait())
+	if(nowait)
 	{
 		sysnet_fresh();
 
@@ -640,7 +664,7 @@ int sys_resolve(struct regs *r)
 		}
 		if(ip == IP_ADDR_ANY) return SYS_ENOENT;
 
-		copy_to_user(out, &ip, (uint32_t)sizeof(ip));
+		*result = ip;
 		return 0;
 	}
 
@@ -699,14 +723,7 @@ int sys_resolve(struct regs *r)
 
 	if(ip == IP_ADDR_ANY) return SYS_ENOENT;
 
-	/* Checked once on the way in and once here. The invariant that makes one
-	*  check enough elsewhere in this file -- only the caller edits the caller's
-	*  half, and the caller is parked inside this call -- still holds, but it is
-	*  being leaned on for up to eighteen seconds rather than for the length of
-	*  a disk read, and the re-test is two compares and a page table walk. */
-	if(!user_range_ok(out, (uint32_t)sizeof(ip), 1)) return SYS_EFAULT;
-
-	copy_to_user(out, &ip, (uint32_t)sizeof(ip));
+	*result = ip;
 	return 0;
 }
 
@@ -1141,12 +1158,1009 @@ int sys_netstate(struct regs *r)
 /* BSD sockets                                                         */
 /* ------------------------------------------------------------------ */
 
-int sys_socket(struct regs *r)        { (void)r; return -TOS_ENOSYS; }
-int sys_sock_connect(struct regs *r)  { (void)r; return -TOS_ENOSYS; }
-int sys_sock_send(struct regs *r)     { (void)r; return -TOS_ENOSYS; }
-int sys_sock_recv(struct regs *r)     { (void)r; return -TOS_ENOSYS; }
-int sys_sock_shutdown(struct regs *r) { (void)r; return -TOS_ENOSYS; }
-int sys_sock_getopt(struct regs *r)   { (void)r; return -TOS_ENOSYS; }
-int sys_sock_setopt(struct regs *r)   { (void)r; return -TOS_ENOSYS; }
-int sys_sock_name(struct regs *r)     { (void)r; return -TOS_ENOSYS; }
-int sys_resolve4(struct regs *r)      { (void)r; return -TOS_ENOSYS; }
+/* A socket is a descriptor of kind KF_SOCKET whose object is a ksock: one
+*  TCP connection of tcp.c, seen the way the BSD calls see it.
+*
+*  STATES. A socket starts NEW, and connect() moves it to CONNECTING when the
+*  SYN is out. From there it becomes OPEN when the handshake completes or
+*  FAILED when it does not -- refused, or nothing answered -- and an OPEN
+*  socket becomes FAILED if the connection is reset. Nothing tells a socket
+*  that its connection changed: tcp.c works from the card and from timers,
+*  and the socket looks (sock_update()) whenever somebody asks it anything.
+*  A socket that failed can be connected again, as on Linux.
+*
+*  ERRORS THAT HAPPEN WHILE NOBODY ASKS -- a non-blocking connect() refused
+*  while the program was in poll() -- are kept in error, which is SO_ERROR:
+*  getsockopt() hands it out and clears it, and so does the next call that
+*  reports it.
+*
+*  THE TCP HANDLE is tcp.c's own number. It carries a generation, so one
+*  that outlived its connection stops resolving rather than naming somebody
+*  else's: the identity test the legacy handles need (sysnet_identity_ok())
+*  is not needed here, and every "the connection is gone" answer below comes
+*  from tcp.c saying TCP_ENOCONN.
+*
+*  WAITING. Every blocking call waits the way the legacy calls do, in
+*  sysnet_pump(), which also drives the TCP timers. connect() keeps its ten
+*  second bound. send() and recv() have none: a peer that stops
+*  acknowledging is given up on by tcp.c, which resets the connection, and a
+*  peer that simply sends nothing is something POSIX lets a program wait for
+*  as long as it likes -- poll() is how it waits for less. The shell's Ctrl+C
+*  still ends a program that waits too long.
+*
+*  LOCKING. A socket can be shared -- a descriptor handed to a child, or
+*  dup()ed -- so two tasks may use one ksock. Every field is read and
+*  written under the network lock, which also covers the TCP handle's
+*  state, and the lock is never held across a wait.
+*
+*  CLOSING is graceful: the last close of the descriptor hands the
+*  connection to tcp_disown(), which finishes it with a FIN -- or with a
+*  reset if the program left data unread, as on other systems. A program
+*  that exits without closing gets the same, which is what POSIX does and
+*  what lets a program write its answer and exit. Only a program that was
+*  aborted -- a fault, kill(), Ctrl+C -- has its connections reset, because
+*  a FIN would tell the peer that the transfer went well. The reaper, a
+*  kernel task, is what releases an aborted program's descriptors, so a
+*  release in a kernel task is the sign of that (rule 3 in proc.h). */
+
+#define SOCK_NEW         0
+#define SOCK_CONNECTING  1
+#define SOCK_OPEN        2
+#define SOCK_FAILED      3
+
+#define SOCK_SHUT_RD     0x01
+#define SOCK_SHUT_WR     0x02
+
+/* Most bytes one recv() hands over: the whole receive buffer, copied straight
+*  into the program's own, so no reason to ask the program to come back for
+*  each page of it. Sends are capped at TOS_IO_MAX by the call itself. */
+#define SOCK_RECV_MAX    TCP_RCV_BUF
+
+/* Longest host name resolve4() takes, terminator included -- SYS_HOST_MAX,
+*  for SYS_HOST_MAX's reasons. */
+#define SOCK_HOST_MAX    SYS_HOST_MAX
+
+typedef struct
+{
+	int      state;        /* SOCK_*                                       */
+	int      khandle;      /* tcp.c's handle, -1 for none                  */
+	uint32_t peer;         /* host order                                   */
+	uint16_t peer_port;
+	uint16_t local_port;
+	int      error;        /* SO_ERROR: a positive TOS_E* number, or 0     */
+	int      shut;         /* SOCK_SHUT_* bits                             */
+
+	/* Options a program may set and read back. None of them changes what
+	*  tcp.c does: it has no keepalive, never delays a segment to coalesce
+	*  it, and has no listening sockets an address could be reused by. */
+	int      keepalive;
+	int      nodelay;
+	int      reuseaddr;
+} ksock;
+
+static const kfile_ops sock_ops;
+
+/* The port tcp.c picked for khandle's end, or 0 if it will not say. */
+static uint16_t sock_local_port(int khandle)
+{
+	uint16_t local_port;
+	int found;
+	int i;
+
+	for(i = 0; i < TCP_MAX_CONNS; i++)
+	{
+		found      = -1;
+		local_port = 0;
+
+		if(tcp_conn_get(i, &found, 0, 0, &local_port, 0, 0, 0) != 0) continue;
+		if(found == khandle) return local_port;
+	}
+	return 0;
+}
+
+/* The connection is over, with err for SO_ERROR (0 for none). tcp.c's slot
+*  is given back now -- tcp_abort() on a handle that no longer resolves does
+*  nothing. Under the network lock. */
+static void sock_fail(ksock *s, int err)
+{
+	if(s->khandle >= 0) tcp_abort(s->khandle);
+
+	s->khandle = -1;
+	s->state   = SOCK_FAILED;
+	s->error   = err;
+}
+
+/* Brings a connecting socket up to date with its connection. Under the
+*  network lock. */
+static void sock_update(ksock *s)
+{
+	uint16_t port;
+	int reset;
+	int st;
+
+	if(s->state != SOCK_CONNECTING) return;
+
+	reset = 0;
+	st = tcp_conn_info(s->khandle, 0, 0, &reset);
+
+	if(st == TCP_SYN_SENT) return;
+
+	/* The handle stopped resolving: tcp.c gave up on the handshake and
+	*  freed the slot. CLOSED with a reset is a refusal -- the port is
+	*  closed -- and CLOSED without one is tcp.c giving up as well. */
+	if(st < 0)
+	{
+		sock_fail(s, TOS_ETIMEDOUT);
+		return;
+	}
+	if(st == TCP_CLOSED)
+	{
+		sock_fail(s, reset ? TOS_ECONNREFUSED : TOS_ETIMEDOUT);
+		return;
+	}
+
+	s->state = SOCK_OPEN;
+	port = sock_local_port(s->khandle);
+	if(port != 0) s->local_port = port;
+}
+
+/* Takes the pending error, for a call that reports it. Under the lock. */
+static int sock_take_error(ksock *s)
+{
+	int e;
+
+	e = s->error;
+	s->error = 0;
+	return e;
+}
+
+/* The socket behind descriptor fd of the caller, or 0 with *err set:
+*  EBADF for no descriptor, ENOTSOCK for one of another kind. */
+static ksock *sock_of(int fd, kfile **fp, int *err)
+{
+	proc *p;
+	kfile *f;
+
+	p = proc_self();
+	f = (p != 0) ? proc_file(p, fd) : 0;
+	if(f == 0)
+	{
+		*err = -TOS_EBADF;
+		return 0;
+	}
+	if(f->kind != KF_SOCKET || f->ops != &sock_ops)
+	{
+		*err = -TOS_ENOTSOCK;
+		return 0;
+	}
+
+	if(fp != 0) *fp = f;
+	return (ksock *)f->obj;
+}
+
+/* A legacy SYS_E* answer from the shared helpers, as a TOS_E* one. */
+static int sock_errno_of(int sys_code)
+{
+	switch(sys_code)
+	{
+	case 0:              return 0;
+	case SYS_EFAULT:     return -TOS_EFAULT;
+	case SYS_ENOENT:     return -TOS_ENOENT;
+	case SYS_EINVAL:     return -TOS_EINVAL;
+	case SYS_ENOMEM:     return -TOS_ENOMEM;
+	case SYS_ENETDOWN:   return -TOS_ENETDOWN;
+	case SYS_ETIMEDOUT:  return -TOS_ETIMEDOUT;
+	case SYS_ECONNRESET: return -TOS_ECONNRESET;
+	case SYS_EAGAIN:     return -TOS_EAGAIN;
+	default:             return -TOS_EIO;
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* Moving bytes                                                        */
+/* ------------------------------------------------------------------ */
+
+/* recv() and read(): bytes, 0 at the end of the stream, or -TOS_E*. The
+*  buffer has been checked writable. */
+static int sock_recv_k(kfile *f, uint32_t ubuf, uint32_t len, int nonblock)
+{
+	ksock *s;
+	int reset;
+	int got;
+	int e;
+
+	s = (ksock *)f->obj;
+
+	if(len == 0) return 0;
+	if(len > SOCK_RECV_MAX) len = SOCK_RECV_MAX;
+
+	for(;;)
+	{
+		net_lock();
+		sock_update(s);
+
+		if(s->shut & SOCK_SHUT_RD)
+		{
+			net_unlock();
+			return 0;
+		}
+
+		switch(s->state)
+		{
+		case SOCK_NEW:
+			net_unlock();
+			return -TOS_ENOTCONN;
+
+		case SOCK_FAILED:
+			/* The error once, then the end of the stream. */
+			e = sock_take_error(s);
+			net_unlock();
+			return e != 0 ? -e : 0;
+
+		case SOCK_OPEN:
+			got = tcp_recv(s->khandle, (void *)ubuf, len);
+			if(got > 0)
+			{
+				net_unlock();
+				return got;
+			}
+
+			/* tcp_recv() says TCP_ECLOSED for the end of the stream and for
+			*  a reset alike, and only after everything that arrived first
+			*  has been read. The reset flag tells them apart. */
+			if(got == TCP_ECLOSED)
+			{
+				reset = 0;
+				tcp_conn_info(s->khandle, 0, 0, &reset);
+				if(!reset)
+				{
+					net_unlock();
+					return 0;
+				}
+				sock_fail(s, 0);
+				net_unlock();
+				return -TOS_ECONNRESET;
+			}
+
+			if(got < 0)
+			{
+				sock_fail(s, 0);
+				net_unlock();
+				return -TOS_ECONNRESET;
+			}
+			break;
+
+		default:                /* SOCK_CONNECTING: wait for it */
+			break;
+		}
+
+		net_unlock();
+
+		if(nonblock) return -TOS_EAGAIN;
+		sysnet_pump();
+	}
+}
+
+/* send() and write(): bytes taken, or -TOS_E*. A blocking send takes all
+*  of it before it returns, as on other systems; a non-blocking one takes
+*  what fits. The buffer has been checked readable. */
+static int sock_send_k(kfile *f, uint32_t ubuf, uint32_t len, int nonblock)
+{
+	ksock *s;
+	uint32_t done;
+	int took;
+	int st;
+	int e;
+
+	s = (ksock *)f->obj;
+
+	if(len == 0) return 0;
+	if(len > TOS_IO_MAX) len = TOS_IO_MAX;
+
+	done = 0;
+
+	for(;;)
+	{
+		net_lock();
+		sock_update(s);
+
+		if(s->shut & SOCK_SHUT_WR)
+		{
+			net_unlock();
+			return done > 0 ? (int)done : -TOS_EPIPE;
+		}
+
+		switch(s->state)
+		{
+		case SOCK_NEW:
+			net_unlock();
+			return -TOS_ENOTCONN;
+
+		case SOCK_FAILED:
+			e = sock_take_error(s);
+			net_unlock();
+			if(done > 0) return (int)done;
+			return -(e != 0 ? e : TOS_EPIPE);
+
+		case SOCK_OPEN:
+			/* CLOSE_WAIT is the peer having finished, which leaves our
+			*  direction open; anything past it is a connection that is
+			*  over, ending in a reset if it was one. */
+			st = tcp_state(s->khandle);
+			if(st < 0 || st == TCP_CLOSED)
+			{
+				sock_fail(s, 0);
+				net_unlock();
+				return done > 0 ? (int)done : -TOS_ECONNRESET;
+			}
+			if(st != TCP_ESTABLISHED && st != TCP_CLOSE_WAIT)
+			{
+				net_unlock();
+				return done > 0 ? (int)done : -TOS_EPIPE;
+			}
+
+			took = tcp_send(s->khandle, (const void *)(ubuf + done),
+			                len - done);
+			if(took < 0)
+			{
+				sock_fail(s, 0);
+				net_unlock();
+				return done > 0 ? (int)done : -TOS_ECONNRESET;
+			}
+
+			done += (uint32_t)took;
+			if(done == len)
+			{
+				net_unlock();
+				return (int)done;
+			}
+			break;
+
+		default:                /* SOCK_CONNECTING: wait for it */
+			break;
+		}
+
+		net_unlock();
+
+		if(nonblock) return done > 0 ? (int)done : -TOS_EAGAIN;
+		sysnet_pump();
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* The descriptor's operations                                         */
+/* ------------------------------------------------------------------ */
+
+static int sock_read(kfile *f, void *ubuf, uint32_t len)
+{
+	return sock_recv_k(f, (uint32_t)ubuf, len,
+	                   (f->flags & TOS_O_NONBLOCK) != 0);
+}
+
+static int sock_write(kfile *f, const void *ubuf, uint32_t len)
+{
+	return sock_send_k(f, (uint32_t)ubuf, len,
+	                   (f->flags & TOS_O_NONBLOCK) != 0);
+}
+
+static int sock_stat(kfile *f, tos_stat *st)
+{
+	(void)f;
+	st->mode    = TOS_S_IFSOCK | 0777;
+	st->blksize = TCP_SND_BUF;
+	return 0;
+}
+
+/* FIONREAD: what recv() would hand over now. FIONBIO is proc.c's. */
+static int sock_ioctl(kfile *f, uint32_t request, uint32_t arg)
+{
+	ksock *s;
+	uint32_t readable;
+	int32_t n;
+
+	if(request != TOS_FIONREAD) return -TOS_ENOTTY;
+	if(!user_range_ok(arg, sizeof(n), 1)) return -TOS_EFAULT;
+
+	s = (ksock *)f->obj;
+	readable = 0;
+
+	net_lock();
+	sock_update(s);
+	if(s->state == SOCK_OPEN)
+		tcp_conn_info(s->khandle, &readable, 0, 0);
+	net_unlock();
+
+	n = (int32_t)readable;
+	copy_to_user(arg, &n, sizeof(n));
+	return 0;
+}
+
+/* poll(): readable when recv() would not wait -- bytes, the end of the
+*  stream, or an error to report; writable when send() would take
+*  something; POLLHUP when both directions are over, POLLERR with an error
+*  pending. A connecting socket is neither, so a non-blocking connect() is
+*  waited for with POLLOUT and its outcome read from SO_ERROR. Woken by the
+*  network's channel, which every processed frame wakes; a change that comes
+*  from a TCP timer is seen within poll()'s own 50 ms. */
+static int sock_poll(kfile *f, int events, const void **chan)
+{
+	ksock *s;
+	uint32_t readable;
+	uint32_t writable;
+	int peer_done;
+	int ours_done;
+	int reset;
+	int mask;
+	int st;
+
+	(void)events;
+
+	s = (ksock *)f->obj;
+	*chan = net_wait_channel();
+
+	net_lock();
+	sock_update(s);
+
+	switch(s->state)
+	{
+	case SOCK_NEW:
+		mask = TOS_POLLOUT | TOS_POLLHUP;
+		break;
+
+	case SOCK_CONNECTING:
+		mask = 0;
+		break;
+
+	case SOCK_OPEN:
+		readable = 0;
+		writable = 0;
+		reset    = 0;
+		st = tcp_conn_info(s->khandle, &readable, &writable, &reset);
+
+		if(st < 0 || (st == TCP_CLOSED && reset))
+		{
+			/* recv() and send() will say ECONNRESET. */
+			mask = TOS_POLLIN | TOS_POLLOUT | TOS_POLLERR | TOS_POLLHUP;
+			break;
+		}
+
+		/* The peer has sent its FIN: every state after it but our own
+		*  closing ones (FIN_WAIT_1 and _2, where only we have finished). */
+		peer_done = (st == TCP_CLOSE_WAIT || st == TCP_LAST_ACK ||
+		             st == TCP_CLOSING || st == TCP_TIME_WAIT ||
+		             st == TCP_CLOSED);
+		ours_done = (st != TCP_ESTABLISHED && st != TCP_CLOSE_WAIT) ||
+		            (s->shut & SOCK_SHUT_WR);
+
+		mask = 0;
+		if(readable > 0 || peer_done || (s->shut & SOCK_SHUT_RD))
+			mask |= TOS_POLLIN;
+		if(writable > 0 && !ours_done)
+			mask |= TOS_POLLOUT;
+		if(peer_done && ours_done)
+			mask |= TOS_POLLHUP;
+		break;
+
+	default:                    /* SOCK_FAILED */
+		mask = TOS_POLLIN | TOS_POLLOUT | TOS_POLLHUP;
+		if(s->error != 0) mask |= TOS_POLLERR;
+		break;
+	}
+
+	net_unlock();
+	return mask;
+}
+
+/* The last descriptor is gone; see CLOSING at the head of this part. May
+*  run in the reaper, in the kernel's address space (rule 3): nothing here
+*  touches the program's memory. */
+static void sock_release(kfile *f)
+{
+	ksock *s;
+	int pid;
+
+	s = (ksock *)f->obj;
+	if(s == 0) return;
+
+	if(s->khandle >= 0)
+	{
+		pid = taskmgr_get_currpid();
+		if(pid < 0 || taskmgr_task_space(pid) == 0)
+			tcp_abort(s->khandle);
+		else
+			tcp_disown(s->khandle);
+	}
+
+	free(s);
+}
+
+static const kfile_ops sock_ops =
+{
+	sock_read,      /* read     */
+	sock_write,     /* write    */
+	0,              /* lseek    */
+	sock_stat,      /* stat     */
+	0,              /* getdents */
+	0,              /* truncate */
+	0,              /* fsync    */
+	sock_ioctl,     /* ioctl    */
+	sock_poll,      /* poll     */
+	sock_release    /* release  */
+};
+
+/* ------------------------------------------------------------------ */
+/* The calls                                                           */
+/* ------------------------------------------------------------------ */
+
+/* socket(domain, type, protocol) -> fd. AF_INET and SOCK_STREAM, the
+*  protocol 0 or IPPROTO_TCP; SOCK_NONBLOCK and SOCK_CLOEXEC or'ed into the
+*  type. */
+int sys_socket(struct regs *r)
+{
+	uint32_t type;
+	uint32_t flags;
+	ksock *s;
+	kfile *f;
+	proc *p;
+	int protocol;
+	int fd;
+
+	type     = (uint32_t)r->ecx;
+	protocol = (int)r->edx;
+
+	if((int)r->ebx != TOS_AF_INET) return -TOS_EAFNOSUPPORT;
+
+	flags = type & (TOS_SOCK_NONBLOCK | TOS_SOCK_CLOEXEC);
+	type &= ~(uint32_t)(TOS_SOCK_NONBLOCK | TOS_SOCK_CLOEXEC);
+
+	if(type != TOS_SOCK_STREAM)
+		return type == TOS_SOCK_DGRAM ? -TOS_EPROTONOSUPPORT : -TOS_EINVAL;
+	if(protocol != 0 && protocol != TOS_IPPROTO_TCP)
+		return -TOS_EPROTONOSUPPORT;
+
+	p = proc_self();
+	if(p == 0) return -TOS_ENOMEM;
+
+	s = (ksock *)malloc(sizeof(ksock));
+	if(s == 0) return -TOS_ENOMEM;
+	memset(s, 0, sizeof(ksock));
+	s->state   = SOCK_NEW;
+	s->khandle = -1;
+
+	f = kfile_new(KF_SOCKET, &sock_ops, s,
+	              TOS_O_RDWR | ((flags & TOS_SOCK_NONBLOCK) ? TOS_O_NONBLOCK : 0));
+	if(f == 0)
+	{
+		free(s);
+		return -TOS_ENOMEM;
+	}
+
+	fd = proc_fd_install(p, f, 0,
+	                     (flags & TOS_SOCK_CLOEXEC) ? PROC_FD_CLOEXEC : 0);
+	if(fd < 0) kfile_put(f);        /* sock_release() frees s */
+
+	return fd;
+}
+
+/* connect(fd, const tos_sockaddr_in *, len). Blocking: until the handshake
+*  is done, refused (ECONNREFUSED) or ten seconds have passed (ETIMEDOUT).
+*  Non-blocking: EINPROGRESS once the SYN is out, and the outcome later
+*  through poll(POLLOUT) and SO_ERROR. */
+int sys_sock_connect(struct regs *r)
+{
+	tos_sockaddr_in sa;
+	uint32_t start;
+	uint32_t ip;
+	uint16_t port;
+	kfile *f;
+	ksock *s;
+	int khandle;
+	int down;
+	int err;
+	int e;
+
+	s = sock_of((int)r->ebx, &f, &err);
+	if(s == 0) return err;
+
+	if((uint32_t)r->edx < sizeof(sa)) return -TOS_EINVAL;
+	if(copy_from_user(&sa, (uint32_t)r->ecx, sizeof(sa)) != 0)
+		return -TOS_EFAULT;
+	if(sa.family != TOS_AF_INET) return -TOS_EAFNOSUPPORT;
+
+	ip   = ntohl(sa.addr);
+	port = ntohs(sa.port);
+
+	/* Neither is a host -- see sys_connect() -- and port 0 is nobody. */
+	if(ip == IP_ADDR_ANY || ip == IP_ADDR_BROADCAST) return -TOS_ENETUNREACH;
+	if(port == 0) return -TOS_ECONNREFUSED;
+
+	/* Dead tasks' legacy handles hold TCP slots this may need. */
+	sysnet_reap();
+
+	down = sysnet_down(0);
+	if(down != 0) return sock_errno_of(down);
+
+	net_lock();
+	sock_update(s);
+
+	if(s->state == SOCK_CONNECTING)
+	{
+		net_unlock();
+		return -TOS_EALREADY;
+	}
+	if(s->state == SOCK_OPEN)
+	{
+		net_unlock();
+		return -TOS_EISCONN;
+	}
+
+	khandle = tcp_connect(ip, port);
+	if(khandle < 0)
+	{
+		net_unlock();
+		return khandle == TCP_ENOCONN ? -TOS_ENOBUFS : -TOS_ENETDOWN;
+	}
+
+	s->state      = SOCK_CONNECTING;
+	s->khandle    = khandle;
+	s->peer       = ip;
+	s->peer_port  = port;
+	s->local_port = sock_local_port(khandle);
+	s->error      = 0;
+	s->shut       = 0;
+
+	net_unlock();
+
+	if(f->flags & TOS_O_NONBLOCK) return -TOS_EINPROGRESS;
+
+	start = (uint32_t)timer_get_ticks();
+
+	for(;;)
+	{
+		net_lock();
+		sock_update(s);
+
+		if(s->state == SOCK_OPEN)
+		{
+			net_unlock();
+			return 0;
+		}
+		if(s->state != SOCK_CONNECTING)
+		{
+			/* Reported here, so not again through SO_ERROR. */
+			e = sock_take_error(s);
+			net_unlock();
+			return -(e != 0 ? e : TOS_ECONNREFUSED);
+		}
+		if(sysnet_ms_since(start) >= SYS_NET_CONNECT_MS)
+		{
+			sock_fail(s, 0);
+			net_unlock();
+			return -TOS_ETIMEDOUT;
+		}
+
+		net_unlock();
+		sysnet_pump();
+	}
+}
+
+/* send(fd, buf, len, flags). MSG_DONTWAIT for this call only; MSG_NOSIGNAL
+*  is what every send is anyway, since there is no SIGPIPE. */
+int sys_sock_send(struct regs *r)
+{
+	uint32_t buf;
+	uint32_t len;
+	uint32_t flags;
+	kfile *f;
+	ksock *s;
+	int err;
+
+	buf   = (uint32_t)r->ecx;
+	len   = (uint32_t)r->edx;
+	flags = (uint32_t)r->esi;
+
+	s = sock_of((int)r->ebx, &f, &err);
+	if(s == 0) return err;
+
+	if(flags & ~(uint32_t)(TOS_MSG_DONTWAIT | TOS_MSG_NOSIGNAL))
+		return -TOS_EOPNOTSUPP;
+
+	if(len > TOS_IO_MAX) len = TOS_IO_MAX;
+	if(!user_range_ok(buf, len, 0)) return -TOS_EFAULT;
+
+	return sock_send_k(f, buf, len, (f->flags & TOS_O_NONBLOCK) ||
+	                                (flags & TOS_MSG_DONTWAIT));
+}
+
+/* recv(fd, buf, len, flags). MSG_DONTWAIT for this call only. MSG_PEEK is
+*  refused: tcp.c can only hand bytes over by taking them. */
+int sys_sock_recv(struct regs *r)
+{
+	uint32_t buf;
+	uint32_t len;
+	uint32_t flags;
+	kfile *f;
+	ksock *s;
+	int err;
+
+	buf   = (uint32_t)r->ecx;
+	len   = (uint32_t)r->edx;
+	flags = (uint32_t)r->esi;
+
+	s = sock_of((int)r->ebx, &f, &err);
+	if(s == 0) return err;
+
+	if(flags & ~(uint32_t)(TOS_MSG_DONTWAIT | TOS_MSG_NOSIGNAL))
+		return -TOS_EOPNOTSUPP;
+
+	if(len > SOCK_RECV_MAX) len = SOCK_RECV_MAX;
+	if(!user_range_ok(buf, len, 1)) return -TOS_EFAULT;
+
+	return sock_recv_k(f, buf, len, (f->flags & TOS_O_NONBLOCK) ||
+	                                (flags & TOS_MSG_DONTWAIT));
+}
+
+/* shutdown(fd, how). SHUT_WR sends our FIN and leaves the other direction
+*  open; SHUT_RD only makes recv() answer the end of the stream, since TCP
+*  has no way to tell the peer to stop. */
+int sys_sock_shutdown(struct regs *r)
+{
+	ksock *s;
+	int how;
+	int err;
+
+	s = sock_of((int)r->ebx, 0, &err);
+	if(s == 0) return err;
+
+	how = (int)r->ecx;
+	if(how != TOS_SHUT_RD && how != TOS_SHUT_WR && how != TOS_SHUT_RDWR)
+		return -TOS_EINVAL;
+
+	net_lock();
+	sock_update(s);
+
+	if(s->state != SOCK_OPEN)
+	{
+		net_unlock();
+		return -TOS_ENOTCONN;
+	}
+
+	if(how != TOS_SHUT_WR) s->shut |= SOCK_SHUT_RD;
+
+	if(how != TOS_SHUT_RD && !(s->shut & SOCK_SHUT_WR))
+	{
+		s->shut |= SOCK_SHUT_WR;
+		tcp_close(s->khandle);
+	}
+
+	net_unlock();
+	return 0;
+}
+
+/* The int an option is stored in, or 0 for one this file does not know. */
+static int *sock_option(ksock *s, int level, int name)
+{
+	if(level == TOS_SOL_SOCKET)
+	{
+		if(name == TOS_SO_KEEPALIVE) return &s->keepalive;
+		if(name == TOS_SO_REUSEADDR) return &s->reuseaddr;
+	}
+	if(level == TOS_IPPROTO_TCP && name == TOS_TCP_NODELAY) return &s->nodelay;
+	return 0;
+}
+
+/* getsockopt(fd, level, name, void *val, uint32_t *len). Every option is an
+*  int. SO_ERROR hands out the pending error and clears it; the buffer sizes
+*  are tcp.c's, which no program can change. */
+int sys_sock_getopt(struct regs *r)
+{
+	uint32_t uval;
+	uint32_t ulen;
+	uint32_t len;
+	int32_t value;
+	int level;
+	int name;
+	int *opt;
+	ksock *s;
+	int err;
+
+	s = sock_of((int)r->ebx, 0, &err);
+	if(s == 0) return err;
+
+	level = (int)r->ecx;
+	name  = (int)r->edx;
+	uval  = (uint32_t)r->esi;
+	ulen  = (uint32_t)r->edi;
+
+	if(copy_from_user(&len, ulen, sizeof(len)) != 0) return -TOS_EFAULT;
+	if(!user_range_ok(ulen, sizeof(len), 1)) return -TOS_EFAULT;
+	if(len < sizeof(value)) return -TOS_EINVAL;
+	if(!user_range_ok(uval, sizeof(value), 1)) return -TOS_EFAULT;
+
+	net_lock();
+	sock_update(s);
+
+	opt = sock_option(s, level, name);
+	if(opt != 0)
+		value = *opt;
+	else if(level == TOS_SOL_SOCKET && name == TOS_SO_ERROR)
+		value = sock_take_error(s);
+	else if(level == TOS_SOL_SOCKET && name == TOS_SO_SNDBUF)
+		value = TCP_SND_BUF;
+	else if(level == TOS_SOL_SOCKET && name == TOS_SO_RCVBUF)
+		value = TCP_RCV_BUF;
+	else
+	{
+		net_unlock();
+		return -TOS_ENOPROTOOPT;
+	}
+
+	net_unlock();
+
+	len = sizeof(value);
+	copy_to_user(uval, &value, sizeof(value));
+	copy_to_user(ulen, &len, sizeof(len));
+	return 0;
+}
+
+/* setsockopt(fd, level, name, const void *val, len). The options of
+*  sock_option() are kept and read back; the buffer sizes are accepted and
+*  stay what tcp.c makes them, as a system is free to do. */
+int sys_sock_setopt(struct regs *r)
+{
+	int32_t value;
+	int level;
+	int name;
+	int *opt;
+	ksock *s;
+	int err;
+
+	s = sock_of((int)r->ebx, 0, &err);
+	if(s == 0) return err;
+
+	level = (int)r->ecx;
+	name  = (int)r->edx;
+
+	if((uint32_t)r->edi < sizeof(value)) return -TOS_EINVAL;
+	if(copy_from_user(&value, (uint32_t)r->esi, sizeof(value)) != 0)
+		return -TOS_EFAULT;
+
+	net_lock();
+	opt = sock_option(s, level, name);
+	if(opt != 0) *opt = (value != 0);
+	net_unlock();
+
+	if(opt != 0) return 0;
+	if(level == TOS_SOL_SOCKET &&
+	   (name == TOS_SO_SNDBUF || name == TOS_SO_RCVBUF)) return 0;
+	return -TOS_ENOPROTOOPT;
+}
+
+/* sockname(fd, which, tos_sockaddr_in *, uint32_t *len): this end
+*  (getsockname()) or the other (getpeername()). *len is how much room
+*  there is going in and the size of the address coming out; an address
+*  that does not fit is cut short, as POSIX says. */
+int sys_sock_name(struct regs *r)
+{
+	tos_sockaddr_in sa;
+	uint32_t uaddr;
+	uint32_t ulen;
+	uint32_t len;
+	int which;
+	ksock *s;
+	int err;
+
+	s = sock_of((int)r->ebx, 0, &err);
+	if(s == 0) return err;
+
+	which = (int)r->ecx;
+	uaddr = (uint32_t)r->edx;
+	ulen  = (uint32_t)r->esi;
+
+	if(which != TOS_SOCKNAME_LOCAL && which != TOS_SOCKNAME_PEER)
+		return -TOS_EINVAL;
+	if(copy_from_user(&len, ulen, sizeof(len)) != 0) return -TOS_EFAULT;
+	if(!user_range_ok(ulen, sizeof(len), 1)) return -TOS_EFAULT;
+	if(len > sizeof(sa)) len = sizeof(sa);
+	if(!user_range_ok(uaddr, len, 1)) return -TOS_EFAULT;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.family = TOS_AF_INET;
+
+	net_lock();
+	sock_update(s);
+
+	if(which == TOS_SOCKNAME_PEER)
+	{
+		if(s->state != SOCK_OPEN)
+		{
+			net_unlock();
+			return -TOS_ENOTCONN;
+		}
+		sa.addr = htonl(s->peer);
+		sa.port = htons(s->peer_port);
+	}
+	else if(s->state == SOCK_CONNECTING || s->state == SOCK_OPEN)
+	{
+		/* The one address this machine has; unbound, a socket has none. */
+		sa.addr = htonl(net_ip());
+		sa.port = htons(s->local_port);
+	}
+
+	net_unlock();
+
+	copy_to_user(uaddr, &sa, len);
+	len = sizeof(sa);
+	copy_to_user(ulen, &len, sizeof(len));
+	return 0;
+}
+
+/* "a.b.c.d" to an address in host order; 0 if name is not one. */
+static int sock_dotted_quad(const char *name, uint32_t *ip)
+{
+	uint32_t value;
+	uint32_t part;
+	int digits;
+	int parts;
+
+	value  = 0;
+	parts  = 0;
+
+	for(;;)
+	{
+		part   = 0;
+		digits = 0;
+		while(*name >= '0' && *name <= '9' && digits < 4)
+		{
+			part = part * 10 + (uint32_t)(*name - '0');
+			name++;
+			digits++;
+		}
+		if(digits == 0 || digits > 3 || part > 255) return 0;
+
+		value = (value << 8) | part;
+		parts++;
+
+		if(parts == 4) break;
+		if(*name != '.') return 0;
+		name++;
+	}
+
+	if(*name != '\0') return 0;
+	*ip = value;
+	return 1;
+}
+
+/* resolve4(name, uint32_t *addr) -- a host name to its IPv4 address, in
+*  network order, for getaddrinfo(). A dotted quad answers itself; anything
+*  else is a DNS lookup, which waits -- SYS_NETOPT_NOWAIT is the legacy
+*  calls' option and does not apply. ENOENT: no such name, or the server
+*  would not say. */
+int sys_resolve4(struct regs *r)
+{
+	char name[SOCK_HOST_MAX];
+	uint32_t out;
+	uint32_t ip;
+	int rc;
+
+	out = (uint32_t)r->ecx;
+
+	rc = copy_string_from_user((uint32_t)r->ebx, name, SOCK_HOST_MAX);
+	if(rc < 0)
+	{
+		/* Readable but too long is a name DNS could not carry. */
+		return user_range_ok((uint32_t)r->ebx, 1, 0) ? -TOS_ENAMETOOLONG
+		                                              : -TOS_EFAULT;
+	}
+	if(!user_range_ok(out, sizeof(ip), 1)) return -TOS_EFAULT;
+
+	if(!sock_dotted_quad(name, &ip))
+	{
+		rc = sysnet_resolve(name, &ip, 0);
+		if(rc != 0) return sock_errno_of(rc);
+	}
+
+	ip = htonl(ip);
+	copy_to_user(out, &ip, sizeof(ip));
+	return 0;
+}
