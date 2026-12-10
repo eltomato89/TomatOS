@@ -1,0 +1,10 @@
+# gfxtest auf Deutsch. Every kind of line the loader has to handle:
+# overrides, escapes, a value with the wrong printf conversion (ignored,
+# with one line), a key the program does not know (passed over), a line
+# that is no setting, and ONLY_EN missing, which stays English.
+GREETING = Hallo aus der Datei
+  OF	=   %d von %d
+ESCAPES = eins\tzwei\\drei
+FORMAT = %d Bilder
+UNKNOWN = wird uebergangen
+this line is not a setting

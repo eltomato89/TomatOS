@@ -1,0 +1,8 @@
+# gfxtest's words: a test of the text files themselves (tomatos/strtab.h).
+# This English file is the source of the keys; gen-strings.awk compiles it
+# in, so gfxtest has these texts with no file on the volume at all.
+GREETING = Hello from the compiled table
+OF = %d of %d
+ESCAPES = one\ttwo\\three
+FORMAT = %s pictures
+ONLY_EN = only in English

@@ -28,8 +28,8 @@
 #                apps draw the same icons.
 #
 # None of it is in libtomatos.a, which every program links: only the
-# programs that draw -- the desktop here, wdemo in mk/win.mk -- name it in
-# USER_LIBS_<name>. Its objects are compiled by the Makefile's user rule,
+# programs that draw -- the desktop and gfxtest here, wdemo in mk/win.mk --
+# name it in USER_LIBS_<name>. Its objects are compiled by the Makefile's user rule,
 # with the programs' own flags, and go on USER_MK_OBJS like any fragment's,
 # so that their dependency files are read and newlib's stamp rebuilds them.
 
@@ -46,3 +46,12 @@ $(LIBGFX_A): $(LIBGFX_OBJS)
 	@rm -f $@
 	$(AR) rcs $@ $^
 
+# gfxtest: loads every face and every picture the volume ships, refuses a
+# truncated font and a truncated BMP, and reads its own words in English and
+# German (tomatos/strtab.h) -- tools/smoke_steps/assets.py runs it. Its texts
+# are a domain of their own, GFXTEST, in sysroot/SHARE/LANG/{EN,DE}. The
+# header's directory is spelled out: this file is read before the Makefile
+# defines STRINGS_DIR, and a prerequisite is expanded as it is read.
+USER_PROGS += gfxtest
+USER_LIBS_gfxtest := $(LIBGFX_A)
+$(USER_OBJ_DIR)/gfxtest/gfxtest.o: $(BUILD_DIR)/strings/strings_GFXTEST.h
