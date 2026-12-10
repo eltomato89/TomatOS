@@ -158,6 +158,13 @@ The floating point formatter is most of the difference. The boot module
 area is 2 MiB, so test programs and large ports belong on the disk
 (`USER_DISK_PROGS`).
 
+The formatter comes with any `printf` that GCC does not turn into `puts`,
+`%f` or not: newlib's `vfprintf` is one function. A program that prints no
+floating point can call newlib's integer-only `iprintf()`, `fiprintf()` and
+`sniprintf()` instead. They take every other conversion, `%lld` included,
+and leave about 22 KB out. The commands in the module area (`hello`, `ls`,
+`cat`, `rm`, `cp`; `mk/cli.mk`) do; `hello` is 25 KB that way.
+
 ## What is supported
 
 | Area | What there is |
