@@ -253,6 +253,7 @@ static const short home[APP_COUNT][2] =
 	{ 860, 920 },   /* APP_ACTIVITY */
 	{ 500, 300 },   /* APP_HELP     */
 	{ 500, 280 },   /* APP_ABOUT    */
+	{ 380, 420 },   /* APP_TERM     */
 };
 
 static int placed[APP_COUNT];
@@ -742,7 +743,8 @@ static void paint_window(gfx_surface *c, int a, int active)
 			                                 bar.w),
 			                  bar.y + bar.h / 2 + 5, S(d->title),
 			                  bar.w - (LIGHT_X0 + 3 * LIGHT_PITCH + 16),
-			                  active ? COL_TITLE_TXT_ON : COL_TITLE_TXT_OFF);
+			                  dark ? (active ? COL_DARK_TXT_ON : COL_DARK_TXT_OFF)
+			                       : (active ? COL_TITLE_TXT_ON : COL_TITLE_TXT_OFF));
 		}
 	}
 

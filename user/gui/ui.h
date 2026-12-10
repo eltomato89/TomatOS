@@ -91,6 +91,8 @@
 #define COL_MENU_BG       0xF3F3F3
 #define COL_DARK_BG       0x262628        /* the Calculator's window        */
 #define COL_DARK_TITLE    0x2E2E30
+#define COL_DARK_TXT_ON   0xD8D8DC        /* a dark window's title: the     */
+#define COL_DARK_TXT_OFF  0x7C7C80        /* Terminal's                     */
 
 #define COL_CLOSE         0xFF5F57
 #define COL_CLOSE_RIM     0xE14640
@@ -119,7 +121,7 @@ enum
 	STR_APP_ACTIVITY,
 	STR_APP_HELP,
 	STR_APP_ABOUT,
-	STR_APP_CONSOLE,
+	STR_APP_TERM,
 	STR_WELCOME,
 
 	STR_M_FILE,
@@ -128,6 +130,7 @@ enum
 	STR_M_HELP,
 	STR_MI_ABOUT_TOMATOS,
 	STR_MI_CONSOLE,
+	STR_MI_TERM,
 	STR_MI_ABOUT_APP,          /* "About %s" */
 	STR_MI_QUIT_APP,           /* "Quit %s"  */
 	STR_MI_OPEN_DISK,
@@ -253,6 +256,7 @@ enum
 	APP_ACTIVITY,
 	APP_HELP,
 	APP_ABOUT,
+	APP_TERM,
 	APP_COUNT
 };
 
@@ -294,6 +298,10 @@ typedef struct
 	gfx_rect r;               /* the frame, title bar included              */
 	gfx_rect saved;           /* where it was before zooming                */
 } gui_win;
+
+/* app_term.c: reads what the console printed since the last call into the
+*  Terminal's window, if it has one. Called on every turn of the main loop. */
+extern void term_pump(void);
 
 extern void wm_init(void);
 extern void wm_open(int app);          /* open, restore, raise, focus       */
@@ -390,6 +398,7 @@ enum
 	ACT_NONE,
 	ACT_ABOUT,
 	ACT_CONSOLE,
+	ACT_TERM,
 	ACT_QUIT_APP,
 	ACT_CLOSE,
 	ACT_OPEN_DISK,

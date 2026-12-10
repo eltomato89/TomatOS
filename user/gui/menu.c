@@ -251,6 +251,7 @@ static void build(int t)
 		case MENU_TOMATO:
 			add(S(STR_MI_ABOUT_TOMATOS), ACT_ABOUT, 0, 0);
 			sep();
+			add(S(STR_MI_TERM), ACT_TERM, 0, 0);
 			add(S(STR_MI_CONSOLE), ACT_CONSOLE, 0, 0);
 			break;
 

@@ -38,7 +38,7 @@ static const char *const str_en[STR_COUNT] =
 	/* STR_APP_ACTIVITY     */ "Activity",
 	/* STR_APP_HELP         */ "Help",
 	/* STR_APP_ABOUT        */ "About TomatOS",
-	/* STR_APP_CONSOLE      */ "Return to Console",
+	/* STR_APP_TERM         */ "Terminal",
 	/* STR_WELCOME          */ "Welcome to TomatOS",
 
 	/* STR_M_FILE           */ "File",
@@ -47,6 +47,7 @@ static const char *const str_en[STR_COUNT] =
 	/* STR_M_HELP           */ "Help",
 	/* STR_MI_ABOUT_TOMATOS */ "About TomatOS",
 	/* STR_MI_CONSOLE       */ "Return to Console",
+	/* STR_MI_TERM          */ "Terminal",
 	/* STR_MI_ABOUT_APP     */ "About %s",
 	/* STR_MI_QUIT_APP      */ "Quit %s",
 	/* STR_MI_OPEN_DISK     */ "Open Startup Disk",
@@ -129,17 +130,19 @@ static const char *const str_en[STR_COUNT] =
 	/* STR_H_DOCK           */ "Click an icon at the bottom of the screen to "
 	                           "open its app. A dot below an icon means the app "
 	                           "has a window, even a minimised one, and clicking "
-	                           "brings it back. The icon on the far right returns "
-	                           "to the console.",
+	                           "brings it back. The icon on the far right is the "
+	                           "Terminal: the console's shell in a window, with "
+	                           "every command it knows and every program on the "
+	                           "disk. Ctrl+C stops what it is running.",
 	/* STR_H_HEAD_WINDOWS   */ "Windows",
 	/* STR_H_WINDOWS        */ "Drag a window by its title bar. The three buttons "
 	                           "in its corner close, minimise and zoom it. "
 	                           "Clicking a window brings it to the front.",
 	/* STR_H_HEAD_MENUS     */ "Menus",
 	/* STR_H_MENUS          */ "The menu bar belongs to the frontmost app. The "
-	                           "tomato menu holds About TomatOS and the way back "
-	                           "to the console. On the right are the keyboard "
-	                           "layout, the network and the clock.",
+	                           "tomato menu holds About TomatOS, the Terminal and "
+	                           "the way back to the console. On the right are the "
+	                           "keyboard layout, the network and the clock.",
 	/* STR_H_HEAD_KEYS      */ "Keyboard",
 	/* STR_H_KEYS           */ "Escape closes an open menu and otherwise returns "
 	                           "to the console. Tab brings the next window to the "
@@ -159,7 +162,7 @@ static const char *const str_de[STR_COUNT] =
 	/* STR_APP_ACTIVITY     */ "Aktivität",
 	/* STR_APP_HELP         */ "Hilfe",
 	/* STR_APP_ABOUT        */ "Über TomatOS",
-	/* STR_APP_CONSOLE      */ "Zurück zur Konsole",
+	/* STR_APP_TERM         */ "Terminal",
 	/* STR_WELCOME          */ "Willkommen bei TomatOS",
 
 	/* STR_M_FILE           */ "Ablage",
@@ -168,6 +171,7 @@ static const char *const str_de[STR_COUNT] =
 	/* STR_M_HELP           */ "Hilfe",
 	/* STR_MI_ABOUT_TOMATOS */ "Über TomatOS",
 	/* STR_MI_CONSOLE       */ "Zurück zur Konsole",
+	/* STR_MI_TERM          */ "Terminal",
 	/* STR_MI_ABOUT_APP     */ "Über %s",
 	/* STR_MI_QUIT_APP      */ "%s beenden",
 	/* STR_MI_OPEN_DISK     */ "Startvolume öffnen",
@@ -251,8 +255,11 @@ static const char *const str_de[STR_COUNT] =
 	/* STR_H_DOCK           */ "Ein Klick auf ein Symbol am unteren Bildschirmrand "
 	                           "öffnet die App. Ein Punkt darunter zeigt, dass sie "
 	                           "ein Fenster hat, auch ein im Dock abgelegtes; ein "
-	                           "Klick holt es zurück. Das Symbol ganz rechts "
-	                           "führt zurück zur Konsole.",
+	                           "Klick holt es zurück. Das Symbol ganz rechts ist "
+	                           "das Terminal: die Shell der Konsole in einem "
+	                           "Fenster, mit allen ihren Befehlen und allen "
+	                           "Programmen auf der Platte. Strg+C bricht ab, was "
+	                           "sie gerade ausführt.",
 	/* STR_H_HEAD_WINDOWS   */ "Fenster",
 	/* STR_H_WINDOWS        */ "Fenster lassen sich an der Titelleiste "
 	                           "verschieben. Die drei Knöpfe in der Ecke "
@@ -262,9 +269,9 @@ static const char *const str_de[STR_COUNT] =
 	/* STR_H_HEAD_MENUS     */ "Menüs",
 	/* STR_H_MENUS          */ "Die Menüleiste gehört der vordersten App. Im "
 	                           "Tomatenmenü stehen \xE2\x80\x9E\xC3\x9C" "ber "
-	                           "TomatOS\xE2\x80\x9C und der Weg zurück zur "
-	                           "Konsole. Rechts zeigt sie Tastaturbelegung, "
-	                           "Netzwerk und Uhr.",
+	                           "TomatOS\xE2\x80\x9C, das Terminal und der Weg "
+	                           "zurück zur Konsole. Rechts zeigt sie "
+	                           "Tastaturbelegung, Netzwerk und Uhr.",
 	/* STR_H_HEAD_KEYS      */ "Tastatur",
 	/* STR_H_KEYS           */ "Escape schließt ein offenes Menü und führt sonst "
 	                           "zurück zur Konsole. Tab holt das nächste Fenster "

@@ -1,8 +1,13 @@
 /* TomatOS - gui: the dock
 *  Desc: A translucent shelf at the bottom of the screen with one icon per
 *        app, a dot under every app that has a window, the app's name over
-*        the icon the pointer is on, and the way back to the console at the
-*        far end.
+*        the icon the pointer is on, and the Terminal at the far end,
+*        past a separator: the shell, set apart from the apps.
+*
+*  That last icon used to leave the desktop for the console. The Terminal
+*  is the same shell without leaving, so it took the icon over -- the
+*  picture always was a prompt -- and the full-screen console is now
+*  Escape or the tomato menu.
 *
 *  It is drawn after the windows, so a window dragged down slides behind it
 *  and shows through, and it does not move or magnify -- the macOS default,
@@ -17,13 +22,13 @@
 */
 #include "ui.h"
 
-#define DOCK_CONSOLE   (-2)     /* the last icon: not an app               */
 #define TIP_H           24
 #define TIP_GAP         10      /* between the tooltip and the dock        */
 
 static const int dock_apps[] =
 {
-	APP_FILES, APP_CALC, APP_CLOCK, APP_ACTIVITY, APP_HELP, DOCK_CONSOLE
+	APP_FILES, APP_CALC, APP_CLOCK, APP_ACTIVITY, APP_HELP,
+	APP_TERM                    /* the last, past the separator         */
 };
 #define DOCK_N  ((int)(sizeof dock_apps / sizeof dock_apps[0]))
 
@@ -36,14 +41,12 @@ static gfx_rect tip;            /* where the tooltip is, w == 0 for none  */
 
 static const gfx_image *icon_of(int i)
 {
-	return (dock_apps[i] == DOCK_CONSOLE) ? &img_dock_console :
-	       app_get(dock_apps[i])->icon;
+	return app_get(dock_apps[i])->icon;
 }
 
 static const char *name_of(int i)
 {
-	return (dock_apps[i] == DOCK_CONSOLE) ? S(STR_APP_CONSOLE) :
-	       S(app_get(dock_apps[i])->name);
+	return S(app_get(dock_apps[i])->name);
 }
 
 void dock_layout(void)
@@ -53,7 +56,7 @@ void dock_layout(void)
 
 	for(i = 0; i < DOCK_N; i++)
 	{
-		if(dock_apps[i] == DOCK_CONSOLE)
+		if(i == DOCK_N - 1)
 		{
 			/* The separator takes the place of one gap. */
 			sep_x = x - (DOCK_PITCH - DOCK_ICON) + DOCK_SEP_W / 2;
@@ -156,10 +159,7 @@ void dock_release(int x, int y)
 	if(i != was)
 		return;
 
-	if(dock_apps[i] == DOCK_CONSOLE)
-		gui_action(ACT_CONSOLE, 0);
-	else
-		gui_action(ACT_OPEN, dock_apps[i]);
+	gui_action(ACT_OPEN, dock_apps[i]);
 	dock_damage();
 }
 
