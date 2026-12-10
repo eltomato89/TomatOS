@@ -2,7 +2,10 @@
 
   1. The desktop's start line. gui asks for all eight faces and loads the
      wallpaper and the volume icon before its first frame, and says how many
-     came from files: "gui: 8 fonts, 2 pictures". Any fewer means a face or
+     came from files: "gui: 8 fonts, N pictures" -- N is the wallpaper, the
+     volume icon and the dock icons the desktop has loaded by then, one per
+     "dock" entry in /ETC/DESKTOP.CFG (apps.c loads them before desk_init()
+     prints the line). Any fewer means a face or
      a picture on the volume was missing or refused -- the desktop came up
      anyway, on its fallbacks, which is exactly why the line is checked
      rather than the screenshot.
@@ -17,7 +20,25 @@ Both boot modes: in USB mode everything is read from ram0, the boot RAM
 disk, which is the case that matters on real hardware.
 """
 
-GUI_LINE = "gui: 8 fonts, 2 pictures"
+import os
+import re
+GUI_LINE = "gui: 8 fonts, "
+
+
+def _wanted_pictures():
+    """The wallpaper and the volume icon, and one icon per dock entry."""
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__)))), "sysroot", "ETC", "DESKTOP.CFG")
+    dock = []
+    try:
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                key, _, value = line.partition("=")
+                if key.strip().lower() == "dock":
+                    dock = value.split()
+    except OSError:
+        pass
+    return 2 + len(dock)
 
 
 def console(servers):
@@ -40,7 +61,14 @@ def console(servers):
 def console_session(ctx):
     # The first desktop of the boot printed it, long before this hook; the
     # whole log is searched.
-    ctx.expect("the desktop's start line saying all eight faces and both "
-               "pictures came from files (desk_init(), gfx_load_stats())",
-               GUI_LINE, 0)
-    ctx.report("gui assets", GUI_LINE[5:])
+    text = ctx.expect("the desktop's start line saying all eight faces "
+                      "came from files (desk_init(), gfx_load_stats())",
+                      GUI_LINE, 0)
+    match = re.search(r"gui: 8 fonts, (\d+) pictures", text)
+    wanted = _wanted_pictures()
+    if match is None or int(match.group(1)) < wanted:
+        raise ctx.failure("the desktop loaded %s pictures from files, it "
+                          "should have at least %d: the wallpaper, the "
+                          "volume and one icon per dock entry"
+                          % (match.group(1) if match else "no", wanted))
+    ctx.report("gui assets", "8 fonts, %s pictures" % match.group(1))

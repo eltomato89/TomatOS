@@ -12,8 +12,9 @@
 *  cache below is a gradient in its colours, and without the icon the
 *  volume is drawn as a shape of rounded rectangles. Either way the file's
 *  one line says why. desk_init() also asks for all eight faces up front
-*  and prints what came from files ("gui: 8 fonts, 2 pictures"), so one
-*  look at the log tells a complete install from a broken one.
+*  and prints what came from files ("gui: 8 fonts, 7 pictures": the
+*  wallpaper, the volume and the dock icons apps.c has loaded by then), so
+*  one look at the log tells a complete install from a broken one.
 *
 *  ------------------------------------------------------------------------
 *  The wallpaper cache
