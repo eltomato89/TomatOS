@@ -902,6 +902,7 @@ void vmm_destroy_space(addrspace_t space)
 	uint32_t  di;
 	uint32_t  ti;
 	uint32_t *table;
+	uint32_t  frame;
 
 	if (space == 0) return;
 
@@ -946,13 +947,48 @@ void vmm_destroy_space(addrspace_t space)
 		*  frame that was lent -- the framebuffer SYS_MAPFB maps, a page
 		*  the shell hands a demo task -- and only its mapping goes. Since
 		*  the reaper frees a space the moment its task ends, the lender
-		*  may well still be using the frame. */
+		*  may well still be using the frame.
+		*
+		*  An owned frame is wiped before it goes back, for two reasons.
+		*
+		*  What the program kept in it -- the session keys and the
+		*  plaintext of a TLS connection, to name what fetch holds --
+		*  would otherwise lie in free memory until somebody reuses the
+		*  frame. Ring 3 never sees it, since a frame is cleared before it
+		*  is mapped into a program (exec.c, tasks.c). But the kernel's own
+		*  allocations are not cleared, a kernel stack or a heap growth, and
+		*  neither is a memory dump.
+		*
+		*  And under QEMU without hardware virtualisation (TCG) a frame is
+		*  more than memory. QEMU drops a translation of guest code only
+		*  when a store hits the bytes it was made from, and as long as any
+		*  translation of a page is left, every store into that page takes
+		*  the slow path past them. A program's code frame that becomes a
+		*  kernel stack, of which only the top few hundred bytes are ever
+		*  written, stays like that for good -- every push of the task that
+		*  owns it, every interrupt taken on it. Measured before this wipe:
+		*  after a few dozen programs had come and gone, a fetch that took
+		*  0.3 s took 3 to 5, and every later program as long; more at
+		*  1920x1080 than at 1024x768, presumably because the console draws
+		*  on those stacks. Not freeing at exit (the reaper off), or not
+		*  reusing a freed frame soon, made it go away, and so does this.
+		*  Real hardware keeps no such list, and 4 KiB of stores is little
+		*  next to what the loader does to fill the frame again.
+		*
+		*  Only a frame the direct mapping reaches can be wiped. One above
+		*  it, on a machine with more memory than that mapping covers, goes
+		*  back as it is. */
 		for (ti = 0; ti < PAGE_ENTRIES; ti++)
 		{
 			if (!(table[ti] & PAGE_PRESENT)) continue;
 
 			if (!(table[ti] & PAGE_NOFREE))
-				pmm_free_frame((void *)(table[ti] & PAGE_ADDR_MASK));
+			{
+				frame = table[ti] & PAGE_ADDR_MASK;
+				if (frame <= DIRECT_MAP_LIMIT)
+					memset(P2V(frame), (char)0, (size_t)PAGE_SIZE);
+				pmm_free_frame((void *)frame);
+			}
 			table[ti] = 0;
 			if (pages_mapped > 0) pages_mapped--;
 		}
