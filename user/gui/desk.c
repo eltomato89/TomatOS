@@ -222,7 +222,7 @@ static void paint_volume(gfx_surface *c)
 	if(!clip_hits(c, r.x, r.y - 4, r.w, r.h + 8))
 		return;
 
-	lw = gfx_font_width(&font_ui_bold, vol_label);
+	lw = gfx_font_width(gfx_font_get(GFX_FONT_UI_BOLD), vol_label);
 	if(lw > r.w)
 		lw = r.w;
 	lx = r.x + (r.w - lw) / 2;
@@ -240,9 +240,9 @@ static void paint_volume(gfx_surface *c)
 	/* White on whatever the wallpaper is, with a soft dark copy beneath
 	*  it, the way desktop labels have always stayed readable. */
 	if(!vol_selected)
-		gfx_font_text_a(c, &font_ui_bold, lx, base + 1, vol_label,
+		gfx_font_text_a(c, gfx_font_get(GFX_FONT_UI_BOLD), lx, base + 1, vol_label,
 		                COL_BLACK, 110);
-	gfx_font_text_fit(c, &font_ui_bold, lx, base, vol_label, r.w, COL_WHITE);
+	gfx_font_text_fit(c, gfx_font_get(GFX_FONT_UI_BOLD), lx, base, vol_label, r.w, COL_WHITE);
 }
 
 int desk_press(int x, int y, int clicks)
@@ -262,8 +262,11 @@ int desk_press(int x, int y, int clicks)
 		vol_rect(&r);
 		damage(r.x - 8, r.y - 8, r.w + 16, r.h + 16);
 	}
+	/* Through the action rather than straight to the Files window: the
+	   desktop does not know which program shows a volume, the action does
+	   -- and since v0.9 that is a program of its own. */
 	if(hit && clicks == 2)
-		files_show("/");
+		gui_action(ACT_OPEN_DISK, 0);
 
 	wm_focus_desktop();
 	return 1;
