@@ -1243,7 +1243,7 @@ int kernel(uint32_t magic, multiboot_info *mbi_phys)
 	*  in the middle of the driver block.
 	*
 	*  Still in front of the console task, though, and that part is not
-	*  cosmetic: the shell may ask fat_readdir() something with its first
+	*  cosmetic: the shell may ask fat_readdir_name() something with its first
 	*  command, and by the time it can be typed the mount is either done or
 	*  known to have failed. Nothing here needs a task or a scheduler - it
 	*  runs on the boot stack like everything else in this function.

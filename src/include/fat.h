@@ -91,7 +91,6 @@ extern uint32_t fat_cluster_bytes(void);
 *
 *  A loop over 0, 1, 2 ... costs one pass over the directory, not one per
 *  index: the place after the last answer is remembered. */
-extern int fat_readdir(const char *path, int index, fat_dirent *out);
 extern int fat_readdir_name(const char *path, int index, fat_dirent *out,
                             char *name, uint32_t max);
 
@@ -150,9 +149,6 @@ extern int fat_rename(const char *from, const char *to);
 /* Asks the device to put everything written so far onto the medium. */
 extern int fat_flush(void);
 
-/* Bytes actually written to the disk since mount, for a shell that wants to
-*  show that something happened. */
-extern uint32_t fat_bytes_written(void);
 
 /* ---------------------------------------------------------------------------
 *  Open files

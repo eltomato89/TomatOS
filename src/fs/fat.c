@@ -428,18 +428,6 @@ static uint32_t fat_fsinfo_lba = 0;
 *  that a run of operations that allocate nothing writes nothing. */
 static int      fat_fsinfo_dirty = 0;
 
-/* Bytes handed to blk_write() since the volume was mounted. This counts
-*  METADATA too - the FAT copies and the directory entry are writes to the
-*  medium like any other, and a counter that hid them would understate what
-*  this driver has done to somebody's disk. Saving ten bytes therefore shows
-*  up as several kilobytes, and that is the honest number.
-*
-*  Not the same number as blk_bytes_written(), and deliberately kept next to
-*  it rather than replaced by it: that one counts every device since boot and
-*  includes whatever else wrote, this one counts what this volume was made to
-*  swallow since it was mounted. */
-static uint32_t fat_written = 0;
-
 /* Set when a FAT update failed part way through the copies, so that the
 *  copies on the medium may no longer agree. Once that has happened the
 *  driver stops writing to this volume entirely until it is mounted again:
@@ -505,7 +493,7 @@ static int      dat_buf_valid = 0;
 *
 *  WHO DOES NOT TAKE IT, and this is a decision rather than an oversight:
 *  fat_mounted(), fat_type(), fat_label(), fat_cluster_bytes(),
-*  fat_total_kib(), fat_bytes_written() and fat_last_error() read statics
+*  fat_total_kib() and fat_last_error() read statics
 *  and do arithmetic on them. They touch no cache, issue no transfer and can
 *  therefore not be interleaved into anything: the worst a preemption costs
 *  them is an answer that was true a moment ago. Making them block would put a
@@ -1202,7 +1190,6 @@ static int fat_put_fat_sector(uint32_t sec)
 
             return fat_dev_err("write error in the FAT", 1);
         }
-        fat_written += BLK_SECTOR_SIZE;
     }
     return 0;
 }
@@ -1223,7 +1210,6 @@ static int fat_put_data_sector(void)
         dat_buf_valid = 0;
         return fat_dev_err("write error in the data area", 1);
     }
-    fat_written += BLK_SECTOR_SIZE;
     return 0;
 }
 
@@ -3098,7 +3084,6 @@ static void fat_reset(void)
     fat_free_known = 0;
     fat_fsinfo_lba = 0;
     fat_fsinfo_dirty = 0;
-    fat_written = 0;
     fat_write_locked = 0;
     fat_vol_label[0] = '\0';
 
@@ -3785,7 +3770,7 @@ static int fat_file_cluster(fat_node *f, uint32_t idx, int allocate,
 
 /* Where the legacy directory reader got to.
 *
-*  fat_readdir() hands out entry number INDEX of a directory, so a listing
+*  fat_readdir_name() hands out entry number INDEX of a directory, so a listing
 *  is a loop over 0, 1, 2 ... and each call used to scan from the front to
 *  count its way there: a directory of n names cost n * n / 2 entries to
 *  list. The common case is exactly that loop, so the place after the last
@@ -3866,20 +3851,6 @@ static int fat_readdir_unlocked(const char *path, int index, fat_dirent *out,
         }
         seen++;
     }
-}
-
-int fat_readdir(const char *path, int index, fat_dirent *out)
-{
-    int r;
-
-    r = fat_lock_acquire();
-    if (r < 0)
-        return r;
-
-    r = fat_readdir_unlocked(path, index, out, 0, 0);
-
-    fat_lock_release();
-    return r;
 }
 
 int fat_readdir_name(const char *path, int index, fat_dirent *out,
@@ -4391,11 +4362,6 @@ static int fat_writable_unlocked(void)
         return 0;
 
     return 1;
-}
-
-uint32_t fat_bytes_written(void)
-{
-    return fat_written;
 }
 
 /* Shared entry check for every function that modifies the volume. */

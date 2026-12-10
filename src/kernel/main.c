@@ -275,7 +275,7 @@ extern char usertext_end[];
 *  limit. */
 #define BIN_LIST_MAX     8
 
-/* Upper bound on the walk over /BIN that "help" does. fat_readdir() says when
+/* Upper bound on the walk over /BIN that "help" does. fat_readdir_name() says when
 *  it is done, so this is not how the loop normally ends -- it is the guard
 *  that keeps a damaged or looping directory from hanging the shell. */
 #define BIN_MAX_ENTRIES  4096
