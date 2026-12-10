@@ -361,8 +361,7 @@ The console does not process output. A `'\n'` always starts a new line, so
 `"\r\n"` above is for portability, not because TomatOS needs it.
 
 Arrow keys and other keys without a byte of their own deliver nothing in
-raw mode yet. There are no VT100 escape sequences for them
-(`docs/posix-milestone.md`).
+raw mode yet. There are no VT100 escape sequences for them.
 
 ### Ctrl+C
 

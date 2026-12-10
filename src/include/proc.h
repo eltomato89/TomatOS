@@ -26,8 +26,8 @@
 *                    files and directories, fdcon.c for the console,
 *                    syssock.c for sockets, syswin.c for windows.
 *
-*  RULES every kind follows -- written down here because four people build
-*  the kinds at the same time:
+*  RULES every kind follows -- written down here because each kind lives in
+*  a file of its own and all of them meet in the same table:
 *
 *    1. A process is single threaded, so only its own task changes its
 *       descriptor table, and only from inside its own system calls. The one
@@ -57,6 +57,13 @@
 *       build refuses any function with a frame over KSTACK_FRAME_MAX (see
 *       the Makefile). A path goes into the proc's scratch buffers, which
 *       proc_path() fills, never onto the stack.
+*    7. A call that waits tests its condition with interrupts off and then
+*       blocks in task_wait() or task_wait_any(), and whatever changes the
+*       condition calls task_wake() on the channel poll() reports (rule 4).
+*       Tested with interrupts on, a wake can land between the test and the
+*       block and is lost.
+*    8. Every call from 40 up answers -TOS_Exxx on failure, never a bare -1:
+*       libtomatos negates the result into errno and nothing else.
 */
 #ifndef __PROC_H
 #define __PROC_H

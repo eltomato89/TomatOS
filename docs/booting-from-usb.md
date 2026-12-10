@@ -37,9 +37,9 @@ the layout as it writes it. A good build ends like this:
   BOOT    LBA 0        stage 1  (jump + code, BPB preserved)
   BOOT    off 446  partition 1  active, type 0x0e, LBA 0 + 65520, CHS 0/0/1 - 64/15/63
   BOOT    LBA 1        stage 2  (4608 bytes)
-  BOOT    off 524   s2_kernel_sectors = 472 (stage2.bin itself keeps its 1023 default)
-  BOOT    LBA 17       kernel   (241664 bytes, flat)
-  BOOT    LBA 1040 ..    7 modules, 1270 / 4096 sectors
+  BOOT    off 524   s2_kernel_sectors = 552 (stage2.bin itself keeps its 1023 default)
+  BOOT    LBA 17       kernel   (282624 bytes, flat)
+  BOOT    LBA 1040 ..    7 modules, 1751 / 4096 sectors
   BOOT    off 528   s2_mod_count = 7, off 532  16 x 24 byte table
   BOOT    7 modules verified against build/*.elf, byte for byte
   Boot image ready: build/tomatos_boot.img   (BPB intact, 0x55AA present)
