@@ -27,6 +27,28 @@ static gfx_surface scr;
 static int sx(int per_mille) { return scr.w * per_mille / 1000; }
 static int sy(int per_mille) { return scr.h * per_mille / 1000; }
 
+/* A filled disc, one row at a time: gfx_fill_rrect() caps its corner
+*  radius well below what a tomato this size needs. */
+static int isqrt(int v)
+{
+	int r = 0;
+
+	while ((r + 1) * (r + 1) <= v) r++;
+	return r;
+}
+
+static void disc(int cx, int cy, int r, gfx_color colour)
+{
+	int dy;
+	int half;
+
+	for (dy = -r; dy <= r; dy++)
+	{
+		half = isqrt(r * r - dy * dy);
+		gfx_hline(&scr, cx - half, cy + dy, 2 * half + 1, colour);
+	}
+}
+
 static void picture(void)
 {
 	int unit;
@@ -36,7 +58,7 @@ static void picture(void)
 	int cy;
 	int i;
 	const char *title = "TomatOS";
-	const char *foot = "Press any key to give the screen back";
+	const char *foot = "Press any key";
 
 	unit = scr.h / 200;
 	if (unit < 1) unit = 1;
@@ -56,10 +78,8 @@ static void picture(void)
 	r = sy(220);
 	cx = scr.w / 2;
 	cy = sy(470);
-	gfx_fill_rrect(&scr, cx - r, cy - r, 2 * r, 2 * r, r,
-	               gfx_rgb(&scr, 200, 30, 25), 255);
-	gfx_fill_rrect(&scr, cx - r / 2, cy - r * 2 / 3, r * 2 / 3, r / 2, r / 4,
-	               gfx_rgb(&scr, 255, 140, 120), 160);
+	disc(cx, cy, r, gfx_rgb(&scr, 200, 30, 25));
+	disc(cx - r / 3, cy - r / 3, r / 5, gfx_rgb(&scr, 235, 110, 95));
 	gfx_fill_rrect(&scr, cx - r / 3, cy - r - r / 8, r * 2 / 3, r / 4, r / 8,
 	               gfx_rgb(&scr, 40, 150, 50), 255);
 	gfx_fill_rect(&scr, cx - unit * 2, cy - r - r / 4, unit * 4, r / 6,
@@ -120,10 +140,10 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	if (gfx_surface_init(&scr, (void *)fb.addr, (int)fb.width, (int)fb.height,
-	                     fb.pitch, fb.bpp, fb.red_pos, fb.red_size,
-	                     fb.green_pos, fb.green_size, fb.blue_pos,
-	                     fb.blue_size) != 0)
+	if (!gfx_surface_init(&scr, (void *)fb.addr, (int)fb.width,
+	                      (int)fb.height, fb.pitch, fb.bpp, fb.red_pos,
+	                      fb.red_size, fb.green_pos, fb.green_size,
+	                      fb.blue_pos, fb.blue_size))
 	{
 		tos_fb_unmap();
 		iprintf("gfx: a framebuffer of %lu bpp is not one libgfx can draw on.\n",
@@ -132,6 +152,12 @@ int main(int argc, char **argv)
 	}
 
 	picture();
+
+	/* Said once the picture is up: on the serial port, which mirrors the
+	*  console, it is how the smoke test knows when to take its picture. */
+	iprintf("gfx: %lux%lu, %lu bpp -- any key gives the screen back.\n",
+	        (unsigned long)fb.width, (unsigned long)fb.height,
+	        (unsigned long)fb.bpp);
 
 	/* Until a key; the mouse may move as it likes. */
 	for (;;)
@@ -142,8 +168,6 @@ int main(int argc, char **argv)
 	}
 
 	tos_fb_unmap();
-	iprintf("gfx: %lux%lu, %lu bpp -- the screen is the console's again.\n",
-	        (unsigned long)fb.width, (unsigned long)fb.height,
-	        (unsigned long)fb.bpp);
+	iprintf("gfx: the screen is the console's again.\n");
 	return 0;
 }

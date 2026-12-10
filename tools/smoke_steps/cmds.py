@@ -21,7 +21,14 @@ the two self-tests that stayed in the kernel.
 df is a console_session() step, because what it has to say depends on the
 boot: the IDE disk is hd0, and a USB stick the kernel cannot read leaves
 it on the boot RAM disk, whose line has to warn that changes are lost.
+
+gfx is run there too: at the console it has the screen to itself, draws,
+says so, is photographed (gfx.png), and gives the screen back at a key.
+In the Terminal it has to refuse, which is the Terminal's own step.
 """
+
+import os
+import time
 
 
 def console(servers):
@@ -63,3 +70,17 @@ def console_session(ctx):
                    "changes are lost at reboot", since=mark)
     ctx.expect("the prompt after df", ctx.prompt, since=mark)
     ctx.report("ran \"df\"", "on hd0" if ctx.mode == "ide" else "on ram0")
+
+    mark = ctx.mark()
+    ctx.monitor.type_line("gfx")
+    ctx.expect("gfx to take the screen at the console and draw",
+               "any key gives the screen back", since=mark)
+    time.sleep(1.5)
+    shot = os.path.join(ctx.outdir, "gfx.png")
+    if ctx.monitor.screenshot_png(shot):
+        ctx.report("screenshot", shot)
+    ctx.monitor.command("sendkey q", settle=0.1)
+    ctx.expect("gfx to give the screen back at a key",
+               "the screen is the console's again", since=mark)
+    ctx.expect("the prompt after gfx", ctx.prompt, since=mark)
+    ctx.report("ran \"gfx\"", "at the console")
