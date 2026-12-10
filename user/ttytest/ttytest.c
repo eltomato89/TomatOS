@@ -243,6 +243,13 @@ int main(int argc, char **argv)
 	check(rc == 1 && bad.revents == TOS_POLLNVAL, "poll() of a closed fd",
 	      bad.revents);
 
+	/* Any negative timeout waits for ever, as on Linux, and a descriptor
+	*  that answers at once means no wait at all. */
+	bad.revents = 0;
+	rc = tos_poll(&bad, 1, -5);
+	check(rc == 1 && bad.revents == TOS_POLLNVAL, "poll() with a timeout of -5",
+	      rc);
+
 	test_canonical();
 	test_raw(&orig);
 

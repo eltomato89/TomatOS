@@ -414,8 +414,8 @@ an answer, and asks again. `select()` and `pselect()` in libtomatos are
 built on it (`user/lib/tomatos/poll.c`).
 
 - At most 64 entries (`TOS_POLL_MAX`), else `EINVAL`.
-- Timeout in milliseconds: -1 waits for ever, 0 does not wait. A value
-  below -1 is `EINVAL`, where Linux would wait for ever.
+- Timeout in milliseconds: -1, or any other negative value, waits for
+  ever, as on Linux. 0 does not wait.
 - A negative `fd` is skipped. A descriptor that is not open reports
   `POLLNVAL`.
 - `POLLERR`, `POLLHUP` and `POLLNVAL` are reported whether asked for or

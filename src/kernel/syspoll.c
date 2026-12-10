@@ -33,9 +33,10 @@
 *  four -- or a change nobody wakes for, like a TCP timer giving up -- is
 *  seen within POLL_STEP_MS anyway, because no single wait lasts longer.
 *
-*  The timeout is in milliseconds: -1 waits for ever, 0 does not wait at
-*  all, and anything else is measured from the start of the call. There are
-*  no signals, so poll() never ends with EINTR.
+*  The timeout is in milliseconds: any negative value waits for ever, as on
+*  Linux -- POSIX names only -1, and a program ported from Linux may pass
+*  another -- 0 does not wait at all, and anything else is measured from the
+*  start of the call. There are no signals, so poll() never ends with EINTR.
 */
 #include <system.h>
 #include <proc.h>
@@ -158,7 +159,6 @@ int sys_poll(struct regs *r)
 	timeout = (int)r->edx;
 
 	if (n > TOS_POLL_MAX) return -TOS_EINVAL;
-	if (timeout < -1) return -TOS_EINVAL;
 	if (n > 0 && !user_range_ok(ufds, n * (uint32_t)sizeof(tos_pollfd), 1))
 		return -TOS_EFAULT;
 
