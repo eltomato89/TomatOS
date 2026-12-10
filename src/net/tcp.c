@@ -189,32 +189,30 @@
 *  program that fetches nine pages in a row would stall on the ninth.
 *
 *  The slot is not even really spent: TIME_WAIT keeps the control block, but
-*  its buffers are released the moment it is entered -- 36 KB of heap per
-*  connection is what this wait would otherwise hold hostage -- and
-*  tcp_connect() will reclaim the oldest waiting slot rather than fail. So
-*  ten seconds is what the acknowledgement needs, and nothing has to pay for
-*  it if the machine is busy. */
+*  the send buffer is released the moment it is entered and the receive
+*  buffer as soon as it has been read -- 36 KB of heap per connection is
+*  what this wait would otherwise hold hostage -- and tcp_connect() will
+*  reclaim the oldest waiting slot whose program has let go of it rather
+*  than fail. So ten seconds is what the acknowledgement needs, and nothing
+*  has to pay for it if the machine is busy. */
 #define TCP_TIME_WAIT_MS  10000UL
 
-/* How long we stay in FIN_WAIT_2, i.e. how long a peer may keep sending
-*  after we have closed our direction. Half open is normal and is exactly
-*  what an HTTP client does, so this has to be generous; it is bounded all
-*  the same, because a peer that never closes would otherwise hold a slot
-*  forever and there are only TCP_MAX_CONNS of them. Thirty seconds is longer than any
-*  page this machine will fetch takes to arrive. */
-#define TCP_FIN_WAIT2_MS  30000UL
-
-/* How long a finished connection keeps its slot so that a caller polling
-*  tcp_state() can still see TCP_CLOSED and read the last of its data. After
-*  this the slot is released outright. tcp_connect() reclaims one sooner if
-*  it needs to, so this is a tidiness bound and not a resource limit. */
-#define TCP_LINGER_MS     30000UL
-
-/* FIN_WAIT_2 for a connection nobody holds a handle to any more -- see
-*  tcp_disown(). The peer has our FIN and has acknowledged it; the only thing
-*  left to wait for is its own FIN, and nothing that arrives before it can be
-*  read by anybody. Half open is still legal, so the wait is not zero, but it
-*  is not the thirty seconds a caller still reading is given either. */
+/* How long an ORPHAN -- a connection nobody holds a handle to any more, see
+*  tcp_disown() -- may stay in FIN_WAIT_2. The peer has our FIN and has
+*  acknowledged it; the only thing left to wait for is its own FIN, and
+*  nothing that arrives before it can be read by anybody. Half open is
+*  still legal, so the wait is not zero, but a peer that never closes must
+*  not hold one of the TCP_MAX_CONNS slots for ever. The clock starts when
+*  the handle is let go of, not when FIN_WAIT_2 was entered.
+*
+*  A connection whose handle is still HELD has no such bound, in FIN_WAIT_2
+*  or in any other state. Half open is exactly what shutdown(SHUT_WR) asks
+*  for -- an HTTP client that has sent its request and now reads the answer
+*  -- and the answer takes as long as it takes: a bound here reset the
+*  connection under a program that was still reading from it, data still
+*  arriving. Linux applies its tcp_fin_timeout to orphans only, for the
+*  same reason. A held slot is its holder's to give back (tcp_abort(),
+*  tcp_disown()), finished or not; see tcp_alloc_slot(). */
 #define TCP_ORPHAN_FIN_WAIT2_MS  5000UL
 
 /* The peer's MSS, clamped. A peer that states no MSS option gets 536, which
@@ -302,7 +300,7 @@ typedef struct
     uint8_t  rtx_armed;            /* task: is it running at all            */
     uint8_t  retries;              /* task: retransmissions of this segment */
     uint8_t  unsent_tries;         /* task: sends that never left the card  */
-    uint32_t state_ms;             /* task: TIME_WAIT / FIN_WAIT_2 / linger */
+    uint32_t state_ms;             /* task: when the state was entered      */
 
     /* Round trip estimate, RFC 6298. Milliseconds. srtt == 0 means no
     *  sample has been taken yet. */
@@ -708,18 +706,25 @@ static void tcp_free_slot(tcp_conn *c)
 
 /* Finds a slot for a new connection.
 *
-*  A free one first. Failing that, a finished one -- CLOSED or TIME_WAIT --
-*  is taken over, oldest first, because holding a slot for a connection that
-*  has ended in order to refuse a connection that has not is the wrong way
-*  round. This is what keeps TIME_WAIT from ever being the reason a fetch
-*  fails, and it is why ten seconds of it costs nothing when the machine is
-*  busy: the wait is only ever served out of slack.
+*  A free one first. Failing that, an orphan's -- a connection closed by its
+*  program and finishing the protocol on its own, see tcp_disown() -- is
+*  taken over, oldest first, whatever state it is in, because holding a slot
+*  for a connection nobody will read in order to refuse one somebody wants
+*  is the wrong way round. Nobody is waiting on it; a peer that still writes
+*  to it after the slot is gone gets a reset from tcp_receive(), which is
+*  what it would have got anyway. This is what keeps TIME_WAIT from ever
+*  being the reason a fetch fails, and it is why ten seconds of it costs
+*  nothing when the machine is busy: the wait is only ever served out of
+*  slack.
 *
-*  An orphan -- closed by its program and finishing the protocol on its own,
-*  see tcp_disown() -- counts as finished for this purpose, whatever state it
-*  is in. Nobody is waiting on it; a peer that still writes to it after the
-*  slot is gone gets a reset from tcp_receive(), which is what it would have
-*  got anyway. */
+*  A slot whose handle is still HELD is never taken, not even a finished
+*  one. Its connection may have ended -- TIME_WAIT after a half close, then
+*  CLOSED -- with data its holder has not read yet, and the end of the
+*  stream behind that; taking the slot threw both away and left the holder
+*  a handle that no longer resolved, which a socket can only report as a
+*  reset. The holder gives the slot back when it is done (tcp_abort(),
+*  tcp_disown()). A machine whose every slot is held is out of connections,
+*  as one whose every descriptor is open is out of descriptors. */
 static tcp_conn *tcp_alloc_slot(void)
 {
     tcp_conn *best;
@@ -738,9 +743,7 @@ static tcp_conn *tcp_alloc_slot(void)
 
     for (i = 0; i < TCP_MAX_CONNS; i++)
     {
-        if (tcp_conns[i].state != TCP_CLOSED &&
-            tcp_conns[i].state != TCP_TIME_WAIT &&
-            !tcp_conns[i].orphan)
+        if (!tcp_conns[i].orphan)
             continue;
 
         age = tcp_ms_since(tcp_conns[i].state_ms);
@@ -2072,11 +2075,14 @@ static void tcp_poll_conn(tcp_conn *c)
     switch (c->state)
     {
     case TCP_CLOSED:
-        /* Finished. The slot is kept for a while so that a caller polling
-        *  tcp_state() sees TCP_CLOSED and can still read the last of what
-        *  arrived; after that it is given back. tcp_connect() takes one
-        *  sooner when it has to. An orphan has no caller to keep it for. */
-        if (c->orphan || tcp_ms_since(c->state_ms) >= TCP_LINGER_MS)
+        /* Finished. An orphan has nobody to keep the slot for, and it goes
+        *  back now. A held one stays exactly as it is, for as long as it is
+        *  held: its holder reads what arrived before the end, then the end
+        *  itself -- an orderly close or a reset, which tcp_conn_info()
+        *  tells apart -- and gives the slot back when it is done. Freeing
+        *  it on a timer turned the end into a handle that no longer
+        *  resolves, and threw away whatever was still unread. */
+        if (c->orphan)
             tcp_free_slot(c);
         return;
 
@@ -2089,12 +2095,14 @@ static void tcp_poll_conn(tcp_conn *c)
         return;
 
     case TCP_FIN_WAIT_2:
-        /* Half open for too long. The peer has our FIN and has acknowledged
-        *  it, and is simply never going to close its own direction. Legal,
-        *  and not something a handful of connection slots can wait on
-        *  forever. */
-        if (tcp_ms_since(c->state_ms) >=
-            (c->orphan ? TCP_ORPHAN_FIN_WAIT2_MS : TCP_FIN_WAIT2_MS))
+        /* An orphan half open for too long. The peer has our FIN and has
+        *  acknowledged it, and is simply never going to close its own
+        *  direction. Legal, and not something a handful of connection slots
+        *  can wait on for ever when nobody will read what it sends. A held
+        *  connection waits as long as its holder likes; see
+        *  TCP_ORPHAN_FIN_WAIT2_MS. */
+        if (c->orphan &&
+            tcp_ms_since(c->state_ms) >= TCP_ORPHAN_FIN_WAIT2_MS)
         {
             tcp_ctl(c, TCP_RST, 0);
             tcp_error = "the peer never closed its half of the connection";
@@ -2638,6 +2646,13 @@ static void tcp_disown_unlocked(int handle)
     }
 
     c->orphan = 1;
+
+    /* An orphan's FIN_WAIT_2 is bounded, and the bound runs from here: the
+    *  holder may have half closed long ago and read for minutes since,
+    *  which is no reason to cut the peer short now. */
+    if (c->state == TCP_FIN_WAIT_2)
+        c->state_ms = (uint32_t)timer_get_ticks();
+
     tcp_close_unlocked(handle);
 }
 

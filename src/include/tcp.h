@@ -123,7 +123,14 @@ extern void tcp_init(void);
 /* Opens a connection. Returns a handle, or a negative error. It does NOT wait:
 *  the handshake completes from the card's interrupt, so a caller watches
 *  tcp_state() and calls tcp_poll() while it does -- the same shape as the DHCP
-*  and DNS clients. */
+*  and DNS clients.
+*
+*  The slot behind the handle is the caller's until it gives it back with
+*  tcp_abort() or tcp_disown(), whatever becomes of the connection meanwhile:
+*  the stack never frees a held slot or hands it to another connection, so a
+*  held handle never stops resolving. A connection that has ended stays in
+*  TCP_CLOSED with whatever arrived before the end, and nothing times out a
+*  held connection for being half open. */
 extern int tcp_connect(uint32_t dst, uint16_t port);
 
 /* Queues data. Returns how many bytes were taken, which can be fewer than
@@ -139,10 +146,11 @@ extern int tcp_send(int handle, const void *data, uint32_t len);
 *  reader that stops at the FIN loses the end of the stream. */
 extern int tcp_recv(int handle, void *buf, uint32_t len);
 
-/* Closes our direction. The peer may still send, and tcp_recv() keeps working
-*  until it closes too. The handle stays valid until the connection reaches
-*  TCP_CLOSED, which can be a while: TIME_WAIT exists so that a lost final
-*  acknowledgement can be resent. */
+/* Closes our direction. The peer may still send, for as long as it likes, and
+*  tcp_recv() keeps working until it closes too and after -- through
+*  TIME_WAIT, which exists so that a lost final acknowledgement can be resent,
+*  and TCP_CLOSED, until everything that arrived has been read. The handle
+*  stays the caller's all the while; see tcp_connect(). */
 extern int tcp_close(int handle);
 
 /* Tears the connection down with a RST and frees the handle at once. For a

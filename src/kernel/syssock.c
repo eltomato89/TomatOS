@@ -388,11 +388,16 @@ static int sysnet_resolve(const char *name, uint32_t *result)
 *  getsockopt() hands it out and clears it, and so does the next call that
 *  reports it.
 *
-*  THE TCP HANDLE is tcp.c's own number. It carries a generation, so one
-*  that outlived its connection stops resolving rather than naming somebody
-*  else's -- the socket needs no identity test of its own on top of it --
-*  and every "the connection is gone" answer below comes from tcp.c saying
-*  TCP_ENOCONN.
+*  THE TCP HANDLE is tcp.c's own number, and its slot is the socket's until
+*  the socket gives it back -- sock_fail() or the last close. tcp.c never
+*  frees a held slot nor hands it to another connection (see tcp_connect()
+*  in tcp.h), so a connection that has ended still answers for itself: the
+*  data that arrived before the end, then the end, an orderly one or a
+*  reset. A half-closed socket waits for its peer as long as it likes, as
+*  an open one does. The handle carries a generation all the same, so one
+*  that outlived its slot would stop resolving rather than name somebody
+*  else's connection; every "the connection is gone" answer below that is
+*  not a reset comes from tcp.c saying TCP_ENOCONN.
 *
 *  WAITING. Every blocking call waits in sysnet_pump(), which also drives
 *  the TCP timers. connect() keeps its ten second bound, resolve4() its

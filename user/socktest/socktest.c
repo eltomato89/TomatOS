@@ -12,6 +12,9 @@
 *      both names; a request with write(), the page with read() and poll()
 *      until the end of the stream
 *    - a blocking connect, send(), shutdown(SHUT_WR) and recv() to the end
+*    - the same, with the page left unread until the server has closed and
+*      every other connection slot is taken: the slot is still the
+*      socket's, ENOBUFS for the one too many, and the page reads whole
 *    - the closed port: ECONNREFUSED from a blocking connect, and from a
 *      non-blocking one POLLOUT with POLLERR and SO_ERROR ECONNREFUSED
 *    - the errors for descriptors that are not sockets, families and types
@@ -39,6 +42,9 @@
 #define REQUEST      "GET /page HTTP/1.0\r\n\r\n"
 
 #define WAIT_MS      10000
+
+/* Connections the kernel keeps at once: tcp.h's TCP_MAX_CONNS. */
+#define TCP_SLOTS    8
 
 static int failures;
 
@@ -257,6 +263,89 @@ static void test_blocking(int port)
 	printf("socktest: blocking: %d bytes\n", total);
 }
 
+/* A half-closed connection whose whole answer, FIN and all, has arrived
+*  and sits unread, while every other connection slot fills up. tcp.c has
+*  TCP_SLOTS of them, and the finished connection -- in TIME_WAIT once the
+*  server's FIN is in -- is still this socket's: the next connection must
+*  not take its slot over, and the page must still be there to read, with
+*  the end of the stream after it. */
+static void test_held(int port)
+{
+	tos_sockaddr_in sa;
+	int extra[TCP_SLOTS];
+	int opened;
+	int revents;
+	int total;
+	int full;
+	int fd;
+	int rc;
+	int n;
+	int i;
+
+	host_addr(&sa, port);
+
+	fd = tos_socket(TOS_AF_INET, TOS_SOCK_STREAM, 0);
+	check(fd >= 0, "socket() for the held connection", fd);
+	if (fd < 0) return;
+
+	rc = tos_connect(fd, &sa, sizeof(sa));
+	check(rc == 0, "connect() for the held connection", rc);
+	n = tos_send(fd, REQUEST, (uint32_t)strlen(REQUEST), 0);
+	check(n == (int)strlen(REQUEST), "send() on the held connection", n);
+	rc = tos_shutdown(fd, TOS_SHUT_WR);
+	check(rc == 0, "shutdown(SHUT_WR) on the held connection", rc);
+
+	/* No events asked for, so only POLLHUP ends the wait: both directions
+	*  are over, and everything the server sent is in front of its FIN. */
+	revents = wait_for(fd, 0);
+	check(revents & TOS_POLLHUP, "poll() sees the server's FIN", revents);
+
+	/* Every other slot. Whatever the tests before left behind was closed,
+	*  and those slots are free to take; this one is not, so the last
+	*  attempt finds the table full. */
+	opened = 0;
+	full = 0;
+	for (i = 0; i < TCP_SLOTS; i++)
+	{
+		extra[opened] = tos_socket(TOS_AF_INET, TOS_SOCK_STREAM, 0);
+		if (extra[opened] < 0)
+		{
+			check(0, "socket() to fill the table", extra[opened]);
+			break;
+		}
+		rc = tos_connect(extra[opened], &sa, sizeof(sa));
+		if (rc == -TOS_ENOBUFS)
+		{
+			full = 1;
+			tos_close(extra[opened]);
+			break;
+		}
+		check(rc == 0, "connect() to fill the table", rc);
+		opened++;
+	}
+	check(full, "connect() with every slot held says ENOBUFS", opened);
+
+	total = 0;
+	for (;;)
+	{
+		n = tos_recv(fd, page + total, (uint32_t)(sizeof(page) - 1 - total), 0);
+		if (n <= 0)
+		{
+			check(n == 0, "recv() of the held connection to its end", n);
+			break;
+		}
+		total += n;
+		if (total >= (int)sizeof(page) - 1) break;
+	}
+	check_page(total, "the page of the held connection");
+
+	tos_close(fd);
+	for (i = 0; i < opened; i++)
+		tos_close(extra[i]);
+
+	printf("socktest: held: %d bytes, %d more connections\n", total, opened);
+}
+
 static void test_refused(int port)
 {
 	tos_sockaddr_in sa;
@@ -353,6 +442,7 @@ int main(int argc, char **argv)
 	test_errors();
 	test_nonblocking(http_port);
 	test_blocking(http_port);
+	test_held(http_port);
 	test_refused(closed_port);
 
 	if (failures != 0)
