@@ -1,0 +1,14 @@
+# Dateien (/BIN/FILES.ELF). Der Fenstertitel ist der Name des Ordners.
+NAME = Name
+SIZE = Größe
+KIND = Art
+FOLDER = Ordner
+PROGRAM = Programm
+TEXT = Reiner Text
+DOCUMENT = Dokument
+ITEMS = %d Objekte, %s verfügbar
+ITEM = 1 Objekt, %s verfügbar
+LOCATIONS = Orte
+EMPTY = Dieser Ordner ist leer.
+UNREADABLE = Dieser Ordner konnte nicht gelesen werden.
+NO_VOLUME = Es ist kein Volume aktiviert.

@@ -1,0 +1,17 @@
+# Activity (/BIN/ACTIVITY.ELF)
+TITLE = Activity
+MEMORY = Memory
+# two sizes: what is used, and all there is
+MEM_FMT = %s of %s in use
+HEAP = Kernel heap
+TASKS = Tasks
+# two numbers: all tasks, and those waiting
+TASKS_FMT = %lu, %lu of them waiting
+UPTIME = Uptime
+SYSCALLS = System calls
+POINTER = Pointer
+PROGRAMS = Programs
+# the columns of the program list
+COL_PID = pid
+COL_CPU = CPU
+COL_MEM = Memory

@@ -1,0 +1,6 @@
+# The Clock (/BIN/CLOCK.ELF)
+TITLE = Clock
+# %s is the zone's name from TZ: CET, CEST, UTC ...
+ZONE = Time zone %s
+NO_TIME = The real-time clock holds no valid time.
+UPTIME = Running for %s

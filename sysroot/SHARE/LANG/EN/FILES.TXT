@@ -1,0 +1,16 @@
+# Files (/BIN/FILES.ELF). The window's title is the folder's name.
+NAME = Name
+SIZE = Size
+KIND = Kind
+FOLDER = Folder
+PROGRAM = Program
+TEXT = Plain Text
+DOCUMENT = Document
+# the number of entries, and the free space
+ITEMS = %d items, %s available
+# the free space
+ITEM = 1 item, %s available
+LOCATIONS = Locations
+EMPTY = This folder is empty.
+UNREADABLE = This folder could not be read.
+NO_VOLUME = No volume is mounted.

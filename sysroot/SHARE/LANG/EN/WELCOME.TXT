@@ -1,0 +1,13 @@
+# The welcome window (/BIN/WELCOME.ELF), which the desktop opens with.
+# One paragraph per line; the window wraps them and grows to fit.
+TITLE = Welcome
+HEADING = Welcome to TomatOS
+INTRO = TomatOS is a small operating system written from scratch. This desktop is an ordinary program running on it, and so is every app on it: each draws into a window of its own, and the desktop copies only what changed onto the screen.
+HEAD_DOCK = The Dock
+DOCK = Click an icon at the bottom of the screen to open its app, or to bring its window to the front if it already has one. A dot below an icon means the app is running. The icon on the far right is the Terminal: the console's shell in a window, with every command it knows and every program on the disk. Ctrl+C stops what it is running.
+HEAD_WINDOWS = Windows
+WINDOWS = Drag a window by its title bar. The three buttons in its corner close, minimise and zoom it. Clicking a window brings it to the front.
+HEAD_MENUS = Menus
+MENUS = The menu bar belongs to the frontmost app; its menu quits it. The tomato menu holds About TomatOS, the Terminal and the way back to the console. On the right are the keyboard layout, the network and the clock.
+HEAD_KEYS = Keyboard
+KEYS = Escape closes an open menu and otherwise returns to the console, which ends every app. Tab brings the next window to the front. The Calculator takes digits and + - * / = straight from the keyboard.

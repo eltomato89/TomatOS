@@ -1,0 +1,11 @@
+# Über TomatOS (/BIN/ABOUT.ELF)
+TITLE = Über TomatOS
+VERSION = Version %s
+TAGLINE = Ein kleines, von Grund auf geschriebenes Betriebssystem.
+CPU = Prozessor
+MEMORY = Speicher
+GRAPHICS = Grafik
+GRAPHICS_FMT = %lu × %lu, %lu Bit Farbtiefe
+DISK = Startvolume
+NETWORK = Netzwerk
+NONE = Keines

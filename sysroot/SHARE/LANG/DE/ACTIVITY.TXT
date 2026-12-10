@@ -1,0 +1,15 @@
+# Aktivität (/BIN/ACTIVITY.ELF)
+TITLE = Aktivität
+MEMORY = Speicher
+MEM_FMT = %s von %s belegt
+HEAP = Kernel-Heap
+TASKS = Tasks
+TASKS_FMT = %lu, davon %lu wartend
+UPTIME = Laufzeit
+SYSCALLS = Systemaufrufe
+POINTER = Zeiger
+PROGRAMS = Programme
+# the columns of the program list
+COL_PID = PID
+COL_CPU = CPU
+COL_MEM = Speicher

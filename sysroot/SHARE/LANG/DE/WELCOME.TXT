@@ -1,0 +1,12 @@
+# Das Willkommensfenster (/BIN/WELCOME.ELF), mit dem der Schreibtisch startet.
+TITLE = Willkommen
+HEADING = Willkommen bei TomatOS
+INTRO = TomatOS ist ein kleines, von Grund auf selbst geschriebenes Betriebssystem. Dieser Schreibtisch ist ein gewöhnliches Programm darauf, und ebenso jede App: Jede zeichnet in ein eigenes Fenster, und der Schreibtisch kopiert nur, was sich geändert hat, auf den Bildschirm.
+HEAD_DOCK = Das Dock
+DOCK = Ein Klick auf ein Symbol am unteren Bildschirmrand öffnet die App oder holt ihr Fenster nach vorne, wenn sie schon eines hat. Ein Punkt darunter zeigt, dass sie läuft. Das Symbol ganz rechts ist das Terminal: die Shell der Konsole in einem Fenster, mit allen ihren Befehlen und allen Programmen auf der Platte. Strg+C bricht ab, was sie gerade ausführt.
+HEAD_WINDOWS = Fenster
+WINDOWS = Fenster lassen sich an der Titelleiste verschieben. Die drei Knöpfe in der Ecke schließen das Fenster, legen es im Dock ab oder zoomen es. Ein Klick auf ein Fenster holt es nach vorne.
+HEAD_MENUS = Menüs
+MENUS = Die Menüleiste gehört der vordersten App; ihr Menü beendet sie. Im Tomatenmenü stehen „Über TomatOS“, das Terminal und der Weg zurück zur Konsole. Rechts zeigt sie Tastaturbelegung, Netzwerk und Uhr.
+HEAD_KEYS = Tastatur
+KEYS = Escape schließt ein offenes Menü und führt sonst zurück zur Konsole, was alle Apps beendet. Tab holt das nächste Fenster nach vorne. Der Rechner nimmt Ziffern und + - * / = direkt von der Tastatur.

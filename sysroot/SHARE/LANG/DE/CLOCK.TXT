@@ -1,0 +1,5 @@
+# Die Uhr (/BIN/CLOCK.ELF)
+TITLE = Uhr
+ZONE = Zeitzone %s
+NO_TIME = Die Echtzeituhr enthält keine gültige Zeit.
+UPTIME = Läuft seit %s

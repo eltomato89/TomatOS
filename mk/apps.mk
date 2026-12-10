@@ -1,4 +1,4 @@
-# The desktop's apps (v0.9): libtk, and the programs built on it.
+# The desktop's apps (v0.9): libtk, and the six programs built on it.
 #
 # libtk.a (user/lib/tk, tomatos/tk.h) is what the desktop and its apps
 # share: the theme, the text helpers, the formats of the language, and the
@@ -35,3 +35,20 @@ $(LIBTK_A): $(LIBTK_OBJS)
 APPS_STRINGS := $(BUILD_DIR)/strings
 
 $(USER_OBJ_DIR)/lib/tk/tkfmt.o: $(APPS_STRINGS)/strings_TK.h
+
+# One line per app: the program, its libraries, and the header of its
+# words for every object in its directory.
+#   $(1) = the program, $(2) = its text file's name
+define tk_app
+USER_PROGS += $(1)
+USER_LIBS_$(1) = $$(LIBTK_A) $$(LIBGFX_A)
+$$(patsubst $(USER_DIR)/%.c,$(USER_OBJ_DIR)/%.o,$$(wildcard $(USER_DIR)/$(1)/*.c)): \
+	$(APPS_STRINGS)/strings_$(2).h
+endef
+
+$(eval $(call tk_app,files,FILES))
+$(eval $(call tk_app,calc,CALC))
+$(eval $(call tk_app,clock,CLOCK))
+$(eval $(call tk_app,activity,ACTIVITY))
+$(eval $(call tk_app,about,ABOUT))
+$(eval $(call tk_app,welcome,WELCOME))

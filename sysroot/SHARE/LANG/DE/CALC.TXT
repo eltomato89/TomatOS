@@ -1,0 +1,3 @@
+# Der Rechner (/BIN/CALC.ELF)
+TITLE = Rechner
+ERROR = Fehler

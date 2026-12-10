@@ -1,0 +1,3 @@
+# The Calculator (/BIN/CALC.ELF)
+TITLE = Calculator
+ERROR = Error
