@@ -64,9 +64,11 @@ FORCE:
 newlib: $(NEWLIB_STAMP)
 
 # Headers newlib's generic i686-elf target does not have and a POSIX
-# program expects -- <sys/dirent.h> so that <dirent.h> works at all, and
-# later the sockets, poll and termios -- or has as a stub that says "not
-# supported". Searched before newlib's own include directory.
+# program expects -- sockets, poll, termios, ioctl, uname, statvfs -- or has
+# as a stub that says "not supported" (<sys/dirent.h>), or has with less in
+# it than TomatOS provides (<time.h> without clock_gettime, <stdio.h>
+# without getline; those two #include_next newlib's and add to it).
+# Searched before newlib's own include directory.
 USER_LIBC_INC_DIR := $(USER_DIR)/libc-include
 
 # The program side of the system: the startup code every newlib program
@@ -96,20 +98,34 @@ $(LIBTOMATOS_A): $(LIBTOMATOS_OBJS)
 #   -std=gnu11
 #       The legacy programs are gnu89 for the sake of 2011 sources; new
 #       code and ported code is C11 at least.
-#   -nostdinc, then four directories in this order:
-#       -iquote user/include         The legacy headers, for "" includes
-#                                    only. user/include has its own
-#                                    string.h and stdlib.h, and as a -I
-#                                    directory those would shadow newlib's
-#                                    for every <string.h>; as -iquote they
-#                                    cannot.
+#   -nostdinc, then the directories in the order GCC searches them:
+#       -I abi                       The kernel's ABI, <tomatos/abi.h>, and
+#                                    nothing else, so first costs nothing.
 #       -isystem user/libc-include   TomatOS's additions to newlib's
-#                                    headers, first so that its sys/dirent.h
-#                                    replaces newlib's "#error" stub.
+#                                    headers: what the generic target lacks
+#                                    (sockets, poll, termios ...) and a few
+#                                    that stand in front of newlib's own and
+#                                    #include_next it (time.h, stdio.h, and
+#                                    sys/dirent.h, which replaces newlib's
+#                                    "#error" stub).
 #       -isystem <newlib>/include    The C library.
 #       -isystem $(GCC_INC)          What only the compiler has: stddef.h,
 #                                    stdarg.h, float.h, the intrinsics.
-#       -I abi                       The kernel's ABI header, <tomatos/abi.h>.
+#       -idirafter user/include      The legacy program headers, LAST. They
+#                                    include a string.h, stdlib.h, stdint.h,
+#                                    ctype.h and limits.h of their own, which
+#                                    must never stand in for newlib's -- and
+#                                    searched last, they cannot, because
+#                                    newlib or GCC has every one of those
+#                                    names. What is found there is only what
+#                                    nobody else has: <tomatos/sys.h>, the
+#                                    kernel's calls for programs that want
+#                                    them raw, and the legacy syscall.h that
+#                                    libtomatos still needs for exit, brk,
+#                                    getpid and getrandom. (-iquote would
+#                                    hide the legacy copies too, but only
+#                                    from <> includes, and <tomatos/sys.h>
+#                                    is a <> include.)
 #       No /usr/include: the host's glibc headers describe the host.
 #   -U__linux__ ... -Uunix
 #       The host GCC announces Linux, newlib's headers believe it and
@@ -141,11 +157,11 @@ NEWLIB_USER_CFLAGS = \
 	-O1 \
 	-Wall \
 	-nostdinc \
-	-iquote $(USER_INC_DIR) \
+	-I $(ABI_DIR) \
 	-isystem $(USER_LIBC_INC_DIR) \
 	-isystem $(NEWLIB_SYSROOT)/include \
 	-isystem $(GCC_INC) \
-	-I abi \
+	-idirafter $(USER_INC_DIR) \
 	$(NEWLIB_HOST_UNDEFS)
 
 # --start-group because the three libraries call each other in both

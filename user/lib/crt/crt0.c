@@ -21,14 +21,11 @@
 *  arguments correctly by construction -- the same trick lib.c's _start
 *  explains at length.
 *
-*  The fourth word is new. Kernels before the environment existed build only
-*  the first three and put the argv array itself straight after them, so the
-*  word where envp belongs is argv[0], the program's name. That case is
-*  recognised exactly rather than guessed at: envp would then be the very
-*  same pointer as argv[0], which a real environment array never is -- it
-*  points at pointers, argv[0] at characters. Either way, a missing or empty
-*  environment gets the default one below, so getenv("TZ") answers the same
-*  on every kernel.
+*  The kernel always passes an environment: the caller's, or for a program
+*  the shell starts, EXEC_DEFAULT_ENV (src/kernel/exec.c). The default below
+*  is only for what is left -- an envp of 0 or an empty one, which a spawn
+*  may still hand over -- so that getenv("TZ") answers the same in every
+*  program however it was started.
 *
 *  ------------------------------------------------------------------------
 *  Alignment
@@ -59,11 +56,12 @@ extern void __libc_fini_array(void);
 *  image is one read-write segment, see user/user.ld) makes it worse, not
 *  better.
 *
-*  TZ is the rule the kernel's clock follows (TIMEZONE_* in src/kernel/
+*  The same four as the kernel's EXEC_DEFAULT_ENV. TZ is the rule the
+*  kernel's clock follows (TIMEZONE_* in src/kernel/
 *  timer.c): Central European Time, one hour east of UTC, and summer time
 *  from the last Sunday of March at 02:00 to the last Sunday of October at
 *  03:00. The kernel's own clock is in local time already, but localtime()
-*  in newlib works from a UTC epoch (see gettimeofday() in libtomatos) and
+*  in newlib works from a UTC epoch (clock_gettime(CLOCK_REALTIME)) and
 *  needs the rule to get back. Without it the C library would believe it was
 *  in UTC and every time a program printed would be an hour or two off. */
 static char env_path[] = "PATH=/BIN";
@@ -76,10 +74,6 @@ static char *default_env[] = { env_path, env_home, env_tz, env_term, 0 };
 __attribute__((force_align_arg_pointer, noreturn, used))
 void _start(int argc, char **argv, char **envp)
 {
-	/* See the top of the file: on a kernel without the environment, this
-	*  slot holds argv[0]. */
-	if(argc > 0 && (void *)envp == (void *)argv[0]) envp = 0;
-
 	environ = (envp != 0 && envp[0] != 0) ? envp : default_env;
 
 	/* Registered first, so it runs last: exit() calls atexit handlers in

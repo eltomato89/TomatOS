@@ -1,5 +1,6 @@
 /* TomatOS - libtomatos, the system interface newlib calls
-*  Desc: read, write, sbrk, _exit and the rest of newlib's "system calls".
+*  Desc: read, write, open, sbrk, _exit and the rest of newlib's "system
+*        calls", on the kernel's v0.8 descriptors.
 *
 *  newlib's i686-elf target supplies the C library and leaves the operating
 *  system out: wherever it needs one, its reentrant wrappers (_read_r and
@@ -9,23 +10,23 @@
 *  read() or getpid() itself reaches, so there is one implementation of
 *  each, not a newlib one and a POSIX one.
 *
-*  What the kernel can do TODAY is little: print a string, read a key, move
-*  the heap's break, exit, and say the task's id. File descriptors, files by
-*  descriptor, directories, a working directory and processes that can be
-*  waited for arrive with the kernel's POSIX subset. Until then every call
-*  that needs one of those fails honestly, with ENOSYS -- "this system does
-*  not have that call" -- rather than pretending: a program that checks for
+*  Descriptors are the kernel's: 0, 1 and 2 are the console in every
+*  program (src/kernel/fdcon.c), and open() returns the next free number of
+*  a table of TOS_OPEN_MAX. Calls whose kernel half has not been written yet
+*  answer ENOSYS, which is passed on unchanged -- a program that checks for
 *  errors then says why it cannot work, and nltest's file tests skip
 *  themselves on exactly that errno.
 *
-*  Errors are reported the newlib way: errno set, -1 returned. errno here is
-*  newlib's, _REENT->_errno; the single-threaded build has one _REENT, so
-*  there is nothing for the wrappers to copy between.
+*  errno here is newlib's, _REENT->_errno; the single-threaded build has
+*  one _REENT, so there is nothing for the wrappers to copy between.
 */
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -44,10 +45,9 @@ int __tomatos_fail(int err)
 	return -1;
 }
 
-/* The kernel's SYS_E* codes, user/include/syscall.h, as errno values. The
-*  kernel's numbers are its own and small; errno's are newlib's (sys/errno.h).
-*  Anything not listed is a code newer than this table, and EIO is the
-*  honest "something below failed". */
+/* The legacy SYS_E* codes as errno values. Only sbrk and getentropy still
+*  use legacy calls, and only ENOMEM, EFAULT and EINVAL can come back from
+*  those; the rest are listed so that the table is the whole truth. */
 int __tomatos_sysfail(int sysret)
 {
 	int err;
@@ -57,7 +57,6 @@ int __tomatos_sysfail(int sysret)
 	case SYS_ENOSYS:     err = ENOSYS;     break;
 	case SYS_EFAULT:     err = EFAULT;     break;
 	case SYS_ENOENT:     err = ENOENT;     break;
-	case SYS_EIO:        err = EIO;        break;
 	case SYS_EINVAL:     err = EINVAL;     break;
 	case SYS_ENOMEM:     err = ENOMEM;     break;
 	case SYS_ENETDOWN:   err = ENETDOWN;   break;
@@ -75,88 +74,161 @@ int __tomatos_sysfail(int sysret)
 	return __tomatos_fail(err);
 }
 
+/* newlib's struct stat is older than large files and wide inode numbers:
+*  st_ino is 16 bits, st_dev and st_nlink too, st_size a 32-bit off_t. The
+*  kernel answers in fixed 32- and 64-bit fields (tos_stat), and this is
+*  where the two meet. A truncated inode number is harmless -- it is only
+*  ever compared for equality within one directory, and FAT has nothing
+*  better to offer anyway -- but a truncated size would make a 3 GB file
+*  look like a small one, so that is EOVERFLOW, as POSIX says. */
+int __tomatos_stat_from(struct stat *st, const tos_stat *t)
+{
+	if(t->size > LONG_MAX) return __tomatos_fail(EOVERFLOW);
+
+	memset(st, 0, sizeof *st);
+	st->st_dev     = (dev_t)t->dev;
+	st->st_ino     = (ino_t)t->ino;
+	st->st_mode    = (mode_t)t->mode;
+	st->st_nlink   = (nlink_t)t->nlink;
+	st->st_uid     = (uid_t)t->uid;
+	st->st_gid     = (gid_t)t->gid;
+	st->st_rdev    = (dev_t)t->rdev;
+	st->st_size    = (off_t)t->size;
+	st->st_atim.tv_sec  = (time_t)t->atime;
+	st->st_atim.tv_nsec = (long)t->atime_nsec;
+	st->st_mtim.tv_sec  = (time_t)t->mtime;
+	st->st_mtim.tv_nsec = (long)t->mtime_nsec;
+	st->st_ctim.tv_sec  = (time_t)t->ctime;
+	st->st_ctim.tv_nsec = (long)t->ctime_nsec;
+	st->st_blksize = (blksize_t)t->blksize;
+	st->st_blocks  = (blkcnt_t)t->blocks;
+	return 0;
+}
+
 /* ------------------------------------------------------------------ */
-/* Descriptors: only the console has any yet                           */
+/* Descriptors                                                         */
 /* ------------------------------------------------------------------ */
 
+/* One call moves at most TOS_IO_MAX bytes, and a short count is a normal
+*  answer (abi.h). newlib's stdio loops on short writes and reads, and so
+*  does any program written for POSIX, so nothing is looped here. */
 int read(int fd, void *buf, size_t len)
 {
-	if(fd != 0 || !__tomatos_console_is_fd(fd)) return __tomatos_fail(EBADF);
-	return __tomatos_console_read(buf, len);
+	return __tomatos_ret(tos_read(fd, buf, (uint32_t)len));
 }
 
 int write(int fd, const void *buf, size_t len)
 {
-	if((fd != 1 && fd != 2) || !__tomatos_console_is_fd(fd))
-		return __tomatos_fail(EBADF);
-	return __tomatos_console_write(buf, len);
+	return __tomatos_ret(tos_write(fd, buf, (uint32_t)len));
+}
+
+/* The mode is read only when O_CREAT says there is one, as the variadic
+*  prototype requires: a caller that passed two arguments has nothing in
+*  the third slot. */
+int open(const char *path, int flags, ...)
+{
+	int mode = 0;
+
+	if(flags & O_CREAT)
+	{
+		va_list ap;
+
+		va_start(ap, flags);
+		mode = va_arg(ap, int);
+		va_end(ap);
+	}
+	return __tomatos_ret(tos_open(path, flags, mode));
 }
 
 int close(int fd)
 {
-	return __tomatos_console_close(fd);
+	return __tomatos_ret(tos_close(fd));
 }
 
+/* The kernel takes the offset in and hands the new position back through
+*  the same 64-bit slot. newlib's off_t is 32 bits; a position beyond it is
+*  EOVERFLOW -- and has then been set, which POSIX allows and which is no
+*  worse than the alternative of seeking somewhere the caller did not ask
+*  for. */
 off_t lseek(int fd, off_t offset, int whence)
 {
-	(void)offset;
-	(void)whence;
-	if(!__tomatos_console_is_fd(fd)) return __tomatos_fail(EBADF);
-	return __tomatos_fail(ESPIPE);
+	int64_t pos = offset;
+	int r = tos_lseek(fd, &pos, whence);
+
+	if(r < 0) return __tomatos_ret(r);
+	if(pos > LONG_MAX) return __tomatos_fail(EOVERFLOW);
+	return (off_t)pos;
 }
 
-/* The console is a character device. newlib's stdio asks this when it first
-*  touches a stream, and S_IFCHR together with isatty() is what makes stdout
-*  line buffered rather than fully buffered -- a prompt without a newline
-*  still needs an fflush(), as everywhere, but a line appears when it ends. */
 int fstat(int fd, struct stat *st)
 {
-	if(!__tomatos_console_is_fd(fd)) return __tomatos_fail(EBADF);
-	*st = (struct stat){ 0 };
-	st->st_mode = S_IFCHR | 0620;
-	st->st_nlink = 1;
+	tos_stat t;
+	int r = tos_fstat(fd, &t);
+
+	if(r < 0) return __tomatos_ret(r);
+	return __tomatos_stat_from(st, &t);
+}
+
+int stat(const char *restrict path, struct stat *restrict st)
+{
+	tos_stat t;
+	int r = tos_path_stat(path, &t);
+
+	if(r < 0) return __tomatos_ret(r);
+	return __tomatos_stat_from(st, &t);
+}
+
+/* There are no symbolic links, so lstat() is stat(). */
+int lstat(const char *restrict path, struct stat *restrict st)
+{
+	return stat(path, st);
+}
+
+/* A terminal is what answers TCGETS. Until the console's terminal half is
+*  in the kernel -- today the console has no ioctl at all and answers
+*  ENOTTY -- a character device counts as one, because the console is the
+*  only character device there is, and newlib decides from isatty(1)
+*  whether stdout is line-buffered: without this, a program's output would
+*  sit in a 1 KiB buffer until exit. Once the console answers TCGETS the
+*  fallback never runs for it, and it should then go, before there is a
+*  character device that is not a terminal. */
+int isatty(int fd)
+{
+	tos_termios t;
+	tos_stat st;
+	int r = tos_ioctl(fd, TOS_TCGETS, &t);
+
+	if(r == 0) return 1;
+	if((r == -TOS_ENOTTY || r == -TOS_ENOSYS) && tos_fstat(fd, &st) == 0 &&
+	   (st.mode & TOS_S_IFMT) == TOS_S_IFCHR)
+		return 1;
+
+	errno = (r == -TOS_EBADF) ? EBADF : ENOTTY;
 	return 0;
 }
 
-int isatty(int fd)
-{
-	if(!__tomatos_console_is_fd(fd))
-	{
-		errno = EBADF;
-		return 0;
-	}
-	return 1;
-}
-
-int open(const char *path, int flags, ...)
-{
-	(void)path;
-	(void)flags;
-	return __tomatos_fail(ENOSYS);
-}
-
+/* Every command takes an int or nothing: F_DUPFD and F_DUPFD_CLOEXEC the
+*  lowest number to use, F_SETFD and F_SETFL the flags. Reading an int that
+*  was not passed is what every C library does here; the kernel ignores it
+*  for the commands that take none. */
 int fcntl(int fd, int cmd, ...)
 {
-	(void)fd;
-	(void)cmd;
-	return __tomatos_fail(ENOSYS);
+	va_list ap;
+	int arg;
+
+	va_start(ap, cmd);
+	arg = va_arg(ap, int);
+	va_end(ap);
+	return __tomatos_ret(tos_fcntl(fd, cmd, arg));
 }
 
 /* ------------------------------------------------------------------ */
 /* Files by name                                                       */
 /* ------------------------------------------------------------------ */
 
-int stat(const char *restrict path, struct stat *restrict st)
-{
-	(void)path;
-	(void)st;
-	return __tomatos_fail(ENOSYS);
-}
-
 int unlink(const char *path)
 {
-	(void)path;
-	return __tomatos_fail(ENOSYS);
+	return __tomatos_ret(tos_unlink(path));
 }
 
 /* Not "not yet": FAT has no hard links, a file is exactly one directory
@@ -171,16 +243,12 @@ int link(const char *from, const char *to)
 
 int _rename(const char *from, const char *to)
 {
-	(void)from;
-	(void)to;
-	return __tomatos_fail(ENOSYS);
+	return __tomatos_ret(tos_rename(from, to));
 }
 
 int mkdir(const char *path, mode_t mode)
 {
-	(void)path;
-	(void)mode;
-	return __tomatos_fail(ENOSYS);
+	return __tomatos_ret(tos_mkdir(path, (int)mode));
 }
 
 /* ------------------------------------------------------------------ */
@@ -241,8 +309,8 @@ void *sbrk(ptrdiff_t incr)
 /* ------------------------------------------------------------------ */
 
 /* exit() in newlib runs the atexit handlers, flushes and closes stdio, and
-*  then calls this. Whatever the status, the kernel ends the task; SYS_EXIT
-*  does not come back. */
+*  then calls this. The kernel closes the descriptors and ends the task;
+*  SYS_EXIT does not come back. */
 void _exit(int status)
 {
 	sys_exit(status);
@@ -254,15 +322,20 @@ pid_t getpid(void)
 	return (pid_t)sys_getpid();
 }
 
-/* There are no signals between processes yet, so the one kill() that can
-*  work is a program's kill() of itself -- which is what newlib's raise()
-*  does for a signal nobody has installed a handler for, and so what abort()
-*  comes down to. Done the way a Unix does it: the signals whose default is
-*  to do nothing do nothing, and the rest end the program, with 128 plus the
-*  signal number as the status, the shells' convention for "killed by". */
+/* The kernel's kill() is part of the process calls. Until it answers,
+*  the one kill() that can still be done is a program's kill() of itself --
+*  which is what newlib's raise() does for a signal nobody has installed a
+*  handler for, and so what abort() comes down to. Done the way a Unix does
+*  it: the signals whose default is to do nothing do nothing, and the rest
+*  end the program with 128 plus the signal number, the shells' convention
+*  for "killed by". */
 int kill(pid_t pid, int sig)
 {
-	if(pid != getpid() && pid != 0) return __tomatos_fail(ENOSYS);
+	int r = tos_kill(pid, sig);
+
+	if(r != -TOS_ENOSYS || (pid != getpid() && pid != 0))
+		return __tomatos_ret(r);
+
 	if(sig < 0 || sig >= NSIG) return __tomatos_fail(EINVAL);
 
 	switch(sig)
@@ -278,9 +351,9 @@ int kill(pid_t pid, int sig)
 	}
 }
 
-/* There is no signal delivery to mask. The set handed in is accepted and
-*  the old one is empty, so code that blocks signals around a critical
-*  section -- newlib's own db/hash does -- runs unchanged. */
+/* There is no asynchronous signal delivery to mask. The set handed in is
+*  accepted and the old one is empty, so code that blocks signals around a
+*  critical section -- newlib's own db/hash does -- runs unchanged. */
 int sigprocmask(int how, const sigset_t *set, sigset_t *old)
 {
 	(void)how;
@@ -290,9 +363,8 @@ int sigprocmask(int how, const sigset_t *set, sigset_t *old)
 }
 
 /* A TomatOS process cannot copy itself, and a program is started by the
-*  kernel from a file (SYS_SPAWN), not by replacing a running image -- so
-*  these two will stay ENOSYS. posix_spawn() is the way to start a program
-*  once the kernel can be waited on. */
+*  kernel from a file (spawnv), not by replacing a running image -- so these
+*  two stay ENOSYS. posix_spawn() is the way to start a program. */
 pid_t fork(void)
 {
 	return __tomatos_fail(ENOSYS);
@@ -303,11 +375,5 @@ int execve(const char *path, char *const argv[], char *const envp[])
 	(void)path;
 	(void)argv;
 	(void)envp;
-	return __tomatos_fail(ENOSYS);
-}
-
-pid_t wait(int *status)
-{
-	(void)status;
 	return __tomatos_fail(ENOSYS);
 }

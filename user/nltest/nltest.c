@@ -18,19 +18,29 @@
 *  right order and flushes stdio afterwards. tools/smoke_steps/libc.py waits
 *  for both.
 *
-*  The file tests need open(), which the kernel does not offer yet; while
-*  it answers ENOSYS they report themselves skipped, and they run once it
-*  does.
+*  Some tests need kernel calls that are part of v0.8 but may not be
+*  written yet -- open() and stat(), poll(), spawnv(). While one answers
+*  ENOSYS its test says "skipped" and why, and passes; once the call is
+*  there, the test runs. Any other error is a failure.
 */
+#include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <math.h>
+#include <netdb.h>
+#include <poll.h>
 #include <setjmp.h>
+#include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/select.h>
+#include <sys/stat.h>
+#include <sys/utsname.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -57,6 +67,15 @@ static void fail(const char *what, const char *got)
 	do {                                                        \
 		if(!(cond)) fail(#cond, "false");                   \
 	} while(0)
+
+/* For the calls that may not be in the kernel yet: true, and a line saying
+*  so, if the last call failed with ENOSYS. */
+static int skipped(const char *what)
+{
+	if(errno != ENOSYS) return 0;
+	printf("nltest: %s skipped (%s)\n", what, strerror(errno));
+	return 1;
+}
 
 /* ------------------------------------------------------------------ */
 /* Constructors, destructors and atexit                                */
@@ -370,23 +389,20 @@ static void test_misc(void)
 	EXPECT(getentropy(a, 257) == -1 && errno == EIO);
 }
 
-/* fopen, fprintf, fseek, fgets and a directory listing. Skipped, and said
-*  so, while the kernel has no open(): that is the one failure this test
-*  expects, and anything else is a real one. */
+/* fopen, fprintf, fseek, fgets, stat, a directory listing, mkdir and
+*  rmdir, realpath. */
 static void test_files(void)
 {
 	static const char *name = "/NLTEST.TXT";
 	FILE *f;
 	DIR *d;
 	char line[64];
+	char *path;
+	struct stat st;
 	int found = 0;
 
 	f = fopen(name, "w+");
-	if(f == 0 && errno == ENOSYS)
-	{
-		printf("nltest: files skipped (open: %s)\n", strerror(errno));
-		return;
-	}
+	if(f == 0 && skipped("files")) return;
 	if(f == 0)
 	{
 		fail("fopen", strerror(errno));
@@ -401,6 +417,13 @@ static void test_files(void)
 	EXPECT(fseek(f, 0, SEEK_END) == 0 && ftell(f) == 20);
 	EXPECT(fclose(f) == 0);
 
+	EXPECT(stat(name, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 20);
+	EXPECT(access(name, R_OK | W_OK) == 0);
+
+	path = realpath("//./NLTEST.TXT", 0);
+	EXPECT(path != 0 && strcasecmp(path, name) == 0);
+	free(path);
+
 	d = opendir("/");
 	if(d == 0)
 	{
@@ -410,15 +433,152 @@ static void test_files(void)
 	{
 		struct dirent *e;
 
+		errno = 0;
 		while((e = readdir(d)) != 0)
 			if(strcasecmp(e->d_name, "NLTEST.TXT") == 0) found = 1;
+		EXPECT(errno == 0);
 		closedir(d);
 		EXPECT(found);
 	}
 
 	EXPECT(remove(name) == 0);
 	EXPECT(fopen(name, "r") == 0 && errno == ENOENT);
+	EXPECT(stat(name, &st) == -1 && errno == ENOENT);
+
+	EXPECT(mkdir("/NLTDIR", 0755) == 0);
+	EXPECT(stat("/NLTDIR", &st) == 0 && S_ISDIR(st.st_mode));
+	EXPECT(rmdir("/NLTDIR") == 0);
 	printf("nltest: files OK\n");
+}
+
+/* The POSIX calls libtomatos adds to newlib: the clocks, descriptors, the
+*  working directory, the system. */
+static void test_posix(void)
+{
+	struct timespec a, b, res;
+	struct utsname u;
+	char cwd[PATH_MAX];
+	const char text[] = "dup\n";
+	char data[] = "one\ntwo\n";
+	char *buf = 0;
+	size_t size = 0;
+	FILE *mem;
+	int fd;
+
+	/* Monotonic: never backwards, and a 20 ms sleep is at least 20 ms on
+	*  it -- the clock and nanosleep() checking each other. */
+	EXPECT(clock_gettime(CLOCK_MONOTONIC, &a) == 0);
+	EXPECT(usleep(20000) == 0);
+	EXPECT(clock_gettime(CLOCK_MONOTONIC, &b) == 0);
+	EXPECT((b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000 >= 20);
+	EXPECT(clock_getres(CLOCK_REALTIME, &res) == 0 && res.tv_sec == 0 && res.tv_nsec > 0);
+	EXPECT(clock_gettime(CLOCK_REALTIME, &a) == 0 && a.tv_sec > 1577836800);
+	EXPECT(clock_gettime(99, &a) == -1 && errno == EINVAL);
+
+	/* Descriptors: a dup writes where 1 writes, dup2 lands where it is
+	*  told, close-on-exec sticks, the console cannot seek. */
+	fd = dup(1);
+	EXPECT(fd > 2);
+	EXPECT(write(fd, text, 0) == 0);
+	EXPECT(close(fd) == 0);
+	EXPECT(close(fd) == -1 && errno == EBADF);
+	EXPECT(dup2(1, 20) == 20);
+	EXPECT(fcntl(20, F_SETFD, FD_CLOEXEC) == 0 && fcntl(20, F_GETFD) == FD_CLOEXEC);
+	EXPECT(close(20) == 0);
+	EXPECT(lseek(1, 0, SEEK_CUR) == -1 && errno == ESPIPE);
+	EXPECT(write(31, text, 1) == -1 && errno == EBADF);
+	EXPECT(isatty(31) == 0 && errno == EBADF);
+
+	EXPECT(getcwd(cwd, sizeof cwd) == cwd && cwd[0] == '/');
+	EXPECT(getcwd(cwd, 1) == 0 && errno == ERANGE);
+
+	EXPECT(uname(&u) == 0 && strcmp(u.sysname, "TomatOS") == 0 && u.release[0] != 0);
+	EXPECT(sysconf(_SC_PAGESIZE) == 4096 && sysconf(_SC_OPEN_MAX) >= 32);
+	EXPECT(getuid() == 0 && getppid() >= 0);
+
+	/* getline(), declared by the overlay, on a memory stream. */
+	mem = fmemopen(data, sizeof data - 1, "r");
+	EXPECT(mem != 0);
+	if(mem != 0)
+	{
+		EXPECT(getline(&buf, &size, mem) == 4 && strcmp(buf, "one\n") == 0);
+		EXPECT(getline(&buf, &size, mem) == 4 && strcmp(buf, "two\n") == 0);
+		EXPECT(getline(&buf, &size, mem) == -1);
+		fclose(mem);
+		free(buf);
+	}
+}
+
+/* Addresses as text and getaddrinfo() on numbers need no network; poll()
+*  and select() need the kernel's poll(). */
+static void test_net(void)
+{
+	struct in_addr in;
+	struct addrinfo hints, *ai = 0;
+	char text[INET_ADDRSTRLEN];
+	struct pollfd p;
+	struct timeval tv = { 0, 0 };
+	fd_set wr;
+	int r;
+
+	EXPECT(inet_pton(AF_INET, "10.0.2.15", &in) == 1 && in.s_addr == htonl(0x0a00020f));
+	EXPECT(inet_pton(AF_INET, "10.0.2.256", &in) == 0);
+	EXPECT(inet_pton(AF_INET, "010.0.2.1", &in) == 0);
+	EXPECT(inet_aton("0x7f.1", &in) == 1 && in.s_addr == htonl(0x7f000001));
+	EXPECT(inet_addr("bogus") == INADDR_NONE);
+	in.s_addr = htonl(0xc0a80001);
+	EXPECT(inet_ntop(AF_INET, &in, text, sizeof text) == text &&
+	       strcmp(text, "192.168.0.1") == 0);
+	EXPECT(strcmp(inet_ntoa(in), "192.168.0.1") == 0);
+
+	memset(&hints, 0, sizeof hints);
+	hints.ai_family = AF_INET;
+	hints.ai_flags  = AI_NUMERICHOST;
+	r = getaddrinfo("93.184.216.34", "https", &hints, &ai);
+	EXPECT(r == 0 && ai != 0);
+	if(r == 0 && ai != 0)
+	{
+		const struct sockaddr_in *sin = (const struct sockaddr_in *)ai->ai_addr;
+
+		EXPECT(ai->ai_socktype == SOCK_STREAM && ai->ai_protocol == IPPROTO_TCP);
+		EXPECT(sin->sin_family == AF_INET && sin->sin_port == htons(443));
+		EXPECT(sin->sin_addr.s_addr == htonl(0x5db8d822));
+		freeaddrinfo(ai);
+	}
+	EXPECT(getaddrinfo("example.com", "80", &hints, &ai) == EAI_NONAME);
+	EXPECT(getaddrinfo("1.2.3.4", "nonsense", 0, &ai) == EAI_SERVICE);
+	EXPECT(strcmp(gai_strerror(EAI_NONAME), "Name or service not known") == 0);
+
+	/* The console is always writable. */
+	p.fd = 1;
+	p.events = POLLOUT;
+	p.revents = 0;
+	r = poll(&p, 1, 0);
+	if(r < 0 && skipped("poll")) return;
+	EXPECT(r == 1 && (p.revents & POLLOUT));
+
+	FD_ZERO(&wr);
+	FD_SET(1, &wr);
+	EXPECT(select(2, 0, &wr, 0, &tv) == 1 && FD_ISSET(1, &wr));
+}
+
+/* Starts the hello module through PATH search and waits for it. */
+static void test_spawn(void)
+{
+	char *argv[] = { "hello", 0 };
+	pid_t pid;
+	int r, status = -1;
+
+	r = posix_spawnp(&pid, "hello", 0, 0, argv, environ);
+	if(r != 0)
+	{
+		errno = r;
+		if(skipped("spawn")) return;
+		fail("posix_spawnp hello", strerror(r));
+		return;
+	}
+	EXPECT(waitpid(pid, &status, 0) == pid);
+	EXPECT(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
 int main(void)
@@ -434,7 +594,10 @@ int main(void)
 	test_time();
 	test_strings();
 	test_misc();
+	test_posix();
+	test_net();
 	test_files();
+	test_spawn();
 
 	return failures ? 1 : 0;
 }
