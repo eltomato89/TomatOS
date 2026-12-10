@@ -189,15 +189,23 @@ extern proc *proc_of(int pid);
 extern int proc_create(int pid, const tos_spawn_opts *opts);
 
 /* The program has ended, or its slot is about to be reused: close
-*  everything, tell the parent, free the proc. Safe to call twice and from
-*  any task -- the first caller claims the proc with interrupts off. */
+*  everything, tell the parent, free the proc. Releases whatever proc the
+*  slot holds at the moment of the call, without asking whether its
+*  program has ended -- so only for a caller that owns the slot: the
+*  program itself (sys_exit()), or the spawn that has picked the slot for
+*  a new program (proc_slot_recycled()). The claim is made with interrupts
+*  off, so a second call, or the reaper getting there first, finds nothing
+*  and does nothing. */
 extern void proc_release(int pid);
 
 /* sys_exit(), for the calling program, before proc_release(): records
 *  the status it passed so that the release can hand it to the parent. */
 extern void proc_note_exit(int status);
 
-/* The reaper's sweep: proc_release() for every task that has ended. */
+/* The reaper's sweep: releases the proc of every task that has ended,
+*  deciding that and claiming the proc in one step with interrupts off --
+*  it owns no slot, and a proc it looked at a moment earlier may have been
+*  released by its own program or replaced by a new program's since. */
 extern void proc_reap_dead(void);
 
 /* tasks.c, before a slot is given to a new task. */

@@ -19,9 +19,12 @@
 *  calls -- a program is one thread, so its calls never overlap -- and
 *  whoever releases it once the task has ended. Releasing starts by taking
 *  the pointer out of proc_tab[] with interrupts off; from then on nobody
-*  else can find it, so the release owns it outright. That is also what
-*  makes a second release, from the reaper and the slot recycler both
-*  getting there, a harmless no-op.
+*  else can find it, so the release owns it outright, and whoever comes
+*  second -- the reaper and the slot recycler both getting there -- finds
+*  nothing and does nothing. The reaper, which owns neither the program
+*  nor the slot, also decides with interrupts off that the program has
+*  ended, in the same step as the claim (proc_claim()); a decision made
+*  before it could be about a proc that is gone or replaced by then.
 *
 *  One gap is left and accepted. A program that is aborted from outside
 *  while it is in the middle of its own exit -- Ctrl+C landing between the
@@ -317,22 +320,45 @@ proc *proc_self(void)
 	return proc_tab[pid];
 }
 
+/* Has the program p was made for ended? Its slot says so, or the slot
+*  already belongs to a newer occupant. Interrupts off, so that the answer
+*  still holds when the caller acts on it. */
+static int proc_is_dead(int pid, const proc *p)
+{
+	int state;
+
+	state = taskmgr_task_state(pid);
+	return state == TASK_STATE_EXITED || state == TASK_STATE_ABORTED ||
+	       state == TASK_STATE_NULL || p->gen != taskmgr_task_gen(pid);
+}
+
 /* Takes pid's proc out of the table and, in the same step with interrupts
 *  off, has sysproc_task_ending() fix how the program ended and put a
 *  record that is not ready yet into its parent's exits[]. One step,
 *  because of the slot: once the proc is out of the table, a spawn may give
 *  the slot to a new program, and a record pushed after that would be one
 *  for the new program's pid -- the parent's waitpid() for its new child
-*  would take the old one's end. The proc, now the caller's alone, or 0. */
-static proc *proc_claim(int pid)
+*  would take the old one's end.
+*
+*  dead_only: only if the program has ended (proc_is_dead()), decided in
+*  that same step. The reaper needs it: it is not the slot's owner, and
+*  between a look with interrupts on and the claim, the program could
+*  claim its own proc in sys_exit(), or a spawn could give the slot and a
+*  new proc to a new program -- which the reaper would then release from
+*  under it. The proc, now the caller's alone, or 0. */
+static proc *proc_claim(int pid, int dead_only)
 {
 	unsigned long irq;
 	proc *p;
 
 	irq = irq_save();
 	p = proc_tab[pid];
-	proc_tab[pid] = 0;
-	if (p != 0) sysproc_task_ending(p);
+	if (p != 0 && dead_only && !proc_is_dead(pid, p)) p = 0;
+	if (p != 0)
+	{
+		proc_tab[pid] = 0;
+		sysproc_task_ending(p);
+	}
 	irq_restore(irq);
 
 	return p;
@@ -380,7 +406,7 @@ void proc_release(int pid)
 
 	if (pid < 0 || pid >= MAX_TASKS) return;
 
-	p = proc_claim(pid);
+	p = proc_claim(pid, 0);
 	if (p != 0) proc_finish(p);
 }
 
@@ -397,18 +423,17 @@ void proc_note_exit(int status)
 
 void proc_reap_dead(void)
 {
-	int state;
+	proc *p;
 	int i;
 
 	for (i = 0; i < MAX_TASKS; i++)
 	{
+		/* Only a shortcut past the empty slots; proc_claim() looks again,
+		*  and decides, with interrupts off. */
 		if (proc_tab[i] == 0) continue;
 
-		state = taskmgr_task_state(i);
-		if (state == TASK_STATE_EXITED || state == TASK_STATE_ABORTED ||
-		    state == TASK_STATE_NULL ||
-		    proc_tab[i]->gen != taskmgr_task_gen(i))
-			proc_release(i);
+		p = proc_claim(i, 1);
+		if (p != 0) proc_finish(p);
 	}
 }
 
