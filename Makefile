@@ -267,10 +267,18 @@ USER_OBJS  := $(foreach p,$(USER_ALL_PROGS),$(call user_objs,$(p)))
 # no header from an -isystem directory, and when newlib is rebuilt nothing
 # else would tell make that every one of these was compiled against headers
 # that have changed.
+#
+# The same blind spot covers user/libc-include, which is -isystem too and is
+# ours: a change to struct termios or POLLIN there would recompile nothing --
+# not the programs, and not abi_check.c, whose static asserts exist to catch
+# exactly that change. So every object depends on every header in it. The
+# directory is small and changes rarely; rebuilding all of user space when it
+# does is the honest price.
 USER_ALL_OBJS := $(USER_OBJS) $(NEWLIB_CRT0) $(LIBTOMATOS_OBJS) $(USER_MK_OBJS)
 USER_DEPS     := $(USER_ALL_OBJS:.o=.d)
+USER_LIBC_HDRS := $(shell find $(USER_LIBC_INC_DIR) -name '*.h')
 
-$(USER_ALL_OBJS): $(NEWLIB_STAMP)
+$(USER_ALL_OBJS): $(NEWLIB_STAMP) $(USER_LIBC_HDRS)
 
 # The objects deliberately land in a directory of their own. Nothing forces
 # the separation otherwise: both sides are -m32 ELF objects, and a stray
@@ -999,9 +1007,9 @@ $(KERNEL): $(OBJS) $(LINKER_SCRIPT) | $(BUILD_DIR)
 		gsub(/<[^>]*>/, "", ins); split(ins, w, " "); \
 		if (w[1] ~ /$(FP_MNEMONICS)/ || ins ~ /%(xmm|mm[0-7]|st)/) { print; bad = 1 } } \
 		END { exit bad }' || { echo "  kernel.elf uses the FPU -- see the floating point check in the Makefile"; rm -f $@; exit 1; }
-	@cat $(C_OBJS:.o=.su) | awk -F'\t' '$$2 + 0 > $(KSTACK_FRAME_MAX) { \
-		printf "  %s  %d bytes\n", $$1, $$2; bad = 1 } END { exit bad }' || \
-		{ echo "  a kernel function above uses more than $(KSTACK_FRAME_MAX) bytes of its 4 KiB stack -- see KSTACK_FRAME_MAX"; rm -f $@; exit 1; }
+	@awk -F'\t' '$$2 + 0 > $(KSTACK_FRAME_MAX) { \
+		printf "  %s  %d bytes\n", $$1, $$2; bad = 1 } END { exit bad }' $(C_OBJS:.o=.su) || \
+		{ echo "  a kernel function above uses more than $(KSTACK_FRAME_MAX) bytes of its 4 KiB stack, or an object has no .su (a build/ from before -fstack-usage: make clean) -- see KSTACK_FRAME_MAX"; rm -f $@; exit 1; }
 	@echo "  Kernel ready: $@"
 
 # --- compile ---------------------------------------------------------------
@@ -1277,7 +1285,7 @@ SYSROOT_FILES := $(shell find $(SYSROOT_DIR) -type f 2>/dev/null)
 SYSROOT_DIRS := $(shell find $(SYSROOT_DIR) -type d 2>/dev/null)
 
 # Makefile is a prerequisite because DISK.TXT below is generated from it.
-$(STAGING_STAMP): $(USER_ELFS) $(SYSROOT_FILES) $(SYSROOT_DIRS) Makefile | $(BUILD_DIR)
+$(STAGING_STAMP): $(USER_ELFS) $(SYSROOT_FILES) $(SYSROOT_DIRS) Makefile $(wildcard mk/*.mk) | $(BUILD_DIR)
 	@echo "  STAGE   $(STAGING_DIR)"
 	@rm -rf $(STAGING_DIR)
 	@mkdir -p $(STAGING_DIR)/BIN $(STAGING_DIR)/DOCS
