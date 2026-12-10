@@ -36,8 +36,8 @@
 *  descriptor is readable when an event is queued and reports POLLHUP once
 *  the window has closed.
 *
-*  Part of libtomatos.a (user/lib/tomatos/twin.c), so every newlib program
-*  can call it. Plain C, no heap, no errno: every call answers 0 or more,
+*  Part of libtomatos.a (user/lib/tomatos/twin.c), so every program can
+*  call it. Plain C, no heap, no errno: every call answers 0 or more,
 *  or -TOS_Exxx.
 */
 #ifndef TOMATOS_TWIN_H
@@ -72,7 +72,12 @@ extern int twin_title(twin_window *win, const char *title);
 *  with a new pitch -- and win's pixels, w, h and pitch describe it on
 *  success; the old one is gone from this program's memory, so nothing may
 *  keep a pointer into it. Draw all of it and damage all of it. 0, or
-*  -TOS_EINVAL / -TOS_ENOMEM, and then the window is as it was. */
+*  -TOS_EINVAL (a size outside TOS_WIN_MIN .. TOS_WIN_MAX_W x
+*  TOS_WIN_MAX_H), -TOS_ENOMEM (no memory for the new buffer, or no room
+*  left in this program's window region to map it), -TOS_EPIPE (the window
+*  has closed), -TOS_EPERM (the caller is not the program that opened the
+*  window), -TOS_EBUSY (a resize of it is already under way); after any of
+*  them the window is as it was. */
 extern int twin_resize(twin_window *win, int w, int h);
 
 /* The next event, waiting at most timeout_ms for it: 0 asks without
