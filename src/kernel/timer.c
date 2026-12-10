@@ -8,6 +8,7 @@
 
 #include <system.h>
 #include <stdio.h>
+#include <tz.h>
 
 #define PIT_FREQ 1193181 // the standard frequency of the PIT
 
@@ -59,24 +60,17 @@
 *  hour fast from October to March; and shifting only the hour meant that
 *  between 22:00 and midnight UTC the time had already rolled over while the
 *  date had not, so the desktop's menu bar could say "Wed 23:30" on what was
-*  already Thursday. A desktop clock is read far more often than the status
-*  bar was, and it shows the date and the weekday beside the time, so the
-*  shortcut stopped being a harmless one.
+*  already Thursday.
 *
-*  So the conversion is done properly now: the RTC's reading becomes a count
-*  of minutes since 1970, the offset is added there, and the result is turned
-*  back into a calendar date -- which carries the rollover into day, month and
-*  year for free and yields the weekday as a by-product.
+*  So the conversion is done properly: the RTC's reading becomes a count of
+*  seconds since 1970, the zone's offset is added there, and the result is
+*  turned back into a calendar date -- which carries the rollover into day,
+*  month and year for free and yields the weekday as a by-product.
 *
-*  TIMEZONE_STD_MINUTES is the standard offset east of UTC, 60 for CET.
-*  TIMEZONE_EU_DST switches on the European summer time rule: from the last
-*  Sunday in March to the last Sunday in October, both at 01:00 UTC, the
-*  offset grows by TIMEZONE_DST_MINUTES. Set it to 0 for a zone without
-*  summer time, or for a guest whose RTC is already set to local time (then
-*  also set the standard offset to 0). */
-#define TIMEZONE_STD_MINUTES 60
-#define TIMEZONE_DST_MINUTES 60
-#define TIMEZONE_EU_DST       1
+*  Which offset, and when summer time starts and ends, is the time zone's
+*  business (tz.c): one POSIX TZ string from /ETC/SYSTEM.CFG, the same one a
+*  program's localtime() reads from its TZ variable. For a guest whose RTC is
+*  already set to local time, "timezone = UTC0" makes the conversion a no-op. */
 
 /* 1 January 1970 was a Thursday. With Sunday as weekday 0, day number d after
 *  that epoch falls on weekday (d + 4) % 7. */
@@ -453,73 +447,6 @@ static int cmos_equal(const datetime *a, const datetime *b)
 	    && a->years   == b->years;
 }
 
-/* Days between 1 January 1970 and the given date, for the proleptic Gregorian
-*  calendar. Howard Hinnant's days_from_civil, reduced to what this kernel
-*  needs: the RTC only ever produces years from 2000 on, so every intermediate
-*  value is non-negative and the divisions need no care about rounding towards
-*  zero. Shifting the year to start in March puts the leap day at the END of
-*  the shifted year, which is what makes the month lengths a single formula
-*  instead of a table. */
-static long days_from_civil(long y, unsigned long m, unsigned long d)
-{
-	unsigned long era, yoe, doy, doe;
-
-	if(m <= 2)
-		y -= 1;
-
-	era = (unsigned long)y / 400;
-	yoe = (unsigned long)y - era * 400;                          /* 0..399   */
-	doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;      /* 0..365   */
-	doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;                 /* 0..146096 */
-
-	return (long)(era * 146097 + doe) - 719468;
-}
-
-/* The inverse: the date that lies a given number of days after 1970-01-01.
-*  Same algorithm, same reduction to non-negative values. */
-static void civil_from_days(long z, unsigned int *y, unsigned int *m,
-                            unsigned int *d)
-{
-	unsigned long era, doe, yoe, doy, mp;
-	unsigned long year, month;
-
-	z += 719468;
-	era = (unsigned long)z / 146097;
-	doe = (unsigned long)z - era * 146097;
-	yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-	doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-	mp  = (5 * doy + 2) / 153;
-
-	*d    = (unsigned int)(doy - (153 * mp + 2) / 5 + 1);
-	month = (mp < 10) ? mp + 3 : mp - 9;
-	year  = yoe + era * 400 + (month <= 2 ? 1 : 0);
-
-	*m = (unsigned int)month;
-	*y = (unsigned int)year;
-}
-
-/* The day of the month of the last Sunday in a 31 day month. */
-static unsigned long last_sunday_of(long year, unsigned long month)
-{
-	long day31;
-
-	day31 = days_from_civil(year, month, 31);
-	return 31 - (unsigned long)((day31 + EPOCH_WEEKDAY) % 7);
-}
-
-/* Whether a moment, in minutes since 1970 UTC, falls into European summer
-*  time. The changes happen at 01:00 UTC everywhere in the zone, which is
-*  what makes the test independent of the local offset. */
-static int eu_summer_time(long utc_minutes, long year)
-{
-	long start, end;
-
-	start = days_from_civil(year, 3,  last_sunday_of(year, 3))  * 1440 + 60;
-	end   = days_from_civil(year, 10, last_sunday_of(year, 10)) * 1440 + 60;
-
-	return utc_minutes >= start && utc_minutes < end;
-}
-
 /* Turns a UTC reading into local time, rolling the date where the offset
 *  crosses midnight, and fills in the weekday and the offset that was used.
 *
@@ -531,8 +458,10 @@ static int eu_summer_time(long utc_minutes, long year)
 *  wrong. */
 static void cmos_to_local(datetime *t)
 {
-	long days, minutes;
-	int offset;
+	int64_t utc, local;
+	long days, secs;
+	long offset;
+	int dst;
 
 	t->weekday = 0;
 	t->utc_offset_minutes = 0;
@@ -543,24 +472,25 @@ static void cmos_to_local(datetime *t)
 	   t->hours > 23 || t->minutes > 59 || t->seconds > 59)
 		return;
 
-	days = days_from_civil((long)t->years, t->months, t->days);
-	minutes = days * 1440 + (long)t->hours * 60 + (long)t->minutes;
+	days = tz_days_from_civil((long)t->years, t->months, t->days);
+	utc = (int64_t)days * 86400 + (long)t->hours * 3600 +
+	      (long)t->minutes * 60 + (long)t->seconds;
 
-	offset = TIMEZONE_STD_MINUTES;
-	if(TIMEZONE_EU_DST && eu_summer_time(minutes, (long)t->years))
-	{
-		offset += TIMEZONE_DST_MINUTES;
-		t->is_dst = 1;
-	}
+	offset = tz_offset(utc, &dst);
+	local = utc + offset;
 
-	minutes += offset;
-	days = minutes / 1440;
+	/* A reading is from 2000 on and an offset is at most a day, so local is
+	*  never negative and plain division is floor division. */
+	days = (long)(local / 86400);
+	secs = (long)(local % 86400);
 
-	civil_from_days(days, &t->years, &t->months, &t->days);
-	t->hours   = (unsigned int)((minutes % 1440) / 60);
-	t->minutes = (unsigned int)(minutes % 60);
+	tz_civil_from_days(days, &t->years, &t->months, &t->days);
+	t->hours   = (unsigned int)(secs / 3600);
+	t->minutes = (unsigned int)((secs % 3600) / 60);
+	t->seconds = (unsigned int)(secs % 60);
 	t->weekday = (unsigned int)((days + EPOCH_WEEKDAY) % 7);
-	t->utc_offset_minutes = offset;
+	t->utc_offset_minutes = (int)(offset / 60);
+	t->is_dst = dst;
 	t->plausible = 1;
 }
 
@@ -646,7 +576,7 @@ datetime cmos_readtime()
 	now = cmos_read_utc();
 
 	/* Time zone, summer time, and the date rollover they can cause -- see
-	*  the note at TIMEZONE_STD_MINUTES. */
+	*  the note above EPOCH_WEEKDAY, and tz.c. */
 	cmos_to_local(&now);
 
 	return now;
@@ -689,7 +619,7 @@ static int64_t rtc_epoch_seconds(void)
 	   t.hours > 23 || t.minutes > 59 || t.seconds > 59)
 		return -1;
 
-	days = days_from_civil((long)t.years, t.months, t.days);
+	days = tz_days_from_civil((long)t.years, t.months, t.days);
 	return (int64_t)days * 86400 + (int64_t)t.hours * 3600 +
 	       (int64_t)t.minutes * 60 + (int64_t)t.seconds;
 }
@@ -731,37 +661,21 @@ int64_t clock_realtime_ms(void)
 }
 
 /* Local wall-clock time -- what FAT stores in its directory entries -- back
-*  to seconds since 1970 UTC: the inverse of cmos_to_local().
-*
-*  A local reading is standard time or summer time; which one is decided by
-*  trying both. In the hour that exists twice, when the clocks go back in
-*  October, both fit and standard time is taken, as most systems do. In the
-*  hour that does not exist, when they go forward in March, neither fits and
-*  the reading is taken as standard time -- a file cannot have been written
-*  then, so any answer is a guess and the simple one will do. */
+*  to seconds since 1970 UTC: the inverse of cmos_to_local(). Which offset
+*  applies, and what happens in the hour that exists twice or not at all, is
+*  tz_local_to_utc()'s to decide. */
 int64_t clock_local_to_epoch(unsigned int year, unsigned int month,
                              unsigned int day, unsigned int hour,
                              unsigned int minute, unsigned int second)
 {
-	long local;
-	long utc;
+	int64_t local;
 
 	if(month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 ||
 	   minute > 59 || second > 59)
 		return 0;
 
-	local = days_from_civil((long)year, month, day) * 1440 +
-	        (long)hour * 60 + (long)minute;
+	local = (int64_t)tz_days_from_civil((long)year, month, day) * 86400 +
+	        (int64_t)hour * 3600 + (int64_t)minute * 60 + (int64_t)second;
 
-	utc = local - TIMEZONE_STD_MINUTES;
-	if(TIMEZONE_EU_DST && eu_summer_time(utc, (long)year))
-	{
-		/* Standard time does not fit. Summer time does if the moment it
-		*  names is in summer time; otherwise this is the March gap. */
-		if(eu_summer_time(local - TIMEZONE_STD_MINUTES - TIMEZONE_DST_MINUTES,
-		                  (long)year))
-			utc = local - TIMEZONE_STD_MINUTES - TIMEZONE_DST_MINUTES;
-	}
-
-	return (int64_t)utc * 60 + (int64_t)second;
+	return tz_local_to_utc(local);
 }
