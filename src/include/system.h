@@ -332,6 +332,11 @@ extern void taskmgr_start_reaper(void);
 *  rather than merely start it -- the shell running a program off the disk. */
 extern int taskmgr_task_state(int pid);
 
+/* Why an aborted task was aborted -- the text taskmgr_task_abort() was given
+*  -- or "" for a slot that is not ABORTED. For waitpid(), which reports a
+*  child that faulted differently from one stopped with Ctrl+C. */
+extern const char *taskmgr_task_error(int pid);
+
 /* ---------------------------------------------------------------------------
 *  Waiting and waking
 *

@@ -2375,6 +2375,25 @@ int taskmgr_task_state(int pid)
 	return tasks[pid].state;
 }
 
+//Why an aborted task was aborted: the text taskmgr_task_abort() was given --
+//an exception's name from isrs.c, "Interrupted with Ctrl+C" from the shell,
+//the loader's reason. "" for a slot that is not ABORTED.
+//
+//For waitpid() (sysproc.c), which tells a parent HOW its child ended: by a
+//signal, and which one, and a page fault is not the same answer as Ctrl+C.
+//The parent's exit record is written when the child's proc is released, and
+//that always happens before the slot can be given to anybody else --
+//proc_slot_recycled() runs ahead of everything occupy_slot() clears -- so
+//the text read here is still the dead task's own. A pointer into the table
+//rather than a copy, because the one caller only compares it.
+const char *taskmgr_task_error(int pid)
+{
+	if(pid < 0 || pid > MAX_TASKS-1) return "";
+	if(tasks[pid].state != TASK_STATE_ABORTED) return "";
+
+	return tasks[pid].error;
+}
+
 void taskmgr_task_abort(int pid, int error_number, const char *error_descr)
 {
 	if(pid < 0 || pid > MAX_TASKS-1)
