@@ -78,7 +78,8 @@
 #define TTY_BUF_MAX   512
 
 /* Bytes handed out per turn: copied out of the buffer with interrupts off,
-*  then to the program with them on. */
+*  then to the program with them on. A read takes as many turns as it needs
+*  -- the chunk is a stack buffer, not a limit on what one read returns. */
 #define TTY_CHUNK     128
 
 /* The longest one wait lasts. A key wakes the reader at once; this is the
@@ -406,6 +407,9 @@ int tty_read(kfile *f, void *ubuf, uint32_t len)
 	uint32_t quiet;
 	uint32_t now;
 	uint32_t want;
+	uint32_t goal;
+	uint32_t done;
+	uint32_t step;
 	int avail;
 	int seen;
 	int vmin;
@@ -493,11 +497,42 @@ int tty_read(kfile *f, void *ubuf, uint32_t len)
 
 		if (take)
 		{
-			n = tty_take(chunk, len < TTY_CHUNK ? (int)len : TTY_CHUNK);
-			tty_irq_restore(irq);
+			/* Everything that is there, up to len: a read decided on VMIN
+			*  bytes must return at least VMIN of them, and a canonical line
+			*  longer than one chunk is still one read. The chunk is what
+			*  goes through the stack, TTY_CHUNK at a time, each taken with
+			*  interrupts off and copied out with them on. 0 bytes is still
+			*  one take -- it is what consumes the end of input. */
+			goal = (avail > 0) ? (uint32_t)avail : 0;
+			if (goal > len) goal = len;
+			done = 0;
 
-			if (n > 0) copy_to_user((uint32_t)ubuf, chunk, (uint32_t)n);
-			return n;
+			for (;;)
+			{
+				step = goal - done;
+				if (step > TTY_CHUNK) step = TTY_CHUNK;
+
+				n = tty_take(chunk, (int)step);
+				tty_irq_restore(irq);
+
+				if (n <= 0) return (int)done;
+				copy_to_user((uint32_t)ubuf + done, chunk, (uint32_t)n);
+				done += (uint32_t)n;
+				if (done >= goal) return (int)done;
+
+				/* Another reader -- a parent and its child on one
+				*  console -- may have taken bytes meanwhile. Go on only
+				*  with what is still readable: in canonical mode not
+				*  into the next line, which is still being edited, and
+				*  not past an end of input, which is a read of its own.
+				*  Short then, and what this one has is what it gets. */
+				irq = tty_irq_save();
+				if (tty_avail() <= 0)
+				{
+					tty_irq_restore(irq);
+					return (int)done;
+				}
+			}
 		}
 
 		if (wait > TTY_WAIT_MS) wait = TTY_WAIT_MS;
