@@ -162,6 +162,42 @@ extern void net_receive(const uint8_t *frame, uint32_t len);
 *  preemption has to be reasoned about, not whether any does. */
 extern int net_queue_drain(void);
 
+/* THE NETWORK LOCK. One for the whole stack, held by a task for as long as
+*  it is inside any of it.
+*
+*  The stack was written for one caller at a time and grew several: the drain
+*  task, the shell, and every program in a network system call, each of which
+*  the timer can stop anywhere. tcp.c builds its segments in one static
+*  buffer and moves snd_nxt in read-modify-write steps, dns.c tests and
+*  clears its mailbox in two, and the connection table is searched and
+*  claimed in two. Two tasks in any of those at once was always possible and
+*  is routine once the drain task runs the timers. So every public entry of
+*  ip.c, udp.c, tcp.c, dns.c and dhcp.c, and the drain, takes this.
+*
+*  RECURSIVE, by pid. The drain parses a segment, tcp.c answers it, ip.c
+*  sends the answer -- three layers each with public entries, called from
+*  each other. A lock that refused its own holder would deadlock on the first
+*  ACK; tracking which internal call may reach which public one is exactly
+*  the bookkeeping a depth counter makes unnecessary.
+*
+*  SLEEPING, not spinning: a waiter blocks until the holder lets go, and the
+*  holder is never made to wait for the processor by somebody spinning on it.
+*
+*  NEVER HELD ACROSS A WAIT. Nothing in the stack sleeps, and every waiting
+*  loop above it (the system calls, the shell) waits outside. That is the
+*  rule that makes the lock deadlock free: a holder only ever waits for the
+*  processor, never for another task.
+*
+*  A holder that is aborted -- the shell's "taskmgr -k" on a task in the
+*  middle of a send -- never lets go, so a waiter that finds the owner ended
+*  takes the lock over. The stack may then hold a half-made change; that is
+*  the cost, and the alternative is a network that is gone until reboot.
+*
+*  No task running (the boot path) takes nothing: there is nobody to exclude.
+*  Never from interrupt context. */
+extern void net_lock(void);
+extern void net_unlock(void);
+
 /* The channel everything waiting for the network blocks on, for task_wait().
 *
 *  Deliberately ONE channel for the whole stack rather than one per connection

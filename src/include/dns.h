@@ -58,29 +58,48 @@
 #define DNS_STATE_DONE     2   /* an address was found -- dns_result() has it */
 #define DNS_STATE_FAILED   3   /* no answer, or the server said there is none */
 
+/* dns_lookup(): the resolver is busy with another task's lookup. */
+#define DNS_BUSY         (-2)
+
 /* Binds the client port. Called once when the stack comes up; safe to call
 *  again. Returns 0, or negative if there is no card. */
 extern int dns_init(void);
 
-/* Starts a lookup. Returns 0 if a query went out, a negative value if the name
-*  is unusable, no server is known, or one is already in flight -- there is one
-*  outstanding query at a time, which is all a shell needs and saves a table of
-*  pending requests that would each need their own timeout.
+/* One step of a lookup for the calling task, and the only way to make one.
 *
-*  It does NOT block: the answer arrives from the card's interrupt, so a caller
-*  watches dns_state() and calls dns_poll() while it waits. A name already in
-*  the cache still goes through the same states, so a caller has one path
-*  rather than two -- check dns_lookup_cached() first if that matters. */
-extern int dns_resolve(const char *name);
+*  There is one outstanding query at a time for the whole machine, which saves
+*  a table of pending requests that would each need their own timeout, and it
+*  belongs to the task that started it until that task has collected the
+*  answer -- see dns_owned in dns.c for the race that rule closes. So a call
+*  answers one of:
+*
+*    DNS_STATE_DONE    the address is in *ip (host order) and the TTL the
+*                      server gave in *ttl; either pointer may be 0. The
+*                      resolver is free again.
+*    DNS_STATE_FAILED  there is no address; dns_last_error() says why.
+*    DNS_STATE_QUERY   the query is ours and still out: call again.
+*    DNS_BUSY          another task's lookup has the resolver: call again.
+*    -1                not started: the name is unusable, no server is known
+*                      or there is no card; dns_last_error() says which.
+*
+*  It does NOT block, and calling again with the same name is how a lookup
+*  goes on. Calling with a different name gives the old lookup up. A name
+*  still in the cache is answered on the first call. */
+extern int dns_lookup(const char *name, uint32_t *ip, uint32_t *ttl);
+
+/* Gives the calling task's lookup up, if it has one. The cache keeps whatever
+*  it already held. */
+extern void dns_lookup_abandon(void);
+
+/* The same for a task that is ending, named by pid. */
+extern void dns_release_task(int pid);
 
 /* Drives the retransmission timer and gives up when the attempts are used up.
-*  Call it regularly while waiting; nothing else moves a lookup forward, since
-*  the interesting failure is the one where no answer arrives at all. Returns
-*  the current state. */
+*  dns_lookup() calls it on every step, and a caller waiting between steps
+*  calls it too: nothing else moves a lookup forward, since the interesting
+*  failure is the one where no answer arrives at all. Returns the current
+*  state. */
 extern int dns_poll(void);
-
-/* Abandons a lookup in progress. The cache keeps whatever it already held. */
-extern void dns_cancel(void);
 
 extern int dns_state(void);
 

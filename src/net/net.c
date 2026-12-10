@@ -487,6 +487,20 @@ static volatile uint32_t rxq_peak = 0;   /* irq writes                      */
 /* Held while a task is inside net_queue_drain(). See the note there. */
 static int rxq_draining = 0;
 
+/* The network lock -- net.h has what it is for. The owner is a pid, -1 when
+*  free; depth counts how many entries the owner is inside. Both are written
+*  with interrupts off, which on one processor is what makes the test and the
+*  claim one step. */
+static volatile int net_lock_owner = -1;
+static int net_lock_depth = 0;
+
+/* How long a waiter blocks before it looks again, in milliseconds. A release
+*  wakes the waiters, so this is only the bound for the case nothing wakes:
+*  an owner that was aborted while holding the lock. */
+#define NET_LOCK_WAIT_MS 50
+
+#define NET_LOCK_CHANNEL ((const void *)&net_lock_owner)
+
 /* --- The two channels ----------------------------------------------------
 *
 *  Two, and they must not be one. They mean opposite things and are woken by
@@ -689,6 +703,85 @@ static void net_rx_task(void)
 
         irq_restore(flags);
     }
+}
+
+/* --- The lock ------------------------------------------------------------- */
+
+static int net_lock_owner_gone(int pid)
+{
+    int state;
+
+    state = taskmgr_task_state(pid);
+
+    return state == TASK_STATE_EXITED || state == TASK_STATE_ABORTED ||
+           state == TASK_STATE_NULL;
+}
+
+/* The wait is the idiom from system.h: the condition is tested with interrupts
+*  off, so a release between the test and the block cannot have its wake go
+*  nowhere, and it is tested again after every wake and every timeout. */
+void net_lock(void)
+{
+    uint32_t flags;
+    int me;
+
+    me = taskmgr_get_currpid();
+    if(me < 0)
+        return;
+
+    flags = irq_save();
+
+    for(;;)
+    {
+        if(net_lock_owner == me)
+        {
+            net_lock_depth++;
+            break;
+        }
+
+        if(net_lock_owner < 0 || net_lock_owner_gone(net_lock_owner))
+        {
+            net_lock_owner = me;
+            net_lock_depth = 1;
+            break;
+        }
+
+        task_wait(NET_LOCK_CHANNEL, NET_LOCK_WAIT_MS);
+    }
+
+    irq_restore(flags);
+}
+
+/* The wake goes out after interrupts are back, as fat.c's does: it only marks
+*  tasks runnable, and a task that takes the lock in the gap costs the woken
+*  ones one more turn round their loop. */
+void net_unlock(void)
+{
+    uint32_t flags;
+    int me;
+    int freed;
+
+    me = taskmgr_get_currpid();
+    if(me < 0)
+        return;
+
+    freed = 0;
+    flags = irq_save();
+
+    if(net_lock_owner == me && net_lock_depth > 0)
+    {
+        net_lock_depth--;
+        if(net_lock_depth == 0)
+        {
+            net_lock_owner = -1;
+            freed = 1;
+        }
+    }
+
+    irq_restore(flags);
+
+    if(freed)
+        task_wake(NET_LOCK_CHANNEL);
 }
 
 /* --- Configuration -------------------------------------------------------- */
@@ -1508,19 +1601,19 @@ static uint32_t rxq_take(void)
 *  One thing this changed for the layer above, and it is worth being exact
 *  about because ip.c cannot see it from where it stands. An echo reply and
 *  an ARP reply are now sent from a TASK, where they used to be sent from
-*  the card's interrupt. ip.c's ip_tx_busy guard is still needed and still
-*  does its job -- a second writer of the shared packet buffer is refused
-*  rather than allowed to corrupt the first -- but the kind of preemption it
-*  faces has changed: an interrupt ran to completion between two of a task's
-*  instructions, whereas the timer can now stop this task anywhere. That is
-*  fine for the buffer, which is only written after the flag is taken, and
-*  it leaves ONE window that did not exist before: two tasks can both pass
-*  the test before either does the store, because the test and the store are
-*  not one instruction. The fix is a cli around those two lines in ip.c,
-*  which is not this file's to make; it is written down here so that the
-*  next person to open ip.c knows it is now reachable. Everything that made
-*  a refused send harmless still holds -- data is covered by the
-*  retransmission timer and a pure ACK is re-sent from tcp_poll(). */
+*  the card's interrupt, and the timer can stop a task anywhere. That once
+*  left a window in ip.c's ip_tx_busy guard -- two tasks could both pass its
+*  test before either did the store -- and it is closed now by the network
+*  lock rather than by the guard: the batch below is parsed with the lock
+*  held, and every way into ip.c takes it too, so there is never a second
+*  task inside ip.c to race with. The guard stays as what it always was,
+*  the cheap refusal of a second writer of the shared packet buffer.
+*
+*  THE LOCK IS TAKEN AFTER THE FLAG, not before. A task that finds the flag
+*  set returns 0 at once, which is what sysnet_pump() wants -- somebody is
+*  already parsing what it is waiting for. A task that has the flag and
+*  waits for the lock waits only for a holder that never waits on anybody
+*  (net.h has that rule), so the order cannot deadlock. */
 int net_queue_drain(void)
 {
     const eth_header *eth;
@@ -1540,6 +1633,8 @@ int net_queue_drain(void)
     }
     rxq_draining = 1;
     irq_restore(flags);
+
+    net_lock();
 
     handled = 0;
     while(handled < NET_DRAIN_BURST)
@@ -1562,6 +1657,8 @@ int net_queue_drain(void)
         else
             stat_drop_tsk++;
     }
+
+    net_unlock();
 
     rxq_draining = 0;
 

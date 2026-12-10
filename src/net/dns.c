@@ -258,7 +258,7 @@
 *  somewhere else entirely. In .bss it is half a kilobyte of image that is
 *  never in doubt.
 *
-*  It needs no busy flag. Only dns_resolve() and dns_poll() write it, both in
+*  It needs no busy flag. Only dns_start() and dns_poll() write it, both in
 *  task context, and the receive handler -- the only thing that can preempt
 *  them -- never builds a message. That is what the mailbox below is for. */
 static uint8_t  dns_tx[DNS_MSG_MAX];
@@ -275,13 +275,36 @@ static uint32_t dns_qwire_len = 0;
 *  anything the encoder would not accept never gets this far. It is what the
 *  echoed question is compared against and what the cache is keyed on.
 *
-*  Written by dns_resolve() before the state becomes DNS_STATE_QUERY and read
-*  by dns_receive() only while it is that -- and dns_resolve() refuses to
+*  Written by dns_start() before the state becomes DNS_STATE_QUERY and read
+*  by dns_receive() only while it is that -- and dns_start() refuses to
 *  start while a lookup is in flight, so the two never overlap. */
 static char     dns_query_name[DNS_NAME_MAX + 1];
 
 static int      dns_current_state = DNS_STATE_IDLE;
 static const char *dns_error = "";
+
+/* WHOSE LOOKUP IT IS. There is one resolver and its one answer sits in
+*  dns_result_ip until somebody reads it, so "the lookup is finished" and
+*  "the lookup's answer has been collected" are two different moments, and
+*  between them another task could start a lookup of its own -- which clears
+*  the answer, and the first task then reads the second task's address under
+*  its own name, without an error anywhere. That race used to be closed by a
+*  lock in syscall.c, which the shell did not take.
+*
+*  So the resolver now belongs to a task from the moment dns_lookup() starts
+*  a query until the same task has collected the answer, and everybody else
+*  is told DNS_BUSY in between. Two things end an ownership other than a
+*  collection: the owner ending (dns_owner_reap()), and an answer left
+*  uncollected for DNS_UNCOLLECTED_MS, which is a program that asked and then
+*  stopped asking -- possible now that programs can ask without waiting.
+*
+*  dns_owner is a pid and may be -1 (the boot path, which has no task), so
+*  whether there is an owner at all is a flag of its own. */
+static int      dns_owned = 0;
+static int      dns_owner = -1;
+static uint32_t dns_finished_ms = 0;   /* when the state left QUERY        */
+
+#define DNS_UNCOLLECTED_MS 5000UL
 
 /* Identity of the query in flight. All three are what a reply is matched
 *  against; see dns_receive(). */
@@ -343,7 +366,7 @@ static char dns_rx_owner[DNS_NAME_MAX + 1];    /* owner name of a record   */
 static char dns_rx_target[DNS_NAME_MAX + 1];   /* name we are looking for  */
 static char dns_rx_cname[DNS_NAME_MAX + 1];    /* where an alias points    */
 
-/* Scratch for task context, for the same reason: dns_resolve() and
+/* Scratch for task context, for the same reason: dns_start() and
 *  dns_lookup_cached() both need to canonicalise a name and neither should
 *  put 256 bytes on the shell's stack to do it. Task context is single
 *  threaded in this kernel, so one buffer serves both. */
@@ -483,7 +506,7 @@ static void dns_name_copy(char *dst, uint32_t size, const char *src)
 *
 *  The easy direction, but not a memcpy with dots replaced by counts, because
 *  the limits are real and a name that violates one is a name no server will
-*  answer -- better refused here, where dns_resolve() can say so, than sent
+*  answer -- better refused here, where dns_start() can say so, than sent
 *  and timed out on:
 *
 *    - a label is 1..63 bytes. 0 is the root and cannot appear in the middle;
@@ -1151,7 +1174,7 @@ static int dns_walk_answers(const uint8_t *msg, uint32_t len, uint32_t at,
 *    - It arrived at the port we are listening on. That is not tested here
 *      because it cannot be false: udp_receive() dispatches on the
 *      destination port and this handler is bound to exactly one, which
-*      dns_resolve() draws afresh for every lookup. A datagram to any other
+*      dns_start() draws afresh for every lookup. A datagram to any other
 *      port never reaches this function.
 *    - It came from the server we asked, at port 53. Not "some DNS server":
 *      the address out of the lease, the one the query went to.
@@ -1375,6 +1398,7 @@ static void dns_transmit(void)
 
 static void dns_fail(const char *why)
 {
+    dns_finished_ms = (uint32_t)timer_get_ticks();
     dns_current_state = DNS_STATE_FAILED;
     dns_error = why;
     dns_result_ip = 0;
@@ -1390,6 +1414,7 @@ static void dns_handle_answer(const dns_answer *a)
     case DNS_ANS_OK:
         dns_result_ip = a->ip;
         dns_result_secs = a->ttl;
+        dns_finished_ms = (uint32_t)timer_get_ticks();
         dns_current_state = DNS_STATE_DONE;
         dns_error = "";
 
@@ -1420,7 +1445,7 @@ static void dns_handle_answer(const dns_answer *a)
     }
 }
 
-int dns_poll(void)
+static int dns_poll_unlocked(void)
 {
     dns_answer a;
 
@@ -1460,11 +1485,22 @@ int dns_poll(void)
     return dns_current_state;
 }
 
+int dns_poll(void)
+{
+    int r;
+
+    net_lock();
+    r = dns_poll_unlocked();
+    net_unlock();
+
+    return r;
+}
+
 /* ------------------------------------------------------------------ */
 /* API                                                                 */
 /* ------------------------------------------------------------------ */
 
-int dns_init(void)
+static int dns_init_unlocked(void)
 {
     if(!net_up())
     {
@@ -1485,6 +1521,17 @@ int dns_init(void)
     }
 
     return 0;
+}
+
+int dns_init(void)
+{
+    int r;
+
+    net_lock();
+    r = dns_init_unlocked();
+    net_unlock();
+
+    return r;
 }
 
 /* Moves the resolver to a freshly drawn source port.
@@ -1519,7 +1566,9 @@ static void dns_rebind(void)
     dns_bound_port = port;
 }
 
-int dns_resolve(const char *name)
+/* Starts a query for name -- the part of dns_lookup() that touches the wire.
+*  Returns 0 if a query is under way, -1 with dns_error set if not. */
+static int dns_start(const char *name)
 {
     int hit;
 
@@ -1628,7 +1677,7 @@ int dns_resolve(const char *name)
     return 0;
 }
 
-void dns_cancel(void)
+static void dns_cancel_unlocked(void)
 {
     dns_inbox_full = 0;
 
@@ -1642,6 +1691,129 @@ void dns_cancel(void)
     *  to the abandoned query is dropped by the state test in dns_receive()
     *  either way, and keeping the binding means the next lookup does not
     *  depend on a free slot in the UDP table being available again. */
+}
+
+/* Ends the current ownership, cancelling the query if it is still out. */
+static void dns_disown(void)
+{
+    if(dns_current_state == DNS_STATE_QUERY)
+        dns_cancel_unlocked();
+
+    dns_owned = 0;
+    dns_owner = -1;
+}
+
+/* Ends an ownership nobody is going to finish: an owner that has ended, or an
+*  answer nobody collected. See dns_owned. */
+static void dns_owner_reap(void)
+{
+    int state;
+
+    if(!dns_owned)
+        return;
+
+    if(dns_owner >= 0)
+    {
+        state = taskmgr_task_state(dns_owner);
+        if(state == TASK_STATE_EXITED || state == TASK_STATE_ABORTED ||
+           state == TASK_STATE_NULL)
+        {
+            dns_disown();
+            return;
+        }
+    }
+
+    if(dns_current_state != DNS_STATE_QUERY &&
+       dns_ms_since(dns_finished_ms) >= DNS_UNCOLLECTED_MS)
+        dns_disown();
+}
+
+int dns_lookup(const char *name, uint32_t *ip, uint32_t *ttl)
+{
+    int me;
+    int state;
+    int result;
+
+    if(name == 0)
+        return -1;
+
+    me = taskmgr_get_currpid();
+
+    net_lock();
+
+    dns_owner_reap();
+
+    /* The owner asking about something else has given up on what it asked
+    *  before; asking about the same name again is the next step of the same
+    *  lookup. The comparison is the cache's, so case and a trailing dot do
+    *  not make a name a different one. */
+    if(dns_owned && dns_owner == me && !dns_name_equal(name, dns_query_name))
+        dns_disown();
+
+    if(!dns_owned)
+    {
+        /* Nothing can be in flight without an owner -- every query is
+        *  started here -- but a refusal costs less than the assumption. */
+        if(dns_current_state == DNS_STATE_QUERY)
+        {
+            result = DNS_BUSY;
+            goto out;
+        }
+
+        if(dns_start(name) != 0)
+        {
+            result = -1;
+            goto out;
+        }
+
+        dns_owned = 1;
+        dns_owner = me;
+    }
+    else if(dns_owner != me)
+    {
+        result = DNS_BUSY;
+        goto out;
+    }
+
+    /* Ours: one step, then collect whatever it came to. A cached name
+    *  completes on this very step -- dns_start() posts it into the mailbox
+    *  and the poll takes it out. */
+    state = dns_poll_unlocked();
+
+    if(state == DNS_STATE_DONE)
+    {
+        if(ip != 0)
+            *ip = dns_result_ip;
+        if(ttl != 0)
+            *ttl = dns_result_secs;
+
+        dns_disown();
+    }
+    else if(state == DNS_STATE_FAILED)
+    {
+        dns_disown();
+    }
+
+    result = state;
+
+out:
+    net_unlock();
+    return result;
+}
+
+void dns_lookup_abandon(void)
+{
+    dns_release_task(taskmgr_get_currpid());
+}
+
+void dns_release_task(int pid)
+{
+    net_lock();
+
+    if(dns_owned && dns_owner == pid)
+        dns_disown();
+
+    net_unlock();
 }
 
 int dns_state(void)
@@ -1664,7 +1836,7 @@ const char *dns_last_error(void)
     return dns_error;
 }
 
-uint32_t dns_lookup_cached(const char *name)
+static uint32_t dns_lookup_cached_unlocked(const char *name)
 {
     int hit;
 
@@ -1678,7 +1850,18 @@ uint32_t dns_lookup_cached(const char *name)
     return dns_cache[hit].ip;
 }
 
-int dns_cache_entries(void)
+uint32_t dns_lookup_cached(const char *name)
+{
+    uint32_t r;
+
+    net_lock();
+    r = dns_lookup_cached_unlocked(name);
+    net_unlock();
+
+    return r;
+}
+
+static int dns_cache_entries_unlocked(void)
 {
     int i;
     int n;
@@ -1691,13 +1874,24 @@ int dns_cache_entries(void)
     return n;
 }
 
+int dns_cache_entries(void)
+{
+    int r;
+
+    net_lock();
+    r = dns_cache_entries_unlocked();
+    net_unlock();
+
+    return r;
+}
+
 /* Walks the live entries in slot order. The index counts only entries that
 *  are still within their TTL, which is what dns_cache_entries() returns, so
 *  a caller looping from 0 to that count sees exactly those -- and an entry
 *  that expires halfway through the loop shortens it rather than making the
 *  caller read a stale one. */
-int dns_cache_get(int index, char *name, uint32_t size,
-                  uint32_t *ip, uint32_t *ttl_left)
+static int dns_cache_get_unlocked(int index, char *name, uint32_t size,
+                                  uint32_t *ip, uint32_t *ttl_left)
 {
     int i;
     int n;
@@ -1731,12 +1925,31 @@ int dns_cache_get(int index, char *name, uint32_t size,
     return -1;
 }
 
-void dns_cache_flush(void)
+int dns_cache_get(int index, char *name, uint32_t size,
+                  uint32_t *ip, uint32_t *ttl_left)
+{
+    int r;
+
+    net_lock();
+    r = dns_cache_get_unlocked(index, name, size, ip, ttl_left);
+    net_unlock();
+
+    return r;
+}
+
+static void dns_cache_flush_unlocked(void)
 {
     int i;
 
     for(i = 0; i < DNS_CACHE_SIZE; i++)
         dns_cache[i].used = 0;
+}
+
+void dns_cache_flush(void)
+{
+    net_lock();
+    dns_cache_flush_unlocked();
+    net_unlock();
 }
 
 uint32_t dns_queries_sent(void)

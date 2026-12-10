@@ -181,8 +181,8 @@ void ip_receive(const uint8_t *packet, uint32_t len);
 *  refusal would never get a packet out of a cold cache. A broadcast is the
 *  exception: arp_lookup() answers it with the broadcast MAC out of hand, so
 *  a DHCP DISCOVER goes out on the first attempt from a cold cache. */
-int ip_send_from(uint32_t src, uint32_t dst, uint8_t protocol,
-                 const void *payload, uint32_t len)
+static int ip_send_from_unlocked(uint32_t src, uint32_t dst, uint8_t protocol,
+                                 const void *payload, uint32_t len)
 {
     ip_header *ip;
     const uint8_t *mac;
@@ -255,6 +255,18 @@ int ip_send_from(uint32_t src, uint32_t dst, uint8_t protocol,
     return (result == 0) ? 0 : IP_ERR_FAILED;
 }
 
+int ip_send_from(uint32_t src, uint32_t dst, uint8_t protocol,
+                 const void *payload, uint32_t len)
+{
+    int r;
+
+    net_lock();
+    r = ip_send_from_unlocked(src, dst, protocol, payload, len);
+    net_unlock();
+
+    return r;
+}
+
 /* The ordinary case: send from whatever address this machine is configured
 *  with. Every caller but the DHCP client wants this one. */
 int ip_send(uint32_t dst, uint8_t protocol, const void *payload, uint32_t len)
@@ -272,7 +284,7 @@ int ip_send(uint32_t dst, uint8_t protocol, const void *payload, uint32_t len)
 *
 *  Returns what ip_send() returned, so IP_ERR_PENDING (-2) here means the
 *  next hop is still being resolved and the call is worth repeating. */
-int icmp_send_echo(uint32_t dst, uint16_t id, uint16_t sequence)
+static int icmp_send_echo_unlocked(uint32_t dst, uint16_t id, uint16_t sequence)
 {
     icmp_header *icmp;
     uint32_t total;
@@ -298,10 +310,21 @@ int icmp_send_echo(uint32_t dst, uint16_t id, uint16_t sequence)
     return ip_send(dst, IP_PROTO_ICMP, icmp_echo_buffer, total);
 }
 
+int icmp_send_echo(uint32_t dst, uint16_t id, uint16_t sequence)
+{
+    int r;
+
+    net_lock();
+    r = icmp_send_echo_unlocked(dst, id, sequence);
+    net_unlock();
+
+    return r;
+}
+
 /* Hands out the last echo reply that arrived and clears it, so one reply is
 *  reported once. Returns 1 when there was one, 0 otherwise; the out
 *  parameters stay untouched in the second case. Any of them may be 0. */
-int icmp_last_reply(uint32_t *from, uint16_t *id, uint16_t *sequence)
+static int icmp_last_reply_unlocked(uint32_t *from, uint16_t *id, uint16_t *sequence)
 {
     if (!icmp_reply_pending)
         return 0;
@@ -316,6 +339,17 @@ int icmp_last_reply(uint32_t *from, uint16_t *id, uint16_t *sequence)
     icmp_reply_pending = 0;
 
     return 1;
+}
+
+int icmp_last_reply(uint32_t *from, uint16_t *id, uint16_t *sequence)
+{
+    int r;
+
+    net_lock();
+    r = icmp_last_reply_unlocked(from, id, sequence);
+    net_unlock();
+
+    return r;
 }
 
 /* ------------------------------------------------------------------ */

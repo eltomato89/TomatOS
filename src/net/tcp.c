@@ -244,10 +244,14 @@ typedef char tcp_rcv_buf_is_power_of_two
 
 /* One connection.
 *
-*  Which context writes which field is the thing to keep straight, so it is
-*  written next to each of them. "irq" means tcp_receive() and nothing else;
-*  "task" means the API and tcp_poll(). A field written by both would need a
-*  lock this kernel does not have, and there is none. */
+*  Which path writes which field is written next to each of them. "irq" means
+*  tcp_receive() and nothing else -- it ran in the card's interrupt when this
+*  was written and runs in the drain task now; "task" means the API and
+*  tcp_poll(). The split was the whole of the concurrency argument while
+*  there was no lock. There is one now (net_lock() in net.h), held by every
+*  way into this file and by the drain around tcp_receive(), so no two of
+*  these paths ever run at once any more and the split is documentation of
+*  who owns what rather than what keeps it consistent. */
 typedef struct
 {
     volatile uint8_t  used;        /* irq reads, task writes: slot in use   */
@@ -2150,7 +2154,7 @@ static void tcp_poll_conn(tcp_conn *c)
     tcp_retransmit(c);
 }
 
-void tcp_poll(void)
+static void tcp_poll_unlocked(void)
 {
     int i;
 
@@ -2163,11 +2167,18 @@ void tcp_poll(void)
     }
 }
 
+void tcp_poll(void)
+{
+    net_lock();
+    tcp_poll_unlocked();
+    net_unlock();
+}
+
 /* ------------------------------------------------------------------ */
 /* API                                                                 */
 /* ------------------------------------------------------------------ */
 
-void tcp_init(void)
+static void tcp_init_unlocked(void)
 {
     int i;
 
@@ -2187,7 +2198,14 @@ void tcp_init(void)
     tcp_error = "";
 }
 
-int tcp_connect(uint32_t dst, uint16_t port)
+void tcp_init(void)
+{
+    net_lock();
+    tcp_init_unlocked();
+    net_unlock();
+}
+
+static int tcp_connect_unlocked(uint32_t dst, uint16_t port)
 {
     tcp_conn *c;
     uint16_t local_port;
@@ -2312,7 +2330,18 @@ int tcp_connect(uint32_t dst, uint16_t port)
     return tcp_handle_of(index);
 }
 
-int tcp_send(int handle, const void *data, uint32_t len)
+int tcp_connect(uint32_t dst, uint16_t port)
+{
+    int r;
+
+    net_lock();
+    r = tcp_connect_unlocked(dst, port);
+    net_unlock();
+
+    return r;
+}
+
+static int tcp_send_unlocked(int handle, const void *data, uint32_t len)
 {
     tcp_conn *c;
     uint32_t room;
@@ -2377,7 +2406,18 @@ int tcp_send(int handle, const void *data, uint32_t len)
     return (int)n;
 }
 
-int tcp_recv(int handle, void *buf, uint32_t len)
+int tcp_send(int handle, const void *data, uint32_t len)
+{
+    int r;
+
+    net_lock();
+    r = tcp_send_unlocked(handle, data, len);
+    net_unlock();
+
+    return r;
+}
+
+static int tcp_recv_unlocked(int handle, void *buf, uint32_t len)
 {
     tcp_conn *c;
     uint32_t have;
@@ -2448,7 +2488,18 @@ int tcp_recv(int handle, void *buf, uint32_t len)
     return 0;
 }
 
-int tcp_close(int handle)
+int tcp_recv(int handle, void *buf, uint32_t len)
+{
+    int r;
+
+    net_lock();
+    r = tcp_recv_unlocked(handle, buf, len);
+    net_unlock();
+
+    return r;
+}
+
+static int tcp_close_unlocked(int handle)
 {
     tcp_conn *c;
 
@@ -2499,7 +2550,18 @@ int tcp_close(int handle)
     return 0;
 }
 
-void tcp_abort(int handle)
+int tcp_close(int handle)
+{
+    int r;
+
+    net_lock();
+    r = tcp_close_unlocked(handle);
+    net_unlock();
+
+    return r;
+}
+
+static void tcp_abort_unlocked(int handle)
 {
     tcp_conn *c;
 
@@ -2520,7 +2582,14 @@ void tcp_abort(int handle)
     tcp_free_slot(c);
 }
 
-int tcp_state(int handle)
+void tcp_abort(int handle)
+{
+    net_lock();
+    tcp_abort_unlocked(handle);
+    net_unlock();
+}
+
+static int tcp_state_unlocked(int handle)
 {
     tcp_conn *c;
 
@@ -2529,6 +2598,17 @@ int tcp_state(int handle)
         return TCP_ENOCONN;
 
     return (int)c->state;
+}
+
+int tcp_state(int handle)
+{
+    int r;
+
+    net_lock();
+    r = tcp_state_unlocked(handle);
+    net_unlock();
+
+    return r;
 }
 
 const char *tcp_state_name(int state)
@@ -2553,7 +2633,7 @@ const char *tcp_last_error(void)
     return tcp_error;
 }
 
-int tcp_conn_count(void)
+static int tcp_conn_count_unlocked(void)
 {
     int count;
     int i;
@@ -2569,9 +2649,20 @@ int tcp_conn_count(void)
     return count;
 }
 
-int tcp_conn_get(int index, int *handle, uint32_t *peer, uint16_t *peer_port,
-                 uint16_t *local_port, int *state,
-                 uint32_t *sent, uint32_t *received)
+int tcp_conn_count(void)
+{
+    int r;
+
+    net_lock();
+    r = tcp_conn_count_unlocked();
+    net_unlock();
+
+    return r;
+}
+
+static int tcp_conn_get_unlocked(int index, int *handle, uint32_t *peer, uint16_t *peer_port,
+                                 uint16_t *local_port, int *state,
+                                 uint32_t *sent, uint32_t *received)
 {
     tcp_conn *c;
     int seen;
@@ -2619,6 +2710,19 @@ int tcp_conn_get(int index, int *handle, uint32_t *peer, uint16_t *peer_port,
     }
 
     return -1;
+}
+
+int tcp_conn_get(int index, int *handle, uint32_t *peer, uint16_t *peer_port,
+                 uint16_t *local_port, int *state,
+                 uint32_t *sent, uint32_t *received)
+{
+    int r;
+
+    net_lock();
+    r = tcp_conn_get_unlocked(index, handle, peer, peer_port, local_port, state, sent, received);
+    net_unlock();
+
+    return r;
 }
 
 uint32_t tcp_segments_sent(void)

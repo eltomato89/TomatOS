@@ -960,7 +960,7 @@ static void dhcp_handle_ack(const dhcp_reply *r)
     *  failure through dhcp_last_error(), which is what the caller reads. */
 }
 
-int dhcp_poll(void)
+static int dhcp_poll_unlocked(void)
 {
     dhcp_reply r;
 
@@ -1044,11 +1044,22 @@ int dhcp_poll(void)
     return dhcp_current_state;
 }
 
+int dhcp_poll(void)
+{
+    int r;
+
+    net_lock();
+    r = dhcp_poll_unlocked();
+    net_unlock();
+
+    return r;
+}
+
 /* ------------------------------------------------------------------ */
 /* API                                                                 */
 /* ------------------------------------------------------------------ */
 
-int dhcp_start(void)
+static int dhcp_start_unlocked(void)
 {
     if(!net_up())
     {
@@ -1108,7 +1119,18 @@ int dhcp_start(void)
     return 0;
 }
 
-void dhcp_stop(void)
+int dhcp_start(void)
+{
+    int r;
+
+    net_lock();
+    r = dhcp_start_unlocked();
+    net_unlock();
+
+    return r;
+}
+
+static void dhcp_stop_unlocked(void)
 {
     if(dhcp_bound_port)
     {
@@ -1124,6 +1146,13 @@ void dhcp_stop(void)
     if(dhcp_current_state == DHCP_STATE_DISCOVER ||
        dhcp_current_state == DHCP_STATE_REQUEST)
         dhcp_current_state = DHCP_STATE_IDLE;
+}
+
+void dhcp_stop(void)
+{
+    net_lock();
+    dhcp_stop_unlocked();
+    net_unlock();
 }
 
 int dhcp_state(void)

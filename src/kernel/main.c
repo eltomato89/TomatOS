@@ -625,11 +625,12 @@ extern char usertext_end[];
 /* --- dns -----------------------------------------------------------------
 *
 *  The third command in this file that watches a state machine somebody else
-*  drives, and the shape is the one "dhcp" established: dns_resolve() puts a
-*  query on the wire and returns, the answer is parsed while this task waits,
-*  so the command is a loop that drains the queue, calls dns_poll() -- the
-*  only thing that resends and the only thing that ever gives up -- watches
-*  dns_state(), and blocks on the network in between.
+*  drives, and the shape is the one "dhcp" established: the first
+*  dns_lookup() puts a query on the wire and returns, the answer is parsed
+*  while this task waits, so the command is a loop that drains the queue,
+*  calls dns_lookup() again -- each call is a dns_poll(), the only thing that
+*  resends and the only thing that ever gives up -- and blocks on the network
+*  in between.
 *
 *  Unlike DHCP there are no steps worth printing: one query, one answer, and
 *  the states in between say nothing a user could act on. So the loop is
@@ -7578,9 +7579,9 @@ static void net_dns_explain_error(void)
 *  line of its own.
 *
 *  There is ONE path through here whether the name is cached or not, which is
-*  what dns.h asks for: a cached name goes through the same states and its
-*  answer comes back through dns_result() and dns_result_ttl() like any
-*  other, with the TTL already counted down to what is left of it. So the
+*  what dns.h asks for: a cached name goes through the same steps and its
+*  answer comes back out of dns_lookup() like any other, with the TTL
+*  already counted down to what is left of it. So the
 *  cache is not read for the answer. It is asked one question before the
 *  lookup starts and only that one -- was this already here -- because a
 *  cache hit and a fresh query are different things to somebody watching a
@@ -7602,13 +7603,6 @@ static int net_dns_resolve(const char *what, const char *name,
 	answer->cached = (dns_lookup_cached(name) != 0);
 	answer->ms = 0;
 
-	if(dns_resolve(name) != 0)
-	{
-		printf("%s: the lookup of %s could not be started.\n", what, name);
-		net_dns_explain_error();
-		return 0;
-	}
-
 	start = timer_get_ticks();
 	state = DNS_STATE_QUERY;
 
@@ -7616,7 +7610,7 @@ static int net_dns_resolve(const char *what, const char *name,
 	*  answer cuts short is not DNS_POLL long -- see net_ping_once(). */
 	for(;;)
 	{
-		/* The answer is in the queue, and it is taken out BEFORE dns_poll()
+		/* The answer is in the queue, and it is taken out BEFORE the lookup
 		   is asked what became of the query rather than after. The other
 		   order -- which is what this loop did -- leaves the state the drain
 		   produced unread until the next turn, and every lookup on a network
@@ -7627,7 +7621,18 @@ static int net_dns_resolve(const char *what, const char *name,
 		   net_wait_turn(). */
 		seen = net_rx_packets();
 
-		state = dns_poll();
+		/* One step: the first starts the query, the rest collect it. A
+		   program's lookup that has the resolver is waited out, inside the
+		   same budget -- it is the same wait a second "nslookup" would have
+		   if the shell could run two. */
+		state = dns_lookup(name, &answer->ip, &answer->ttl);
+
+		if(state == -1)
+		{
+			printf("%s: the lookup of %s could not be started.\n", what, name);
+			net_dns_explain_error();
+			return 0;
+		}
 
 		if(state == DNS_STATE_DONE || state == DNS_STATE_FAILED) break;
 
@@ -7642,9 +7647,6 @@ static int net_dns_resolve(const char *what, const char *name,
 
 	if(state == DNS_STATE_DONE)
 	{
-		answer->ip = dns_result();
-		answer->ttl = dns_result_ttl();
-
 		answer->ms = timer_get_ticks() - start;
 		if(answer->ms < 0) answer->ms = 0;
 
@@ -7659,10 +7661,16 @@ static int net_dns_resolve(const char *what, const char *name,
 			return 0;
 		}
 
-		/* Nothing is cancelled here on purpose. The lookup is finished, not
-		   in flight, and dns_cancel() is for one that is; the next call to
-		   dns_resolve() starts from a collected lookup perfectly well. */
+		/* Nothing is given up here on purpose. The lookup is finished and
+		   collected, which is what hands the resolver back. */
 		return 1;
+	}
+
+	if(state == DNS_BUSY)
+	{
+		printf("%s: %s was not looked up -- a program's lookup held the\n", what, name);
+		printf("  resolver for all of %i ms.\n", DNS_WAIT);
+		return 0;
 	}
 
 	if(state != DNS_STATE_FAILED)
@@ -7674,7 +7682,7 @@ static int net_dns_resolve(const char *what, const char *name,
 		   net_dhcp_run() draws, and for the same reason. */
 		printf("%s: %s was not resolved within %i ms.\n", what, name, DNS_WAIT);
 		printf("  The resolver had not given up yet; the shell stopped waiting.\n");
-		dns_cancel();
+		dns_lookup_abandon();
 		net_dns_explain_error();
 		return 0;
 	}
