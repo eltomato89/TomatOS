@@ -605,6 +605,50 @@ int proc_path_k(proc *p, int which, const char *path, char **out)
 	return path_finish(p, buf, len, out);
 }
 
+/* path, made absolute against cwd and canonical, into out (TOS_PATH_MAX
+*  bytes). For the kernel shell, which has a working directory of its own
+*  and no proc to keep it in. */
+int proc_path_join(const char *cwd, const char *path, char *out)
+{
+	int cl;
+	int len;
+
+	len = (int)strlen(path);
+	if (len == 0) return -TOS_ENOENT;
+
+	if (path[0] == '/')
+	{
+		if (len >= TOS_PATH_MAX) return -TOS_ENAMETOOLONG;
+		memcpy(out, path, (size_t)len + 1);
+	}
+	else
+	{
+		cl = (int)strlen(cwd);
+		if (cl + 1 + len + 1 > TOS_PATH_MAX) return -TOS_ENAMETOOLONG;
+		memcpy(out, cwd, (size_t)cl);
+		out[cl] = '/';
+		memcpy(out + cl + 1, path, (size_t)len + 1);
+	}
+
+	return path_normalise(out);
+}
+
+/* Sets the working directory of a program that has not started yet: the
+*  kernel shell hands its own to what it starts, which exec_spawn_path()
+*  would otherwise begin in "/". path is absolute and canonical. */
+int proc_set_cwd(int pid, const char *path)
+{
+	proc *p;
+
+	p = proc_of(pid);
+	if (p == 0) return -TOS_ESRCH;
+	if ((int)strlen(path) >= TOS_PATH_MAX || path[0] != '/')
+		return -TOS_EINVAL;
+
+	strcpy(p->cwd, path);
+	return 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* The calls every kind shares                                         */
 /* ------------------------------------------------------------------ */

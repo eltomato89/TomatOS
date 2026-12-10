@@ -241,6 +241,15 @@ extern int proc_path(proc *p, int which, uint32_t upath, char **out);
 /* The same for a path already in kernel memory, into p->scratch[which]. */
 extern int proc_path_k(proc *p, int which, const char *path, char **out);
 
+/* path made absolute against cwd and canonical, into out (TOS_PATH_MAX
+*  bytes): what the kernel shell's "cd" and a relative program path need.
+*  0, -TOS_ENOENT (empty) or -TOS_ENAMETOOLONG. */
+extern int proc_path_join(const char *cwd, const char *path, char *out);
+
+/* The working directory of a program that has not started yet, set by
+*  the kernel shell after exec_spawn_path(). 0, -TOS_ESRCH or -TOS_EINVAL. */
+extern int proc_set_cwd(int pid, const char *path);
+
 /* --- the console ---------------------------------------------------------- */
 
 /* A new kfile for the console, one reference (fdcon.c). */
