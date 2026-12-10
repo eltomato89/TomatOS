@@ -17,6 +17,7 @@
 #define __CONFIG_H
 
 #include "typedefs.h"
+#include <tomatos/abi.h>
 
 /* Most variables the default environment of a program can hold. */
 #define CONFIG_ENV_MAX   8
@@ -45,5 +46,12 @@ extern void config_net_static(uint32_t *ip, uint32_t *mask, uint32_t *gateway,
 *  "NAME=value" strings: PATH, HOME, TZ, TERM, and LANG once there is a
 *  language setting. Fills at most max entries and returns how many. */
 extern int config_default_env(const char **out, int max);
+
+/* kinfo(TOS_KI_SYSTEM): fills *out (zeroed by the caller), 0 or -TOS_E*.
+*  And kctl() for TOS_KC_HOSTNAME and up: arg is len bytes of kernel
+*  memory, already copied out of the caller; 0 or -TOS_E*. syskinfo.c
+*  does the copying both ways. */
+extern int config_kinfo_system(tos_ki_system *out);
+extern int config_kctl(uint32_t op, const void *arg, uint32_t len);
 
 #endif

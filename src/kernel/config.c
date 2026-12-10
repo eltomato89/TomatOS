@@ -10,6 +10,7 @@
 */
 #include <system.h>
 #include <config.h>
+#include <tomatos/abi.h>
 
 /* TZ is the rule timer.c applies to the RTC, written the POSIX way so the
 *  C library's localtime() agrees with the clock in the menu bar. */
@@ -55,4 +56,20 @@ int config_default_env(const char **out, int max)
 		out[i] = config_env[i];
 
 	return i;
+}
+
+/* Nothing to report yet beyond what is compiled in; stream D fills in the
+*  rest from the file. */
+int config_kinfo_system(tos_ki_system *out)
+{
+	(void)out;
+	return -TOS_ENOSYS;
+}
+
+int config_kctl(uint32_t op, const void *arg, uint32_t len)
+{
+	(void)op;
+	(void)arg;
+	(void)len;
+	return -TOS_ENOSYS;
 }
