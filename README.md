@@ -531,11 +531,12 @@ A result of zero or more is success, and a negative one is `-errno`, with
 newlib's values — so libtomatos turns it into `errno` and `-1` with a
 negation and nothing else. The calls carried over from v0.7 have new numbers
 for exactly that reason: they used to answer private error codes, and now
-every call a program makes follows one convention. The legacy file and network
-calls — 11 to 13, 15 to 23, 31 and 32, the files by path and offset and the
-network handles in a table of the kernel's own — are **retired**. Their
-numbers answer `ENOSYS` and are never given to another call, because a v0.7
-program making one would then have its arguments read as something else.
+every call a program makes follows one convention. Every call below 40 —
+the v0.7 set, including the files by path and offset and the network
+handles in a table of the kernel's own — is **retired**. Those numbers
+answer -1, which was ENOSYS to the programs that used them, and are never
+given to another call, because a v0.7 program making one would then have
+its arguments read as something else.
 
 ### Processes and the terminal
 
@@ -1090,8 +1091,8 @@ at. Now `lsusb` typed on the USB keyboard reaches the shell.
 
 Nothing above the drivers learns which bus a keypress came from.
 `kb_inject()` and `mouse_inject()` deliver into the same slot and the same
-queue the PS/2 handlers fill, so `getch()`, the shell, `SYS_GETCH` and the
-window system are all unchanged. That was the promise at the top of
+queue the PS/2 handlers fill, so `getch()`, the shell, the console a
+program reads and the window system are all unchanged. That was the promise at the top of
 `mouse.h` from the day it was written, and this is it being cashed in.
 
 Three things about HID are not what the PS/2 equivalent taught:

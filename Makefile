@@ -1191,11 +1191,10 @@ run-floppy: $(FLOPPY)
 #     /DOCS/DISK.TXT   a file one level down, so a directory has to be
 #                      traversed to reach it rather than just the root read
 #
-# Names are written in upper case 8.3. mcopy would otherwise add VFAT long
-# name entries, which the kernel reads -- a program called "something-long"
-# would be on the disk and listed, but the shell builds an 8.3 path for a
-# command and could not start it. Keep USER_PROGS names to eight characters
-# and this stays true.
+# Names are written in upper case 8.3, the way the files have always been
+# named; a program name longer than eight characters gets a VFAT long name
+# from mcopy as well, which the kernel reads and the shell runs it by (see
+# the comment over USER_PROGS).
 disk: $(DISK)
 
 # mformat a FAT16 volume into a plain file.
