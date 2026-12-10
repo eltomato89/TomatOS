@@ -93,6 +93,18 @@
 #define ATA_TIMEOUT_PROBE    100000UL
 #define ATA_TIMEOUT_XFER     500000UL
 
+/* A cache flush is the exception, and it is counted in milliseconds. Its
+*  length has nothing to do with one sector: it is however long the drive
+*  takes to put everything it has buffered onto the medium -- a spin-up, a
+*  full cache, and under an emulator an fsync() of the host's file, which
+*  after the host itself just wrote the image is tens of megabytes of dirty
+*  pages. Half a second of port reads ran out on a fast CI runner on the
+*  first write after boot, and the mkdir that made it got EIO. 30 s is what
+*  Linux allows the command. Only while the timer is running, though:
+*  with interrupts off the millisecond counter stands still, and the wait
+*  falls back to the iteration count above. */
+#define ATA_FLUSH_MS         30000
+
 /* --- State ---------------------------------------------------------------- */
 
 typedef struct
@@ -339,15 +351,34 @@ static int ata_wait_drq(int drive, ata_drive *d, uint32_t limit)
     return 0;
 }
 
+/* Whether interrupts are on, i.e. whether timer_get_ticks() moves. */
+static int ata_irqs_on(void)
+{
+    unsigned long flags;
+
+    __asm__ __volatile__ ("pushfl; popl %0" : "=r" (flags));
+    return (flags & 0x200) != 0;
+}
+
 /* Waits for a command that transfers no data to finish - a cache flush, or
 *  the tail end of a write. Same bounded wait, same error checks, only DRQ is
-*  not expected. */
-static int ata_wait_done(int drive, ata_drive *d, uint32_t limit)
+*  not expected. patience_ms > 0 keeps waiting in rounds of limit port reads
+*  until that many milliseconds have passed (see ATA_FLUSH_MS). */
+static int ata_wait_done(int drive, ata_drive *d, uint32_t limit, int patience_ms)
 {
     unsigned char status;
     int           timedout;
+    int           start;
 
-    status = ata_wait_busy(d, limit, &timedout);
+    start = timer_get_ticks();
+    for(;;)
+    {
+        status = ata_wait_busy(d, limit, &timedout);
+        if(!timedout || ata_floating(status) || patience_ms <= 0)
+            break;
+        if(!ata_irqs_on() || timer_get_ticks() - start >= patience_ms)
+            break;
+    }
 
     if(timedout)
     {
@@ -724,7 +755,7 @@ static int ata_transfer(int drive, uint32_t lba, uint32_t count,
             *  data buffer; the result of the write only shows up in the
             *  status afterwards. */
             ata_delay400(d);
-            if(ata_wait_done(drive, d, ATA_TIMEOUT_XFER) != 0)
+            if(ata_wait_done(drive, d, ATA_TIMEOUT_XFER, 0) != 0)
             {
                 return -1;
             }
@@ -749,7 +780,7 @@ static int ata_transfer(int drive, uint32_t lba, uint32_t count,
         }
         outportb(d->base + ATA_REG_COMMAND, ATA_CMD_CACHE_FLUSH);
         ata_delay400(d);
-        if(ata_wait_done(drive, d, ATA_TIMEOUT_XFER) != 0)
+        if(ata_wait_done(drive, d, ATA_TIMEOUT_XFER, ATA_FLUSH_MS) != 0)
         {
             return -1;
         }
