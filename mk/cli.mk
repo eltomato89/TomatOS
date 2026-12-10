@@ -15,3 +15,4 @@ USER_FLAVOR_hello   := newlib
 USER_FLAVOR_ls      := newlib
 USER_FLAVOR_cat     := newlib
 USER_FLAVOR_rm      := newlib
+USER_FLAVOR_cp      := newlib
