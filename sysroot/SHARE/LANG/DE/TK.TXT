@@ -1,0 +1,11 @@
+# libtk: wie Zahlen, Größen und Daten geschrieben werden (tomatos/tk.h).
+DEC_SEP = ,
+GROUP_SEP = .
+DAYS_SHORT = So. Mo. Di. Mi. Do. Fr. Sa.
+DAYS_LONG = Sonntag Montag Dienstag Mittwoch Donnerstag Freitag Samstag
+MONTHS_SHORT = Jan. Feb. März Apr. Mai Juni Juli Aug. Sept. Okt. Nov. Dez.
+MONTHS_LONG = Januar Februar März April Mai Juni Juli August September Oktober November Dezember
+CLOCK = %s %d. %s %02d:%02d
+DATE_LONG = %s, %d. %s %d
+ZERO_BYTES = Null Byte
+BYTES = %lu Byte

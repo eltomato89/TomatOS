@@ -1,0 +1,14 @@
+# libtk: how numbers, sizes and dates are written (tomatos/tk.h).
+# The lists are separated by spaces, Sunday and January first. The two
+# formats take the day's name, the day, the month's name and the rest in
+# that order in every language.
+DEC_SEP = .
+GROUP_SEP = ,
+DAYS_SHORT = Sun Mon Tue Wed Thu Fri Sat
+DAYS_LONG = Sunday Monday Tuesday Wednesday Thursday Friday Saturday
+MONTHS_SHORT = Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec
+MONTHS_LONG = January February March April May June July August September October November December
+CLOCK = %s %d %s %02d:%02d
+DATE_LONG = %s, %d %s %d
+ZERO_BYTES = Zero bytes
+BYTES = %lu bytes
