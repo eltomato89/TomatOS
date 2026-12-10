@@ -176,12 +176,17 @@ typedef struct
 	unsigned char    buf[HTTP_CHUNK];
 } http_request;
 
-/* Begins the exchange. Returns 0, or a negative error and HTTP_FAILED. */
+/* Begins the exchange. Returns 0, or a negative error and HTTP_FAILED.
+*  A request that was started before must have ended -- HTTP_FINISHED,
+*  HTTP_FAILED or http_stop() -- before it is started again: this resets the
+*  struct and does not look at what it held. */
 int http_start(http_request *r);
 
 /* Does whatever can be done now. Returns 1 when something happened (call
 *  again straight away), 0 when it is waiting for the network (call again
-*  after a short sleep). The phase says when it is over. */
+*  after a short sleep). The phase says when it is over. A call does a
+*  bounded amount of work, so the caller's own checks -- a key, a clock --
+*  keep running however fast the data comes. */
 int http_step(http_request *r);
 
 /* Ends the exchange wherever it is and gives back the connection. Safe to
