@@ -11,21 +11,27 @@
 *                    with chunked transfer coding already removed.
 *    http_request    the whole exchange: look the name up, connect, TLS for
 *                    https, send the GET, feed the answer to the parser.
-*                    Driven by http_step(), which never waits.
+*                    Driven by http_step(), which never waits for the
+*                    network.
 *
-*  The request layer switches the program's network calls to the
-*  non-waiting mode (SYS_NETOPT_NOWAIT) in http_start(); that is the price
-*  of a step function, and the reason the waiting happens in the caller's
-*  loop, where a key press can still be noticed.
+*  The request layer opens its socket non-blocking (SOCK_NONBLOCK); that is
+*  the price of a step function, and the reason the waiting happens in the
+*  caller's loop, with poll() on whatever http_wants() names and on anything
+*  else the caller watches -- a key, a window -- at the same time. The one
+*  step that does wait is the name lookup: getaddrinfo() has no
+*  non-blocking form. An address in dotted form is not looked up at all.
 *
-*  Errors are negative: the SYS_E* codes from the network, the TLS_* codes
-*  of tls.h, and the HTTP_E* codes below. http_strerror() has a sentence for
-*  the last two kinds.
+*  Errors are negative: -errno from the socket calls (-ECONNREFUSED,
+*  -ETIMEDOUT, -ENETDOWN ...), the TLS_* codes of <tomatos/tls.h>, and the
+*  HTTP_E* codes below. http_strerror() has a sentence for the last two
+*  kinds; strerror() has one for the first.
 */
 #ifndef TOMATOS_HTTP_H
 #define TOMATOS_HTTP_H
 
-#include "stddef.h"
+#include <netinet/in.h>
+#include <stddef.h>
+
 #include <tomatos/tls.h>
 
 #define HTTP_HOST_MAX       256
@@ -34,8 +40,8 @@
 #define HTTP_LINE_MAX       1024     /* one header line; longer ones are cut */
 #define HTTP_LOCATION_MAX   1024
 
-/* HTTP's own errors -- clear of the SYS_E* codes and of tls.h's range
-*  (-1000 to -2023), so one number says which layer it came from. */
+/* HTTP's own errors -- clear of -errno and of tls.h's range (-1000 to
+*  -2023), so one number says which layer it came from. */
 #define HTTP_E_BASE         3000
 #define HTTP_E_URL          (-(HTTP_E_BASE + 1))  /* not a URL this can fetch  */
 #define HTTP_E_SCHEME       (-(HTTP_E_BASE + 2))  /* not http:// or https://   */
@@ -46,6 +52,8 @@
 #define HTTP_E_CHUNK        (-(HTTP_E_BASE + 7))  /* chunked coding is broken  */
 #define HTTP_E_LENGTH       (-(HTTP_E_BASE + 8))  /* Content-Length unusable   */
 #define HTTP_E_TIMEOUT      (-(HTTP_E_BASE + 9))  /* no progress for too long  */
+#define HTTP_E_NONAME       (-(HTTP_E_BASE + 10)) /* the name does not exist   */
+#define HTTP_E_LOOKUP       (-(HTTP_E_BASE + 11)) /* the lookup got no answer  */
 
 #define HTTP_IS_ERROR(e)    ((e) <= -HTTP_E_BASE && (e) > -(HTTP_E_BASE + 100))
 
@@ -162,16 +170,16 @@ typedef struct
 	/* Read by the caller. */
 	int              phase;           /* HTTP_*                            */
 	int              error;           /* when HTTP_FAILED                  */
-	unsigned long    ip;              /* once resolved                     */
+	struct in_addr   addr;            /* once resolved                     */
 	unsigned long    sent;            /* request bytes sent                */
 	unsigned long    received;        /* response bytes, as HTTP sees them */
 	http_parser      parser;
 	tls_conn        *tls;             /* https, once connected             */
 
 	/* The library's. */
-	int              sock;
+	int              sock;            /* -1 when there is none             */
 	int              request_len;
-	int              last_progress;   /* sys_uptime() of the last progress */
+	long long        last_progress;   /* CLOCK_MONOTONIC ms, last progress */
 	char             request[HTTP_REQUEST_MAX];
 	unsigned char    buf[HTTP_CHUNK];
 } http_request;
@@ -183,18 +191,25 @@ typedef struct
 int http_start(http_request *r);
 
 /* Does whatever can be done now. Returns 1 when something happened (call
-*  again straight away), 0 when it is waiting for the network (call again
-*  after a short sleep). The phase says when it is over. A call does a
-*  bounded amount of work, so the caller's own checks -- a key, a clock --
-*  keep running however fast the data comes. */
+*  again straight away), 0 when it is waiting for the network (wait as
+*  http_wants() says, then call again). The phase says when it is over. A
+*  call does a bounded amount of work, so the caller's own checks -- a key,
+*  a clock -- keep running however fast the data comes. */
 int http_step(http_request *r);
+
+/* What the request is waiting for, after http_step() returned 0: the
+*  socket in *fd and the poll() events to wait for on it (POLLIN, POLLOUT
+*  or both). 0, with *fd -1, when there is no socket to wait on; the caller
+*  then sleeps briefly instead. Either way the caller should wait with a
+*  timeout of its own, so that HTTP_IDLE_MS is noticed. */
+int http_wants(const http_request *r, int *fd);
 
 /* Ends the exchange wherever it is and gives back the connection. Safe to
 *  call more than once, and after HTTP_FINISHED or HTTP_FAILED. */
 void http_stop(http_request *r);
 
-/* An HTTP_E_* or TLS error as a sentence without a full stop; 0 for the
-*  SYS_E* codes, which the caller explains in its own words. */
+/* An HTTP_E_* or TLS error as a sentence without a full stop; 0 for
+*  -errno, which the caller explains in its own words or with strerror(). */
 const char *http_strerror(int err);
 
 #endif

@@ -2,12 +2,13 @@
 *  Desc: The command line face of the HTTP library, user/lib/http/http.c.
 *
 *  This program is the reason TCP is not a shell command. The kernel gained
-*  sys_resolve(), sys_connect(), sys_send(), sys_recv() and sys_close(); what
-*  sits on top of them is a text protocol, a TLS library and a formatter for
-*  a human reader, and none of those has any business running with the whole
-*  address space in reach. "ping" and "nslookup" stayed in the kernel because
-*  they ARE the protocol they speak; an HTTP client is a program that happens
-*  to use one.
+*  calls to look a name up and to connect, send, receive and close -- the
+*  BSD sockets now: getaddrinfo(), socket(), connect(), send(), recv(),
+*  close(). What sits on top of them is a text protocol, a TLS library and
+*  a formatter for a human reader, and none of those has any business
+*  running with the whole address space in reach. "ping" and "nslookup"
+*  stayed in the kernel because they ARE the protocol they speak; an HTTP
+*  client is a program that happens to use one.
 *
 *  The protocol itself now lives in the library -- URLs, the request, the
 *  response parser with chunked decoding, TLS through BearSSL -- because a
@@ -60,25 +61,51 @@
 *  the page at the end of the chain.
 *
 *  ------------------------------------------------------------------------
-*  Nothing waits
+*  Nothing waits but the loop
 *  ------------------------------------------------------------------------
-*  The library never blocks -- every network call answers SYS_EAGAIN instead
-*  -- so the waiting happens here, in a loop that steps the request, sleeps
-*  FETCH_POLL_MS when nothing moved, and looks at the keyboard every turn.
-*  A key stops the fetch at any point: during the name lookup, a handshake
-*  with a server that has gone quiet, or a page that will not end. With the
-*  old blocking calls a stuck receive could only be waited out.
+*  The library never blocks on the network -- its socket is non-blocking,
+*  and every call answers EAGAIN instead of waiting -- so the waiting
+*  happens here, in a loop that steps the request and, when a step moved
+*  nothing, waits in poll() for whatever the request waits for
+*  (http_wants()) AND for the keyboard. A key stops the fetch at any point:
+*  a connection that is not answered, a handshake with a server that has
+*  gone quiet, or a page that will not end. With the old blocking calls a
+*  stuck receive could only be waited out.
+*
+*  The one step a key cannot interrupt is looking up a name: getaddrinfo()
+*  waits for its answer, up to about ten seconds when no DNS server
+*  answers. Ctrl+C still ends it, as it ends any program -- Ctrl+C is the
+*  shell's, not this program's, see below. An address typed as digits is
+*  never looked up.
+*
+*  ------------------------------------------------------------------------
+*  The keyboard is a terminal now
+*  ------------------------------------------------------------------------
+*  The console is a terminal with a line discipline (src/kernel/tty.c), and
+*  in its normal, canonical mode a key is not readable until Enter ends the
+*  line -- and it is echoed on the way. That would turn "a key stops it"
+*  into "a line stops it" and print the key into the page. So while the
+*  requests run, the terminal is switched to non-canonical mode without
+*  echo, where each key is readable the moment it is pressed, and it is
+*  switched back as soon as the transfer is over. An atexit() handler, and
+*  the kernel, which puts the settings back when the program that changed
+*  them ends however it ends, make sure it never stays that way.
+*
+*  ISIG stays on: Ctrl+C is not a key this program reads but the shell's
+*  request to stop it, and the shell does. When standard input is not a
+*  terminal -- a file, or another program -- nothing is watched: reading it
+*  would take input that is not a key press.
 *
 *  ------------------------------------------------------------------------
 *  A page can be a JPEG
 *  ------------------------------------------------------------------------
 *  cat faced this exact question about files and answered it (see the long
 *  note in user/cat/cat.c); this program answers it the same way rather than
-*  inventing a second convention for the same screen. There is no terminal
-*  driver here: sys_putch() acts on the control characters it is handed, so
-*  0x08 walks the cursor backwards over text that is already there and 0x0D
-*  throws it to the left margin for the next line to overwrite. An image
-*  printed verbatim does not display as garbage, it scribbles over the shell.
+*  inventing a second convention for the same screen. The console processes
+*  no output: it acts on the control characters it is handed, so 0x08 walks
+*  the cursor backwards over text that is already there and 0x0D throws it
+*  to the left margin for the next line to overwrite. An image printed
+*  verbatim does not display as garbage, it scribbles over the shell.
 *
 *  So: printable ASCII 0x20..0x7E, '\n' and '\t' pass through; '\r' is
 *  dropped because CR LF line ends would otherwise decorate every line;
@@ -120,15 +147,16 @@
 *       that exits non-zero, unlike a plain fetch of a 404 which is a
 *       perfectly successful transaction.
 *
-*    2. AN EXISTING FILE IS NOT OVERWRITTEN. sys_fcreate() refuses one on
-*       purpose (see user/include/syscall.h) and this program does not argue
-*       with it. What arrives over a network is not known in advance -- it
-*       can be a redirect stub, a captive portal or nothing at all -- and
-*       overwriting something that is already on the disk with it, unasked,
-*       is a trade of a certainty for a guess. "rm FILE" is how one says it
-*       was meant. The check is also made BEFORE the request goes out, so a
-*       name that cannot be written is discovered without spending a
-*       connection on it.
+*    2. AN EXISTING FILE IS NOT OVERWRITTEN. The file is opened with O_CREAT
+*       and O_EXCL, which refuses a name that is taken, and this program
+*       does not argue with that. What arrives over a network is not known
+*       in advance -- it can be a redirect stub, a captive portal or nothing
+*       at all -- and overwriting something that is already on the disk with
+*       it, unasked, is a trade of a certainty for a guess. "rm FILE" is how
+*       one says it was meant. The check is also made BEFORE the request goes
+*       out, so a name that cannot be written -- taken, or in a directory
+*       that is not there -- is discovered without spending a connection on
+*       it.
 *
 *    3. THE FILE IS CREATED WHEN THE FIRST BODY BYTE IS DUE, not at startup.
 *       A fetch that fails at the resolver, the connect or the certificate
@@ -136,11 +164,12 @@
 *       was never retrieved is a small lie that outlives the message
 *       explaining it.
 *
-*    4. A SHORT sys_fwrite() IS NOT AN ERROR, it is the volume filling up.
-*       The write loop asks again for the remainder and only a return of zero
-*       means "it will not take more". That case says so, says how many bytes
-*       did reach the disk, and stops the transfer -- there is no point
-*       pulling the rest of a page down a wire to throw it away.
+*    4. A SHORT write() IS NOT AN ERROR, it is the volume filling up. The
+*       write loop asks again for the remainder, and only ENOSPC -- not one
+*       more byte was taken -- means "it will not take more". That case says
+*       so, says how many bytes did reach the disk, and stops the transfer
+*       -- there is no point pulling the rest of a page down a wire to throw
+*       it away.
 *
 *  What is left behind after a failure differs between this program and cp,
 *  and the difference is deliberate: a partial download is kept, because the
@@ -149,14 +178,26 @@
 *  there intact and the fragment holds nothing the original does not.
 *
 *  The body reaches the file UNFILTERED. The 0x20..0x7E filter exists because
-*  a control character reaching sys_putch() moves a cursor; a file has no
+*  a control character reaching the console moves a cursor; a file has no
 *  cursor, and "fetch -o" on a JPEG that stored dots instead of pixels would
 *  be useless. So the filter is a property of the screen, not of the page, and
 *  the trailer's "not printable" count -- which exists to repair the filter's
 *  lie -- is absent when there is no filter to repair.
 */
-#include "syscall.h"
-#include "lib.h"
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
 #include <tomatos/http.h>
 
 /* Exit statuses, as in ls and cat: 0 means the exchange completed, 1 means it
@@ -175,29 +216,37 @@
 *  any well-run site needs (http -> https -> www. is three). */
 #define FETCH_HOPS         5
 
-/* How long the loop sleeps when a step moved nothing. Short enough that a
-*  page arriving in a stream of segments is not slowed by it noticeably --
-*  every step that DID move something is followed by the next at once -- and
-*  long enough that waiting for a slow server costs no processor. */
+/* How long the loop waits in poll() when a step moved nothing. The socket
+*  or a key ends the wait the moment either is ready, so this is not a
+*  delay anybody sees: it is how often the request's own idle timeout gets
+*  looked at while nothing happens at all. */
+#define FETCH_WAIT_MS      500
+
+/* The same, when the request names nothing to wait on (http_wants() says
+*  0): a short sleep and another step, as this loop did before there was a
+*  poll(). Short enough that a page is not slowed by it noticeably --
+*  every step that DID move something is followed by the next at once --
+*  and long enough that it costs no processor. */
 #define FETCH_POLL_MS      10
 
 /* What the server is told this is. Some servers answer 403 to a request with
 *  no User-Agent at all, and Wikipedia asks for one that names the client. */
 #define FETCH_AGENT        "TomatOS-fetch/2.0"
 
-/* How much filtered output is staged before it is handed to the kernel. One
-*  sys_write() per 512 characters instead of one sys_putch() per character --
+/* stdout's buffer. Everything on the screen -- the page, the headers and
+*  every message -- goes through stdio, so it all keeps the order it was
+*  written in, and stdout is fully buffered rather than flushed at every
+*  line end: one write() per buffer instead of one per line of a page, as
 *  the trap, the argument check and the console lock are per call, not per
-*  byte. Well under the 1023 characters sys_write() accepts, so a full buffer
-*  is never refused. Copied from cat, for the same reason cat has it. */
-#define FETCH_OUT          512
+*  byte. The buffer is emptied whenever the loop is about to wait (see
+*  run_request()), so nothing that has arrived sits in it while nothing
+*  else happens. */
+#define FETCH_OUT          4096
 
-/* How much body is staged before it is handed to sys_fwrite(). The kernel
-*  moves at most SYS_READ_MAX (4096) bytes per call and the filesystem writes
-*  whole clusters, so a smaller buffer would only mean more traps for the same
-*  bytes; a larger one would be chopped up by the kernel anyway. A short
-*  return is handled by the loop in file_flush() regardless of the size, so
-*  this is a throughput knob and nothing more. */
+/* How much body is staged before it is handed to write(). The filesystem
+*  writes whole clusters, so a smaller buffer would only mean more traps for
+*  the same bytes. A short return is handled by the loop in file_flush()
+*  regardless of the size, so this is a throughput knob and nothing more. */
 #define FETCH_FILE         4096
 
 /* The one status code whose body is the thing that was asked for. See the
@@ -229,10 +278,8 @@ static http_request req;
 static http_url next_url;               /* where the current reply redirects */
 static char target[HTTP_URL_MAX];       /* the URL, as text, for messages    */
 
-static char out_buf[FETCH_OUT + 1];      /* +1 for the NUL sys_write() wants */
+static char out_buf[FETCH_OUT];          /* stdout's buffer                  */
 static char file_buf[FETCH_FILE];        /* body on its way to the disk      */
-
-static int out_held;                     /* characters staged in out_buf     */
 
 static int show_headers;                 /* -i was given                     */
 static int insecure;                     /* -k was given                     */
@@ -248,14 +295,16 @@ static int following;                    /* this reply is a redirect we take */
 *
 *    to_file      where a body byte goes right now. Decided once, when the
 *                 headers are over and the status code is finally known.
-*    file_made    the file exists on the disk because this program created it.
-*                 What separates "nothing was written" from "something was".
+*    file_made    the file exists on the disk because this program created it
+*                 (and out_fd is open on it while the body arrives). What
+*                 separates "nothing was written" from "something was".
 *    file_stop    writing has stopped and the reason has already been printed.
 *                 The main loop watches this and gives up the transfer.
 */
 static const char *out_path;             /* -o FILE, or 0                    */
+static int out_fd = -1;                  /* the file, while it is written    */
 static int to_file;                      /* body bytes go to the file        */
-static int file_made;                    /* sys_fcreate() succeeded          */
+static int file_made;                    /* open() created it                */
 static int file_stop;                    /* writing failed, message printed  */
 static int file_refused;                 /* -o given, nothing may be saved   */
 static unsigned long file_written;       /* body bytes actually on the disk  */
@@ -264,35 +313,34 @@ static int file_held;                    /* body bytes staged in file_buf    */
 static unsigned long hidden;             /* body bytes not shown as themselves */
 static int at_margin = 1;                /* is the cursor at the left edge?  */
 
+/* The keyboard, watched while the requests run if standard input is a
+*  terminal. See "The keyboard is a terminal now" at the top. */
+static int keys_watched;                 /* the terminal is in our mode      */
+static struct termios keys_saved;        /* ... and this was its own         */
+
 
 /* ------------------------------------------------------------------ */
 /* The output side                                                     */
 /* ------------------------------------------------------------------ */
 
+/* Everything staged, onto the screen now. */
 static void out_flush(void)
 {
-	if(out_held == 0) return;
-
-	out_buf[out_held] = '\0';
-	sys_write(out_buf);
-	out_held = 0;
+	fflush(stdout);
 }
 
-/* One character into the staging buffer. Never called with a NUL:
-*  sys_write() takes a NUL terminated string, so a zero byte in the middle of
-*  the buffer would end the write early and swallow everything after it --
-*  which is exactly why 0x00 is one of the bytes the filter replaces. */
+/* One character for the screen. stdout is the staging buffer -- see
+*  FETCH_OUT -- so the filtered page, the headers and this program's own
+*  messages share one stream and can never overtake each other. */
 static void out_putc(char c)
 {
-	out_buf[out_held++] = c;
-	if(out_held == FETCH_OUT) out_flush();
+	putchar((unsigned char)c);
 }
 
-/* A string this program wrote itself, staged rather than printed, so that it
-*  keeps its place in the stream of filtered bytes around it. */
+/* A string this program wrote itself, among the filtered bytes around it. */
 static void out_text(const char *s)
 {
-	while(*s != '\0') out_putc(*s++);
+	fputs(s, stdout);
 }
 
 /* One byte that came off the network. cat's filter exactly, and "count"
@@ -399,7 +447,7 @@ static void say(const char *text)
 }
 
 /* Every message about the file goes through the same explain() the network
-*  errors use, so that "fetch: OUT.TXT: ..." reads the same whether the disk
+*  errors use, so that "fetch: out.txt: ..." reads the same whether the disk
 *  or the wire produced it. It is defined further down with the rest of the
 *  reporting, hence the declaration here. */
 static void explain(const char *what, int rc);
@@ -420,26 +468,26 @@ static void break_line(void)
 
 /* Hands everything staged in file_buf to the filesystem.
 *
-*  sys_fwrite() returns how many bytes it TOOK, and a count short of what was
+*  write() returns how many bytes it TOOK, and a count short of what was
 *  offered is not an error -- it is the volume running out underneath the
-*  write. So the loop asks again for the remainder, and only a return of ZERO
-*  is "it will not take any more". That distinction is the whole of this
-*  function: treating a short count as a failure would abandon a page that was
-*  still being written perfectly well, and treating it as success would report
-*  bytes as saved that are not on the disk.
+*  write. So the loop asks again for the remainder, and only ENOSPC, the
+*  answer that not one more byte fits, is "it will not take any more". That
+*  distinction is the whole of this function: treating a short count as a
+*  failure would abandon a page that was still being written perfectly
+*  well, and treating it as success would report bytes as saved that are
+*  not on the disk.
 *
-*  file_written is the offset of the next byte AND the count of what has
-*  reached the disk, because sys_fwrite() has no file position of its own --
-*  every call says where to write. One variable, no way for the two numbers to
-*  drift apart.
+*  file_written counts what has reached the disk. The descriptor keeps the
+*  file position, which is the same number.
 *
 *  Returns 0 when everything staged was written, -1 when it was not; in the
 *  second case the reason has already been printed and file_stop is set, so no
 *  caller has to report it a second time. */
 static int file_flush(void)
 {
+	ssize_t n;
 	int done;
-	int n;
+	int err;
 
 	if(file_stop || file_held == 0) return file_stop ? -1 : 0;
 
@@ -447,20 +495,12 @@ static int file_flush(void)
 
 	while(done < file_held)
 	{
-		n = sys_fwrite(out_path, file_written,
-		               (unsigned long)(file_held - done), file_buf + done);
+		n = write(out_fd, file_buf + done, (size_t)(file_held - done));
+		err = (n < 0) ? errno : 0;
 
-		if(n < 0)
-		{
-			break_line();
-			printf("fetch: writing to %s failed after %lu bytes:\n",
-			       out_path, file_written);
-			explain(out_path, n);
-			file_stop = 1;
-			return -1;
-		}
+		if(n < 0 && err == EINTR) continue;
 
-		if(n == 0)
+		if(n == 0 || (n < 0 && err == ENOSPC))
 		{
 			/* No progress on a non-empty request: the volume is full. Said
 			*  with the number, because "the disk is full" and "the disk is
@@ -478,25 +518,58 @@ static int file_flush(void)
 			return -1;
 		}
 
+		if(n < 0)
+		{
+			break_line();
+			printf("fetch: writing to %s failed after %lu bytes:\n",
+			       out_path, file_written);
+			explain(out_path, -err);
+			file_stop = 1;
+			return -1;
+		}
+
 		/* A write claiming to have taken more than it was offered is the one
 		*  number here that crossed the privilege boundary. It cannot happen,
-		*  and it is checked anyway: believing it would run file_written past
-		*  the end of the file and silently zero-fill the gap. */
+		*  and it is checked anyway: believing it would count bytes as saved
+		*  that were never handed over. */
 		if(n > file_held - done)
 		{
 			break_line();
 			printf("fetch: the kernel wrote %d bytes of a %d byte request.\n",
-			       n, file_held - done);
+			       (int)n, file_held - done);
 			file_stop = 1;
 			return -1;
 		}
 
 		file_written += (unsigned long)n;
-		done += n;
+		done += (int)n;
 	}
 
 	file_held = 0;
 	return 0;
+}
+
+/* Closes the file once the body is over or given up. A close is where a
+*  filesystem may report a write it could not finish after all, so its
+*  answer is looked at like every write's. Returns 0, or -1 with the reason
+*  printed and file_stop set. */
+static int file_close(void)
+{
+	int fd = out_fd;
+	int err;
+
+	if(fd < 0) return 0;
+	out_fd = -1;
+
+	if(close(fd) == 0) return 0;
+
+	err = errno;
+	break_line();
+	printf("fetch: %s could not be closed after %lu bytes:\n",
+	       out_path, file_written);
+	explain(out_path, -err);
+	file_stop = 1;
+	return -1;
 }
 
 /* One body byte on its way to the disk. No filter: see the note at the top on
@@ -510,25 +583,26 @@ static void file_putc(unsigned char c)
 /* Creates the file, at the moment the first body byte is due rather than at
 *  startup -- so a fetch that never got a body leaves nothing behind.
 *
-*  sys_fcreate() refusing an existing file is the guard that actually matters.
-*  main() checks with sys_stat() first, which is the check that produces a good
+*  O_EXCL refusing a name that is taken is the guard that actually matters.
+*  main() checks with stat() first, which is the check that produces a good
 *  message without spending a connection, but that answer is a moment old by
 *  the time the body arrives; this one is the filesystem's own and cannot be
 *  raced. Returns 1 when the body may be written. */
 static int file_begin(void)
 {
-	int rc;
+	int err;
 
-	rc = sys_fcreate(out_path);
-	if(rc == 0)
+	out_fd = open(out_path, O_WRONLY | O_CREAT | O_EXCL, 0666);
+	if(out_fd >= 0)
 	{
 		file_made = 1;
 		return 1;
 	}
 
+	err = errno;
 	break_line();
 	printf("fetch: %s could not be created:\n", out_path);
-	explain(out_path, rc);
+	explain(out_path, -err);
 	return 0;
 }
 
@@ -720,23 +794,40 @@ static void usage(void)
 	printf("        Redirects are followed, up to %d. A key stops it.\n",
 	       FETCH_HOPS);
 	printf("          fetch https://example.com/\n");
-	printf("          fetch -o /P.TXT 10.0.2.2 /page.txt 8080\n");
+	printf("          fetch -o /page.txt 10.0.2.2 /page.txt 8080\n");
 }
 
-/* Turns a negative system call return into a sentence. "what" names the step
-*  that failed, so that every message reads the same however far the exchange
-*  had got.
+/* Turns a failure into a sentence: -errno from a socket or file call, or
+*  one of the libraries' own codes. "what" names the step that failed, so
+*  that every message reads the same however far the exchange had got.
 *
-*  SYS_ENETDOWN gets the most words because it is nearly always the same
+*  ENETDOWN gets the most words because it is nearly always the same
 *  situation: the machine has no lease. One is asked for at boot and again in
 *  the background, so by the time this program runs it is either there or
 *  the network did not answer -- and "network is down" would send the reader
-*  looking at the card rather than at the network. */
+*  looking at the card rather than at the network.
+*
+*  A number nothing here has words for is said with strerror(), the C
+*  library's sentence for it, rather than as a bare number. */
 static void explain(const char *what, int rc)
 {
-	switch(rc)
+	const char *why;
+	char text[256];
+	struct stat st;
+
+	/* The library's own errors -- TLS and HTTP -- come with a sentence of
+	*  their own. */
+	why = http_strerror(rc);
+	if(why != 0)
 	{
-		case SYS_ENETDOWN:
+		snprintf(text, sizeof(text), "%s: %s.", what, why);
+		say(text);
+		return;
+	}
+
+	switch(-rc)
+	{
+		case ENETDOWN:
 			printf("fetch: %s: the network stack has nothing to work with.\n",
 			       what);
 			printf("       Either no card was found, or no address has been\n");
@@ -744,59 +835,66 @@ static void explain(const char *what, int rc)
 			printf("       \"ifconfig\" shows what the machine currently has.\n");
 			break;
 
-		case SYS_ENOENT:
+		case ENOENT:
 			printf("fetch: %s: there is no such name.\n", what);
 			break;
 
-		case SYS_ETIMEDOUT:
+		case ETIMEDOUT:
 			printf("fetch: %s: nothing answered in the time allowed.\n", what);
 			break;
 
-		case SYS_ECONNRESET:
+		/* A refusal -- a reset answering the SYN -- and a reset later on
+		*  read the same to the person at the keyboard: the other side does
+		*  not want this conversation. */
+		case ECONNREFUSED:
+		case ECONNRESET:
 			printf("fetch: %s: the peer refused or reset the connection.\n",
 			       what);
 			break;
 
-		case SYS_EINVAL:
+		case EPIPE:
+			printf("fetch: %s: the connection was already closed.\n", what);
+			break;
+
+		case EINVAL:
 			printf("fetch: %s: the kernel rejected the request as nonsense.\n",
 			       what);
 			break;
 
-		case SYS_EFAULT:
+		case EFAULT:
 			printf("fetch: %s: the kernel would not read that argument --\n",
 			       what);
 			printf("       it is longer than the interface accepts.\n");
 			break;
 
-		case SYS_ENOMEM:
+		/* connect() says ENOBUFS when every TCP connection the kernel can
+		*  hold is in use. */
+		case ENOMEM:
+		case ENOBUFS:
 			printf("fetch: %s: the kernel has no room for another connection.\n",
 			       what);
 			break;
 
-		case SYS_EIO:
-			/* Both sides of this program can produce it now: the card
-			*  refusing a packet and the disk refusing a sector. "what" is the
-			*  step or the file name, which is what tells the two apart. */
+		case EIO:
+			/* Both sides of this program can produce it: the card refusing
+			*  a packet and the disk refusing a sector. "what" is the step or
+			*  the file name, which is what tells the two apart. */
 			printf("fetch: %s: the hardware refused.\n", what);
 			break;
 
-		/* --- the three that only -o can reach ---------------------------- */
+		/* --- the ones that only -o can reach ----------------------------- */
 
-		case SYS_EEXIST:
-		{
-			/* sys_fcreate() answers EEXIST for a DIRECTORY of that name as
-			*  well: the name is taken, by something that is not a file. The
-			*  difference matters because the advice differs -- "rm /DOCS" is
-			*  advice rm would refuse to take. A FAT subdirectory always
-			*  carries its own "." and ".." entries, so entry zero of a real
-			*  directory always exists, which is what tells the two apart. */
-			sys_dirent ent;
-
-			if(sys_readdir(what, 0, &ent) == 0)
+		case EEXIST:
+		case EISDIR:
+			/* O_EXCL answers EEXIST for a DIRECTORY of that name as well:
+			*  the name is taken, by something that is not a file. The
+			*  difference matters because the advice differs -- "rm /docs"
+			*  is advice rm would refuse to take. */
+			if(stat(what, &st) == 0 && S_ISDIR(st.st_mode))
 			{
 				printf("fetch: %s is a directory, not a file.\n", what);
 				printf("       -o writes a page to a file; give it a name that\n");
-				printf("       is free, such as %s/PAGE.TXT.\n", what);
+				printf("       is free, such as %s/page.txt.\n", what);
 				break;
 			}
 
@@ -805,45 +903,46 @@ static void explain(const char *what, int rc)
 			printf("       happens to send -- \"rm %s\" first, or pick\n", what);
 			printf("       another name.\n");
 			break;
-		}
 
-		case SYS_ENOSPC:
+		case ENOTDIR:
+			printf("fetch: %s: a part of that path is a file, not a\n", what);
+			printf("       directory.\n");
+			break;
+
+		case ENAMETOOLONG:
+			printf("fetch: %s: the name is longer than the filesystem allows.\n",
+			       what);
+			break;
+
+		case ENOSPC:
 			printf("fetch: %s: the volume is full.\n", what);
 			printf("       \"df\" shows how much room is left.\n");
 			break;
 
-		case SYS_EROFS:
+		case EROFS:
+		case ENODEV:
 			printf("fetch: %s: nothing is mounted that can be written to.\n",
 			       what);
 			printf("       Booting without a disk is a normal case here --\n");
 			printf("       \"df\" shows what the drivers did find.\n");
 			break;
 
-		case SYS_ENOSYS:
-			/* The case user/include/syscall.h warns about at the top: this program
-			*  is a file on a disk and the kernel booting it may be older
-			*  than the call numbers compiled into it. Worth naming, because
-			*  everything else about the machine looks perfectly healthy. */
+		case ENOSYS:
+			/* This program is a file on a disk, and the kernel booting it
+			*  may be older than the calls the C library makes. Worth naming,
+			*  because everything else about the machine looks perfectly
+			*  healthy. */
 			printf("fetch: %s: this kernel has no such system call.\n", what);
 			printf("       The program on disk is newer than the kernel that\n");
 			printf("       is running it -- rebuild and copy both.\n");
 			break;
 
 		default:
-		{
-			/* The library's own errors -- TLS and HTTP -- come with a
-			*  sentence of their own. */
-			char text[256];
-			const char *why = http_strerror(rc);
-
-			if(why != 0)
-			{
-				snprintf(text, sizeof(text), "%s: %s.", what, why);
-				say(text);
-			}
-			else printf("fetch: %s: failed with error %d.\n", what, rc);
+			if(rc < 0)
+				printf("fetch: %s: %s.\n", what, strerror(-rc));
+			else
+				printf("fetch: %s: failed with error %d.\n", what, rc);
 			break;
-		}
 	}
 }
 
@@ -1002,19 +1101,24 @@ static void report_file(int failed)
 	printf("fetch: %lu bytes saved to %s.\n", file_written, out_path);
 }
 
-/* -o, before a single packet is sent. Both checks could be left to
-*  sys_fcreate() when the body starts, and both are made here instead for the
-*  same reason: a name that cannot be written to is worth discovering before a
+/* -o, before a single packet is sent. Every check here could be left to
+*  open() when the body starts, and each is made here instead for the same
+*  reason: a name that cannot be written to is worth discovering before a
 *  connection, a request and a page have been spent on finding it out.
 *
 *  Returns 1 when the fetch may go ahead. */
 static int prepare_output(void)
 {
-	sys_fsinfo info;
-	sys_dirent ent;
-	unsigned long size;
+	char dir[PATH_MAX];
+	struct statvfs vfs;
+	struct stat st;
+	const char *slash;
+	size_t len;
+	int err;
 
-	if(sys_statfs(&info) != 0)
+	/* There is one volume, and without it there is nothing to write to:
+	*  statvfs() of the root fails. */
+	if(statvfs("/", &vfs) != 0)
 	{
 		printf("fetch: -o %s: no filesystem is mounted, so there is nowhere\n",
 		       out_path);
@@ -1024,32 +1128,53 @@ static int prepare_output(void)
 		return 0;
 	}
 
-	/* A DIRECTORY of that name, which sys_stat() below cannot see: it answers
-	*  ENOENT for a directory exactly as it does for a name that is not there.
-	*  sys_fcreate() would catch it later -- it answers EEXIST, because the
-	*  name is taken by something -- but "later" is after a connection, a
-	*  request and however much of a page arrived before the blank line. A FAT
-	*  subdirectory always carries its own "." and ".." entries, so entry zero
-	*  of a real directory always exists, which makes this the one call that
-	*  can answer the question now. */
-	if(sys_readdir(out_path, 0, &ent) == 0)
+	/* The name is taken: by a directory, which a page cannot replace, or
+	*  by a file, which this program will not. */
+	if(stat(out_path, &st) == 0)
 	{
-		printf("fetch: %s is a directory, not a file.\n", out_path);
-		printf("       -o writes a page to a file; give it a name that is\n");
-		printf("       free, such as %s/PAGE.TXT.\n", out_path);
-		return 0;
-	}
+		if(S_ISDIR(st.st_mode))
+		{
+			printf("fetch: %s is a directory, not a file.\n", out_path);
+			printf("       -o writes a page to a file; give it a name that is\n");
+			printf("       free, such as %s/page.txt.\n", out_path);
+			return 0;
+		}
 
-	/* sys_stat() succeeds for a file and only for a file, so with the
-	*  directory already ruled out this is exactly the "it is already there"
-	*  test. */
-	if(sys_stat(out_path, &size) == 0)
-	{
-		printf("fetch: %s is already there (%lu bytes).\n", out_path, size);
+		printf("fetch: %s is already there (%lu bytes).\n", out_path,
+		       (unsigned long)st.st_size);
 		printf("       fetch will not overwrite a file that exists with\n");
 		printf("       whatever a server happens to send -- what arrives over\n");
 		printf("       a network is not known until it has arrived. Remove it\n");
 		printf("       with \"rm %s\", or give -o another name.\n", out_path);
+		return 0;
+	}
+
+	/* Anything but "not there" -- a path through a file, a name too long --
+	*  is a name no file can be made under. */
+	err = errno;
+	if(err != ENOENT)
+	{
+		explain(out_path, -err);
+		return 0;
+	}
+
+	/* Not there, as it should be -- but neither is the file's directory,
+	*  perhaps, and fetch makes files, not directories. "page.txt" goes into
+	*  the working directory, which exists; "/docs/page.txt" needs /docs. */
+	slash = strrchr(out_path, '/');
+	if(slash == 0) return 1;
+
+	len = (size_t)(slash - out_path);
+	if(len == 0) len = 1;                       /* "/page.txt": the root */
+	if(len >= sizeof(dir)) len = sizeof(dir) - 1;
+	memcpy(dir, out_path, len);
+	dir[len] = '\0';
+
+	if(stat(dir, &st) != 0 || !S_ISDIR(st.st_mode))
+	{
+		printf("fetch: -o %s: there is no directory %s to put it in.\n",
+		       out_path, dir);
+		printf("       fetch writes files, it does not make directories.\n");
 		return 0;
 	}
 
@@ -1062,40 +1187,40 @@ static int prepare_output(void)
 /* Running one request                                                 */
 /* ------------------------------------------------------------------ */
 
-/* Milliseconds since a mark. sys_uptime() is an int of milliseconds since
-*  boot and wraps after about 24.8 days; a negative difference means the wrap
-*  happened during the fetch, and reporting 0 ms for it is a better answer
-*  than reporting three weeks. */
-static int since(int mark)
+/* Milliseconds on the clock that never steps, for "how long did it take".
+*  64 bits of milliseconds do not wrap in the lifetime of anything. */
+static long long now_ms(void)
 {
-	int now;
+	struct timespec ts;
 
-	now = sys_uptime();
-	if(now < mark) return 0;
-	return now - mark;
+	if(clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+	return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-/* Host order in, dotted quad out -- the byte order the kernel uses
-*  everywhere outside a packed header (see the README's network chapter). */
-static void print_ip(unsigned long ip)
+/* Milliseconds since a mark, as the int the messages print. */
+static int since(long long mark)
 {
-	printf("%lu.%lu.%lu.%lu",
-	       (ip >> 24) & 0xFF, (ip >> 16) & 0xFF,
-	       (ip >> 8) & 0xFF, ip & 0xFF);
+	long long d = now_ms() - mark;
+
+	if(d < 0) return 0;
+	if(d > INT_MAX) return INT_MAX;
+	return (int)d;
 }
 
 /* A phase has just ended; say what it achieved. */
-static void phase_done(int phase, int started)
+static void phase_done(int phase, long long started)
 {
 	char text[HTTP_HOST_MAX + 192];
+	char addr[INET_ADDRSTRLEN];
 	char tls[96];
 
 	switch(phase)
 	{
 	case HTTP_RESOLVING:
-		printf("fetch: %s is ", req.url.host);
-		print_ip(req.ip);
-		printf(", connecting to port %d\n", req.url.port);
+		if(inet_ntop(AF_INET, &req.addr, addr, sizeof(addr)) == 0)
+			strcpy(addr, "?");
+		printf("fetch: %s is %s, connecting to port %d\n", req.url.host,
+		       addr, req.url.port);
 		break;
 
 	case HTTP_HANDSHAKE:
@@ -1120,13 +1245,75 @@ static void phase_done(int phase, int started)
 	}
 }
 
-/* Steps the request until it is over, sleeping when nothing moves and
-*  watching the keyboard throughout. Returns 0 when the reply is complete,
-*  1 when it is not -- and in that case why has been printed. */
-static int run_request(int started)
+/* The terminal back as it was. Called when the transfer is over, and from
+*  atexit() for a way out that does not pass there; twice is harmless. */
+static void keys_release(void)
 {
+	if(!keys_watched) return;
+
+	keys_watched = 0;
+	tcsetattr(STDIN_FILENO, TCSANOW, &keys_saved);
+}
+
+/* Makes a key press readable the moment it happens -- see "The keyboard is
+*  a terminal now" at the top. Non-canonical, so a key is not held back
+*  until Enter; no echo, so it does not land in the page; VMIN 1 and VTIME
+*  0, so a read takes what is there. ISIG is left as it was: Ctrl+C stays
+*  the shell's. Nothing happens when standard input is not a terminal. */
+static void keys_watch(void)
+{
+	static int registered;
+	struct termios t;
+
+	if(!isatty(STDIN_FILENO) || tcgetattr(STDIN_FILENO, &keys_saved) != 0)
+		return;
+
+	t = keys_saved;
+	t.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
+	t.c_cc[VMIN]  = 1;
+	t.c_cc[VTIME] = 0;
+
+	if(!registered)
+	{
+		atexit(keys_release);
+		registered = 1;
+	}
+
+	if(tcsetattr(STDIN_FILENO, TCSANOW, &t) == 0) keys_watched = 1;
+}
+
+/* Was a key pressed? Called when poll() said standard input has something.
+*  The key is taken, so that it does not reach the shell's prompt as the
+*  start of the next command; what it was does not matter. A terminal that
+*  reports an error or a hang-up is simply not watched any more. */
+static int key_pressed(short revents)
+{
+	unsigned char c;
+
+	if(revents & (POLLERR | POLLHUP | POLLNVAL))
+	{
+		keys_release();
+		return 0;
+	}
+	if(!(revents & POLLIN)) return 0;
+
+	(void)read(STDIN_FILENO, &c, 1);
+	return 1;
+}
+
+/* Steps the request until it is over, waiting in poll() when nothing moves
+*  and watching the keyboard throughout. Returns 0 when the reply is
+*  complete, 1 when it is not -- and in that case why has been printed. */
+static int run_request(long long started)
+{
+	struct pollfd fds[2];
+	int nfds;
+	int keys;
 	int phase;
 	int moved;
+	int want;
+	int sock;
+	int wait;
 
 	if(http_start(&req) != 0)
 	{
@@ -1134,12 +1321,53 @@ static int run_request(int started)
 		return 1;
 	}
 
+	moved = 1;
+
 	for(;;)
 	{
+		/* What to wait for: the request's socket, as the request says, and
+		*  the keyboard. After a step that moved something, nothing is
+		*  waited for -- poll() only looks -- and the next step comes at
+		*  once; after one that did not, the screen is brought up to date
+		*  first, since the wait may be long. */
+		nfds = 0;
+		keys = -1;
+
+		want = http_wants(&req, &sock);
+		if(want != 0)
+		{
+			fds[nfds].fd      = sock;
+			fds[nfds].events  = (short)want;
+			fds[nfds].revents = 0;
+			nfds++;
+		}
+
+		if(keys_watched)
+		{
+			keys = nfds++;
+			fds[keys].fd      = STDIN_FILENO;
+			fds[keys].events  = POLLIN;
+			fds[keys].revents = 0;
+		}
+
+		if(moved) wait = 0;
+		else
+		{
+			out_flush();
+			wait = (want != 0) ? FETCH_WAIT_MS : FETCH_POLL_MS;
+		}
+
+		if(nfds > 0 || wait > 0)
+		{
+			if(poll(fds, (nfds_t)nfds, wait) < 0 && errno != EINTR)
+				keys = -1;
+		}
+
 		/* A page has no length limit, this console has no pager, and a
 		*  server can go quiet at any point: the way out is a key, and it
-		*  works in every phase now that nothing blocks. */
-		if(sys_peekch() != 0)
+		*  works in every phase but the name lookup, the one step that
+		*  waits. A key pressed during that one is read here afterwards. */
+		if(keys >= 0 && key_pressed(fds[keys].revents))
 		{
 			http_stop(&req);
 			out_flush();
@@ -1184,8 +1412,6 @@ static int run_request(int started)
 			explain(phase_name(phase), req.error);
 			return 1;
 		}
-
-		if(!moved) sys_sleep(FETCH_POLL_MS);
 	}
 }
 
@@ -1207,12 +1433,22 @@ static int legacy_url(http_url *u, const char *host, const char *path,
 
 	if(port_text != 0)
 	{
-		if(!parse_int(port_text, &port) || port < 1 || port > FETCH_PORT_MAX)
+		char *end = 0;
+		long value = -1;
+
+		/* Digits and nothing else: strtol() alone would take " 80", "+80"
+		*  and "80x" as well. */
+		errno = 0;
+		if(*port_text >= '0' && *port_text <= '9')
+			value = strtol(port_text, &end, 10);
+
+		if(value < 1 || value > FETCH_PORT_MAX || *end != '\0' || errno != 0)
 		{
 			printf("fetch: \"%s\" is not a port number between 1 and %d.\n",
 			       port_text, FETCH_PORT_MAX);
 			return FETCH_USAGE;
 		}
+		port = (int)value;
 	}
 
 	if(strstr(host, "://") != 0 || strchr(host, '/') != 0)
@@ -1243,12 +1479,15 @@ static int legacy_url(http_url *u, const char *host, const char *path,
 
 int main(int argc, char **argv)
 {
-	int started;
+	long long started;
 	int elapsed;
 	int failed;
 	int rest;
 	int arg;
 	int rc;
+
+	/* Before anything is printed: see FETCH_OUT. */
+	setvbuf(stdout, out_buf, _IOFBF, sizeof(out_buf));
 
 	/* The options, and they come before the URL. The loop below is the
 	*  parser: it accepts them in any order, and anything it does not
@@ -1284,9 +1523,9 @@ int main(int argc, char **argv)
 			out_path = argv[arg + 1];
 
 			/* "fetch -o -i example.com" would otherwise create a file called
-			*  "-i" and then fetch the wrong thing. A file name beginning with
-			*  a dash cannot exist on a FAT volume anyway, so this rules out
-			*  nothing anybody could have meant. */
+			*  "-i" and then fetch the wrong thing. Long names allow a dash
+			*  in front now, but a mistyped command is far likelier than a
+			*  file that wants one -- and "./-name" still writes it. */
 			if(out_path[0] == '-')
 			{
 				printf("fetch: \"%s\" looks like an option, not a file name\n",
@@ -1355,7 +1594,10 @@ int main(int argc, char **argv)
 	/* Before the network, not after it: see prepare_output(). */
 	if(out_path != 0 && !prepare_output()) return FETCH_FAILED;
 
-	started = sys_uptime();
+	started = now_ms();
+
+	/* From here a key stops the transfer; see the top of this file. */
+	keys_watch();
 
 	/* One request per hop. A hop that is a redirect we follow ends with
 	*  "following" set and next_url filled in; anything else is the last. */
@@ -1366,7 +1608,7 @@ int main(int argc, char **argv)
 
 		/* "connected and sent in N ms" is about this hop's connection;
 		*  the trailer's time is the whole chain's. */
-		failed = run_request(sys_uptime());
+		failed = run_request(now_ms());
 		if(failed || !following) break;
 
 		hops++;
@@ -1384,12 +1626,17 @@ int main(int argc, char **argv)
 	*  meant to answer "how long did the page take", redirects included. */
 	elapsed = since(started);
 
+	/* The transfer is over, and with it the reason for the terminal's
+	*  mode: what follows is printed to a terminal as the shell left it. */
+	keys_release();
+
 	/* Whatever the last chunk left staged, on either side. The tail of a page
 	*  reaches the screen -- or the disk -- this way almost always, so both of
 	*  these are the normal path and not an exceptional one. The file is
 	*  flushed after the clock was read: what the last write costs is not
 	*  hidden, it simply is not reported as network time. */
 	if(to_file && file_flush() != 0) failed = 1;
+	if(file_close() != 0) failed = 1;
 
 	out_flush();
 	if(!at_margin) printf("\n");

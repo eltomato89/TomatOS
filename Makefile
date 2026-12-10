@@ -266,39 +266,14 @@ USER_LIB_OBJ := $(USER_OBJ_DIR)/lib/lib.o
 USER_LIBC_OBJS := $(USER_OBJ_DIR)/lib/malloc.o $(USER_OBJ_DIR)/lib/libc.o
 USER_LIBC_A    := $(USER_OBJ_DIR)/libc.a
 
-# BearSSL, the TLS library, vendored unmodified in third_party/bearssl --
-# TOMATOS.txt there says where it came from, why it was chosen, and what each
-# of the settings below is for. It becomes an archive for the same reason
-# libc.a is one: the library is large and a program links only the parts its
-# TLS configuration refers to.
-BEARSSL_DIR    := third_party/bearssl
-BEARSSL_SRCS   := $(sort $(wildcard $(BEARSSL_DIR)/src/*.c $(BEARSSL_DIR)/src/*/*.c))
-BEARSSL_OBJS   := $(patsubst $(BEARSSL_DIR)/src/%.c,$(USER_OBJ_DIR)/bearssl/%.o,$(BEARSSL_SRCS))
-BEARSSL_A      := $(USER_OBJ_DIR)/libbearssl.a
-
-# GCC's own header directory, for <x86intrin.h> and <cpuid.h> -- see
-# TOMATOS.txt. Asked lazily, like LIBGCC.
+# GCC's own header directory, for what only the compiler has: <stddef.h>,
+# <stdarg.h>, and the <x86intrin.h> and <cpuid.h> BearSSL includes. Asked
+# lazily, like LIBGCC.
 GCC_INC         = $(shell $(CC) -m32 -print-file-name=include)
 
-BEARSSL_CONFIG := -DBR_USE_URANDOM=0 -DBR_USE_WIN32_RAND=0 -DBR_RDRAND=0 \
-                  -DBR_USE_UNIX_TIME=0 -DBR_USE_WIN32_TIME=0 \
-                  -DBR_AES_X86NI=0 -DBR_SSE2=0 -DBR_POWER8=0 \
-                  -DBR_64=0 -DBR_INT128=0 -DBR_UMUL128=0
-
 # Libraries a program opts into, named per program (USER_LIBS_<name>). The
-# drawing library and the desktop's line are in mk/gfx.mk.
-
-# HTTP and TLS, for fetch now and a browser later: user/lib/http (URLs, the
-# request, the response parser), user/lib/tls (BearSSL driven without
-# waiting, and the generated root certificates), and BearSSL itself as an
-# archive, so only the parts the TLS profile names are linked. tls.c and
-# trust_anchors.c include BearSSL's header; nothing else needs its directory
-# on the include path.
-USER_HTTP_OBJ  := $(USER_OBJ_DIR)/lib/http/http.o
-USER_TLS_OBJS  := $(USER_OBJ_DIR)/lib/tls/tls.o $(USER_OBJ_DIR)/lib/tls/trust_anchors.o
-USER_LIBS_fetch := $(USER_HTTP_OBJ) $(USER_TLS_OBJS) $(BEARSSL_A)
-
-$(USER_TLS_OBJS): USER_CFLAGS += -I $(BEARSSL_DIR)/inc
+# drawing library and the desktop's line are in mk/gfx.mk; HTTP, TLS and
+# BearSSL, fetch's, in mk/net.mk.
 
 # Two files per program. $(BUILD_DIR)/debug/<name>.elf is what the linker
 # wrote, symbols and all, for gdb and objdump. $(BUILD_DIR)/<name>.elf is the
@@ -311,8 +286,7 @@ USER_ELFS       := $(patsubst %,$(BUILD_DIR)/%.elf,$(USER_ALL_PROGS))
 USER_DEBUG_ELFS := $(patsubst %,$(BUILD_DIR)/debug/%.elf,$(USER_ALL_PROGS))
 USER_OBJS  := $(foreach p,$(USER_ALL_PROGS),$(call user_objs,$(p)))
 USER_DEPS  := $(USER_OBJS:.o=.d) $(USER_LIB_OBJ:.o=.d) $(USER_MK_OBJS:.o=.d) \
-              $(USER_LIBC_OBJS:.o=.d) $(BEARSSL_OBJS:.o=.d) \
-              $(USER_HTTP_OBJ:.o=.d) $(USER_TLS_OBJS:.o=.d) \
+              $(USER_LIBC_OBJS:.o=.d) \
               $(NEWLIB_CRT0:.o=.d) $(LIBTOMATOS_OBJS:.o=.d)
 
 # Everything compiled against newlib's headers: the newlib programs' own
@@ -378,24 +352,6 @@ USER_CFLAGS := \
 	-O1 \
 	-fno-omit-frame-pointer \
 	-Wall
-
-# BearSSL's flags: the user programs' flags, with its own C dialect, -O2, its
-# configuration, and GCC's header directory behind ours. third_party/bearssl/
-# TOMATOS.txt has the reasons. No -Wall: the code is not ours to change, so a
-# warning in it is not ours to fix either.
-BEARSSL_CFLAGS = \
-	-m32 \
-	-std=gnu99 \
-	-msse2 -mfpmath=sse \
-	-fno-pic -fno-pie \
-	-ffreestanding -fno-builtin -nostdinc \
-	-I $(USER_INC_DIR) -isystem $(GCC_INC) \
-	-I $(BEARSSL_DIR)/inc -I $(BEARSSL_DIR)/src \
-	-fno-strict-aliasing \
-	-fno-stack-protector \
-	-fno-asynchronous-unwind-tables \
-	-O2 \
-	$(BEARSSL_CONFIG)
 
 # --no-warn-rwx-segments: user.ld puts text, rodata and bss into a single
 # read-write-execute PT_LOAD, which newer ld warns about by default. The
@@ -1118,16 +1074,6 @@ $(USER_LIBC_A): $(USER_LIBC_OBJS)
 	@echo "  AR/U    $@"
 	@rm -f $@
 	$(AR) rcs $@ $^
-
-$(USER_OBJ_DIR)/bearssl/%.o: $(BEARSSL_DIR)/src/%.c
-	@mkdir -p $(dir $@)
-	@echo "  CC/TLS  $<"
-	@$(CC) $(BEARSSL_CFLAGS) $(DEPFLAGS) -c $< -o $@
-
-$(BEARSSL_A): $(BEARSSL_OBJS)
-	@echo "  AR/U    $@"
-	@rm -f $@
-	@$(AR) rcs $@ $^
 
 # The bare-name alias QEMU loads (see the Multiboot module block at the top).
 # Relative symlink, so moving $(BUILD_DIR) does not break it.

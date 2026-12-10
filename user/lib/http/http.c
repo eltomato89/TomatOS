@@ -54,17 +54,36 @@
 *  One request, stepped
 *  ------------------------------------------------------------------------
 *  http_step() does what the current phase allows and returns: look the
-*  name up (SYS_EAGAIN until the kernel has the answer), open the
-*  connection (sys_netstate() until it is OPEN or CLOSED), the TLS
-*  handshake, the request, the response. Nothing here sleeps -- the caller
-*  does, between steps that made no progress, and checks the keyboard
-*  while it is at it. A request that makes no progress for HTTP_IDLE_MS is
-*  given up, so a server that accepts and then says nothing cannot hold a
-*  program forever.
+*  name up, open the connection, the TLS handshake, the request, the
+*  response. The socket is non-blocking from the moment it exists, so
+*  connect() answers EINPROGRESS and the connection's outcome is read later
+*  -- poll() says POLLOUT once there is one, and SO_ERROR says whether it
+*  is a connection or a refusal -- and send() and recv() answer EAGAIN
+*  instead of waiting. Nothing here sleeps: the caller does, in poll() on
+*  what http_wants() names, and watches the keyboard while it is at it. A
+*  request that makes no progress for HTTP_IDLE_MS is given up, so a server
+*  that accepts and then says nothing cannot hold a program forever.
+*
+*  The exception is the name lookup. getaddrinfo() waits for its answer --
+*  there is no POSIX way to ask for a name without waiting, and the kernel's
+*  resolver call waits too -- so a step in HTTP_RESOLVING can take as long
+*  as the resolver's own schedule, about ten seconds when nothing answers.
+*  An address in dotted form is taken as it is and never waits.
 */
-#include "lib.h"
-#include "ctype.h"
-#include "syscall.h"
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <errno.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
 #include <tomatos/http.h>
 
 #define HTTP_AGENT          "TomatOS"
@@ -739,44 +758,21 @@ int http_parser_end(http_parser *p)
 /* One request                                                         */
 /* ------------------------------------------------------------------ */
 
-/* "10.0.2.2" -> 0x0A000202, 1 on success. Strict: four parts of one to
-*  three digits, none above 255, nothing around them. An address is not
-*  sent to the resolver -- that is what makes "fetch 10.0.2.2" work on a
-*  machine with an address but no DNS server. */
-static int parse_ipv4(const char *s, unsigned long *out)
+/* Milliseconds since some moment before this program started, for the
+*  idle timeout. CLOCK_MONOTONIC is the clock that never steps, and in 64
+*  bits it never wraps either. */
+static long long now_ms(void)
 {
-	unsigned long ip = 0;
-	int part;
-	int digits;
-	int value;
+	struct timespec ts;
 
-	for(part = 0; part < 4; part++)
-	{
-		if(part != 0)
-		{
-			if(*s != '.') return 0;
-			s++;
-		}
+	if(clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+	return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 
-		value = 0;
-		digits = 0;
-
-		while(*s >= '0' && *s <= '9')
-		{
-			value = value * 10 + (*s - '0');
-			digits++;
-			if(value > 255 || digits > 3) return 0;
-			s++;
-		}
-
-		if(digits == 0) return 0;
-		ip = (ip << 8) | (unsigned long)value;
-	}
-
-	if(*s != '\0') return 0;
-
-	*out = ip;
-	return 1;
+/* A send() or recv() result as this library counts: bytes, or -errno. */
+static int io_result(ssize_t n)
+{
+	return n < 0 ? -errno : (int)n;
 }
 
 /* Gives the connection back, whichever kind it is. */
@@ -784,13 +780,13 @@ static void release(http_request *r)
 {
 	if(r->tls != 0)
 	{
-		tls_close(r->tls);          /* closes the TCP handle too */
+		tls_close(r->tls);          /* closes the socket too */
 		r->tls = 0;
 		r->sock = -1;
 	}
 	else if(r->sock >= 0)
 	{
-		sys_close(r->sock);
+		close(r->sock);
 		r->sock = -1;
 	}
 }
@@ -817,11 +813,11 @@ int http_start(http_request *r)
 
 	r->phase    = HTTP_RESOLVING;
 	r->error    = 0;
-	r->ip       = 0;
 	r->sent     = 0;
 	r->received = 0;
 	r->tls      = 0;
 	r->sock     = -1;
+	memset(&r->addr, 0, sizeof(r->addr));
 
 	http_parser_init(&r->parser, r->sink, r->user);
 
@@ -849,44 +845,95 @@ int http_start(http_request *r)
 	}
 
 	r->request_len = len;
-
-	sys_netopt(SYS_NETOPT_NOWAIT, 1);
-	r->last_progress = sys_uptime();
+	r->last_progress = now_ms();
 	return 0;
 }
 
+/* getaddrinfo()'s answer in this library's terms. The two outcomes a
+*  person can act on get sentences of their own: the name does not exist,
+*  or nobody could be asked -- no DNS server answered, or the machine has no
+*  address yet, which getaddrinfo() reports alike as EAI_AGAIN. */
+static int lookup_error(int rc)
+{
+	switch(rc)
+	{
+	case EAI_NONAME: return HTTP_E_NONAME;
+	case EAI_MEMORY: return -ENOMEM;
+	case EAI_SYSTEM: return errno != 0 ? -errno : HTTP_E_LOOKUP;
+	default:         return HTTP_E_LOOKUP;
+	}
+}
+
+/* The address, then a non-blocking socket and the connect() that puts the
+*  SYN on the wire. A dotted quad is not sent to the resolver -- that is
+*  what makes "fetch 10.0.2.2" work on a machine with an address but no DNS
+*  server -- and inet_pton() is strict about what one is: four decimal
+*  numbers, nothing around them. */
 static int step_resolve(http_request *r)
 {
+	struct addrinfo hints;
+	struct addrinfo *found;
+	struct sockaddr_in to;
 	int rc;
 
-	if(!parse_ipv4(r->url.host, &r->ip))
+	if(inet_pton(AF_INET, r->url.host, &r->addr) != 1)
 	{
-		rc = sys_resolve(r->url.host, &r->ip);
-		if(rc == SYS_EAGAIN) return 0;
-		if(rc != 0) return fail(r, rc);
+		memset(&hints, 0, sizeof(hints));
+		hints.ai_family   = AF_INET;
+		hints.ai_socktype = SOCK_STREAM;
+
+		rc = getaddrinfo(r->url.host, 0, &hints, &found);
+		if(rc != 0) return fail(r, lookup_error(rc));
+
+		r->addr = ((const struct sockaddr_in *)(const void *)
+		           found->ai_addr)->sin_addr;
+		freeaddrinfo(found);
 	}
 
-	rc = sys_connect(r->ip, r->url.port);
-	if(rc < 0) return fail(r, rc);
+	r->sock = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	if(r->sock < 0)
+	{
+		rc = -errno;
+		r->sock = -1;
+		return fail(r, rc);
+	}
 
-	r->sock  = rc;
+	memset(&to, 0, sizeof(to));
+	to.sin_family = AF_INET;
+	to.sin_port   = htons((uint16_t)r->url.port);
+	to.sin_addr   = r->addr;
+
+	if(connect(r->sock, (const struct sockaddr *)&to, sizeof(to)) != 0 &&
+	   errno != EINPROGRESS)
+		return fail(r, -errno);
+
 	r->phase = HTTP_CONNECTING;
 	return 1;
 }
 
+/* A non-blocking connect() is over when the socket is writable -- or has
+*  failed, which poll() reports as writable too -- and SO_ERROR tells the
+*  two apart: 0, or why it failed. ECONNREFUSED is a reset answering the
+*  SYN, ETIMEDOUT is nothing answering at all. */
 static int step_connect(http_request *r)
 {
-	sys_connstate st;
+	struct pollfd p;
+	socklen_t len;
 	int err;
 
-	if(sys_netstate(r->sock, &st) != 0) return fail(r, SYS_ECONNRESET);
+	p.fd      = r->sock;
+	p.events  = POLLOUT;
+	p.revents = 0;
 
-	if(st.state == SYS_NET_CONNECTING) return 0;
+	if(poll(&p, 1, 0) < 0) return fail(r, -errno);
+	if(p.revents == 0) return 0;
+	if(p.revents & POLLNVAL) return fail(r, -EBADF);
 
-	/* Refused (a reset answered the SYN) or given up (nothing answered at
-	*  all) -- the kernel's netstate tells the two apart. */
-	if(st.state == SYS_NET_CLOSED)
-		return fail(r, (st.flags & SYS_NET_RESET) ? SYS_ECONNRESET : SYS_ETIMEDOUT);
+	err = 0;
+	len = sizeof(err);
+	if(getsockopt(r->sock, SOL_SOCKET, SO_ERROR, &err, &len) != 0)
+		return fail(r, -errno);
+	if(err != 0) return fail(r, -err);
 
 	if(!r->url.https)
 	{
@@ -922,6 +969,9 @@ static int step_handshake(http_request *r)
 	return 1;
 }
 
+/* MSG_NOSIGNAL: a peer that has gone away is an EPIPE to report, not a
+*  signal to die of. TomatOS delivers no SIGPIPE anyway; the flag says what
+*  this code expects wherever it is compiled. */
 static int step_send(http_request *r)
 {
 	const char *from = r->request + r->sent;
@@ -929,11 +979,11 @@ static int step_send(http_request *r)
 	int n;
 
 	if(r->tls != 0) n = tls_write(r->tls, from, left);
-	else            n = sys_send(r->sock, from, left);
+	else            n = io_result(send(r->sock, from, left, MSG_NOSIGNAL));
 
-	if(n == SYS_EAGAIN || n == 0) return 0;
+	if(n == -EAGAIN || n == 0) return 0;
 	if(n < 0) return fail(r, n);
-	if((unsigned long)n > left) return fail(r, SYS_EINVAL);
+	if((unsigned long)n > left) return fail(r, -EINVAL);
 
 	r->sent += (unsigned long)n;
 	if(r->sent == (unsigned long)r->request_len) r->phase = HTTP_RECEIVING;
@@ -952,9 +1002,9 @@ static int step_receive(http_request *r)
 		n = tls_read(r->tls, r->buf, sizeof(r->buf));
 		if(n == TLS_AGAIN) return tls_moved(r, before);
 	}
-	else n = sys_recv(r->sock, r->buf, sizeof(r->buf));
+	else n = io_result(recv(r->sock, r->buf, sizeof(r->buf), 0));
 
-	if(n == SYS_EAGAIN) return 0;
+	if(n == -EAGAIN) return 0;
 	if(n < 0) return fail(r, n);
 
 	if(n == 0)
@@ -966,7 +1016,7 @@ static int step_receive(http_request *r)
 
 	/* The count came across the privilege boundary (or out of BearSSL);
 	*  believing one larger than the buffer would mean having read past it. */
-	if((unsigned long)n > sizeof(r->buf)) return fail(r, SYS_EINVAL);
+	if((unsigned long)n > sizeof(r->buf)) return fail(r, -EINVAL);
 
 	r->received += (unsigned long)n;
 
@@ -978,8 +1028,8 @@ static int step_receive(http_request *r)
 
 int http_step(http_request *r)
 {
+	long long now;
 	int moved;
-	int now;
 
 	switch(r->phase)
 	{
@@ -991,7 +1041,7 @@ int http_step(http_request *r)
 	default:              return 0;
 	}
 
-	now = sys_uptime();
+	now = now_ms();
 
 	if(moved)
 	{
@@ -999,12 +1049,31 @@ int http_step(http_request *r)
 		return 1;
 	}
 
-	/* sys_uptime() wraps after 24.8 days; a negative difference is the
-	*  wrap, not a request from the future, and simply restarts the wait. */
-	if(now - r->last_progress < 0) r->last_progress = now;
-	else if(now - r->last_progress > HTTP_IDLE_MS) return fail(r, HTTP_E_TIMEOUT);
+	if(now - r->last_progress > HTTP_IDLE_MS) return fail(r, HTTP_E_TIMEOUT);
 
 	return 0;
+}
+
+/* Under TLS the engine decides: during the handshake, and even while this
+*  side only reads, it may have records of its own to send first. */
+int http_wants(const http_request *r, int *fd)
+{
+	*fd = r->sock;
+
+	switch(r->phase)
+	{
+	case HTTP_CONNECTING:
+		return POLLOUT;
+	case HTTP_HANDSHAKE:
+		return tls_wants(r->tls);
+	case HTTP_SENDING:
+		return r->tls != 0 ? tls_wants(r->tls) : POLLOUT;
+	case HTTP_RECEIVING:
+		return r->tls != 0 ? tls_wants(r->tls) : POLLIN;
+	default:
+		*fd = -1;
+		return 0;
+	}
 }
 
 void http_stop(http_request *r)
@@ -1039,6 +1108,12 @@ const char *http_strerror(int err)
 	case HTTP_E_TIMEOUT:
 		return "nothing happened for 30 seconds, so the request was "
 		       "given up";
+	case HTTP_E_NONAME:
+		return "there is no such name";
+	case HTTP_E_LOOKUP:
+		return "the name could not be looked up -- no DNS server "
+		       "answered, or this machine has no address yet "
+		       "(\"ifconfig\" shows what it has)";
 	default:
 		return 0;
 	}

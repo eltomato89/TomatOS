@@ -34,29 +34,42 @@ at most (no TLS 1.3) and no certificate revocation checking.
 
 How it is built
 ---------------
-The Makefile compiles every src/*.c and src/*/*.c into
+mk/net.mk compiles every src/*.c and src/*/*.c into
 build/user/libbearssl.a, an archive, so a program carries only the parts its
-configuration refers to. The flags are the user programs' flags with these
+configuration refers to. The flags are those of the newlib programs
+(NEWLIB_USER_CFLAGS in mk/newlib.mk) -- the library is linked into them and
+must agree with them about the C library's headers -- with these
 differences:
 
   -std=gnu99 -O2      BearSSL's own expectation, and the handshake's public
                       key arithmetic is the one hot path TomatOS has.
-  -isystem <GCC's include directory>
-                      User programs build -nostdinc. BearSSL's x86 parts
-                      include <x86intrin.h> and <cpuid.h> -- headers that come
-                      with the compiler, not with a C library -- even when
-                      the code behind them is switched off. They are found in
-                      GCC's own directory; everything a C library would
-                      provide (<stddef.h>, <string.h>, ...) is still found in
-                      user/include first.
+  -fno-strict-aliasing
+                      As it was built before newlib, when it had the legacy
+                      programs' flags. Nothing is gained by letting the
+                      optimiser reason about the engines' pointers to their
+                      first member.
+  no -Wall            The code is not ours to change, so a warning in it is
+                      not ours to fix either.
+
+BearSSL's x86 parts include <x86intrin.h> and <cpuid.h> -- headers that come
+with the compiler, not with a C library -- even when the code behind them is
+switched off. The newlib flags have GCC's own include directory on the path
+already. Everything a C library provides (<string.h>, <stdint.h>, ...) comes
+from newlib, and since newlib is a hosted C library the compiler may inline
+memcpy() and friends.
 
   BR_USE_URANDOM=0 BR_USE_WIN32_RAND=0 BR_RDRAND=0
                       No system random source inside BearSSL: user/lib/tls
-                      seeds every engine from SYS_GETRANDOM, which is the
+                      seeds every engine from getentropy(), which is the
                       kernel's ChaCha20 generator (src/kernel/random.c).
+                      There is no /dev/urandom to open.
   BR_USE_UNIX_TIME=0 BR_USE_WIN32_TIME=0
-                      No time(): certificate validity is checked against
-                      SYS_TIME, set on the X.509 engine by user/lib/tls.
+                      BearSSL does not call time() itself: user/lib/tls
+                      does, checks that the clock has been set at all, and
+                      sets the result on the X.509 engine. BearSSL would
+                      take a clock that was never set, which starts at 1970,
+                      and call every certificate "not valid yet"; tls.c says
+                      "the clock is not set" instead.
   BR_AES_X86NI=0 BR_SSE2=0 BR_POWER8=0
                       The portable constant-time code paths only. AES-NI and
                       the SSE2 ChaCha20 would want CPU features checked at

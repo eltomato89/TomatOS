@@ -1,5 +1,5 @@
 /* TomatOS - TLS for programs
-*  Desc: A TLS 1.2 client connection on top of a TCP handle, without waiting.
+*  Desc: A TLS 1.2 client connection on top of a TCP socket, without waiting.
 *
 *  The library is user/lib/tls/tls.c, built on BearSSL (third_party/bearssl).
 *  A connection is opaque: everything BearSSL needs -- its engine, the
@@ -8,23 +8,28 @@
 *
 *  Nothing here waits. Every call does what can be done with the bytes that
 *  are already there, moves whatever the network will take, and comes back:
-*  TLS_AGAIN where a blocking library would have slept. The TCP handle must
-*  therefore be in the non-waiting mode -- sys_netopt(SYS_NETOPT_NOWAIT, 1) --
-*  and connected (sys_netstate() says SYS_NET_OPEN) before tls_open().
+*  TLS_AGAIN where a blocking library would have slept. The socket must
+*  therefore be non-blocking -- SOCK_NONBLOCK when it was made, or O_NONBLOCK
+*  set with fcntl() -- and connected before tls_open(): poll() said POLLOUT
+*  and getsockopt(SO_ERROR) said 0. In between two calls, tls_wants() says
+*  what to poll() the socket for.
 *
-*  Errors are negative numbers in three ranges: the SYS_E* codes when the
-*  socket failed underneath, TLS_ERROR(x) for BearSSL's error x (a refused
-*  certificate, a broken record, an alert from the server), and TLS_ENOMEM.
-*  tls_strerror() turns the TLS ones into a sentence.
+*  Errors are negative numbers in three ranges: -errno when the socket
+*  failed underneath (-ECONNRESET, -EPIPE ...), TLS_ERROR(x) for BearSSL's
+*  error x (a refused certificate, a broken record, an alert from the
+*  server), and TLS_ENOMEM. tls_strerror() turns the last two into a
+*  sentence. The ranges cannot meet: errno values stay far below 1000.
 */
 #ifndef TOMATOS_TLS_H
 #define TOMATOS_TLS_H
 
-#include "stddef.h"
+#include <errno.h>
+#include <stddef.h>
 
-/* "Not yet, ask again" -- the same number as SYS_EAGAIN, so a caller that
-*  handles both sockets and TLS needs one test. */
-#define TLS_AGAIN           (-15)
+/* "Not yet, ask again" -- the same number a non-blocking socket call's
+*  -errno would be, so a caller that handles both sockets and TLS needs one
+*  test. */
+#define TLS_AGAIN           (-EAGAIN)
 
 /* Errors of the TLS layer itself. TLS_ERROR(x) holds BearSSL's error x, which
 *  is below 1024 (a received alert is 256 + its number, a sent one 512 +). */
@@ -50,11 +55,11 @@ extern const br_x509_trust_anchor *const tls_trust_anchors;
 extern const size_t tls_trust_anchors_count;
 #endif
 
-/* Starts a client handshake on an open TCP handle. host is the name the
-*  certificate must be issued for, and is sent to the server (SNI) so it can
-*  pick the right one; it may not be empty unless TLS_INSECURE is set.
-*  Returns the connection, or 0 with *err set. The connection owns the
-*  handle from here on: tls_close() closes both. */
+/* Starts a client handshake on a connected, non-blocking socket. host is the
+*  name the certificate must be issued for, and is sent to the server (SNI)
+*  so it can pick the right one; it may not be empty unless TLS_INSECURE is
+*  set. Returns the connection, or 0 with *err set. The connection owns the
+*  socket from here on: tls_close() closes both. */
 tls_conn *tls_open(int sock, const char *host, unsigned flags, int *err);
 
 /* Moves the handshake along. 0 once it is complete and the certificate was
@@ -74,8 +79,15 @@ int tls_read(tls_conn *t, void *buf, unsigned long len);
 *  (also during the handshake), or a negative error. */
 int tls_write(tls_conn *t, const void *buf, unsigned long len);
 
-/* Says goodbye if it can do so without waiting, closes the TCP handle and
-*  frees everything. t may be 0. */
+/* What the connection is waiting for after a call answered TLS_AGAIN, as
+*  poll() events for its socket: POLLOUT while records are waiting to go out
+*  and the socket would take no more, POLLIN while the engine wants records
+*  from the server, both at once, or 0 when the socket has nothing more to
+*  give -- the next call then reports what that means. */
+int tls_wants(tls_conn *t);
+
+/* Says goodbye if it can do so without waiting, closes the socket and frees
+*  everything. t may be 0. */
 void tls_close(tls_conn *t);
 
 /* Bytes taken from the TCP stream so far, handshake and record headers

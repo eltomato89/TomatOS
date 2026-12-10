@@ -4,11 +4,12 @@
 *  BearSSL does no I/O of its own. Its engine is a state machine with four
 *  doors -- records to send, records wanted, application data to read, room
 *  for application data to write -- and the caller moves bytes through them.
-*  That is the property this file is built on: the doors are worked with the
-*  non-waiting network calls, so every function here returns as soon as
-*  neither the network nor the engine can move anything, and a program with
-*  an event loop (a browser, one day) can have a handshake in flight without
-*  being stuck inside it.
+*  That is the property this file is built on: the doors are worked with
+*  send() and recv() on a non-blocking socket, so every function here
+*  returns as soon as neither the network nor the engine can move anything,
+*  tls_wants() says which of the two the engine is waiting on, and a program
+*  with an event loop (a browser, one day) can have a handshake in flight
+*  without being stuck inside it.
 *
 *  ------------------------------------------------------------------------
 *  What is offered, and what is left out
@@ -45,9 +46,12 @@
 *  must be issued for the host name. Not checked: revocation. BearSSL has no
 *  OCSP or CRL support, and nothing here adds it.
 *
-*  The validity dates need the time. BearSSL wants UTC; SYS_TIME gives the
-*  local time and the offset the kernel applied, so this file takes it back
-*  out. A clock that is not set (no SYS_TIME_PLAUSIBLE) is not guessed at:
+*  The validity dates need the time, in UTC, and time() is exactly that:
+*  seconds since 1970, from the kernel's real-time clock. BearSSL could call
+*  time() itself (BR_USE_UNIX_TIME), but it would believe whatever came
+*  back, and a machine whose clock was never set starts at 1970 -- every
+*  certificate would then be "not valid yet". So this file reads the clock
+*  and hands it over, and a clock before the year 2000 is not guessed at:
 *  the check fails with "the clock is not set", which is true.
 *
 *  TLS_INSECURE swaps the checker for one that takes the server's key from
@@ -60,13 +64,21 @@
 *  ------------------------------------------------------------------------
 *  A TLS client needs 32 unpredictable bytes per connection: they become the
 *  client random and seed BearSSL's own generator, which makes the ECDHE
-*  secret. They come from SYS_GETRANDOM, the kernel's ChaCha20 generator
-*  (src/kernel/random.c). BearSSL's own system sources are switched off at
-*  build time, so without those bytes the handshake would refuse to start
-*  rather than run on something predictable.
+*  secret. They come from getentropy(), which is the kernel's ChaCha20
+*  generator (src/kernel/random.c). BearSSL's own system sources are
+*  switched off at build time, so without those bytes the handshake would
+*  refuse to start rather than run on something predictable.
 */
-#include "lib.h"
-#include "syscall.h"
+#include <errno.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
 #include "bearssl.h"
 #include <tomatos/tls.h>
 
@@ -88,7 +100,7 @@ struct tls_conn
 	br_ssl_client_context   sc;
 	br_x509_minimal_context xc;
 	insecure_x509           xi;
-	int                     sock;    /* the TCP handle, owned from tls_open() */
+	int                     sock;    /* the socket, owned from tls_open()  */
 	unsigned                flags;   /* TLS_*                              */
 	int                     eof;     /* the TCP stream has ended           */
 	int                     ready;   /* the handshake has completed        */
@@ -244,57 +256,29 @@ static void tls_profile(tls_conn *t)
 	br_ssl_engine_set_buffer(eng, t->iobuf, sizeof(t->iobuf), 1);
 }
 
-/* Days since 1 January of year 0 in the proleptic Gregorian calendar, which
-*  is how BearSSL counts. The civil-to-days arithmetic of Howard Hinnant's
-*  date algorithms: years are shifted to start in March, so the leap day is
-*  the last day of a "year" and needs no special case. Year 0 starts 60 days
-*  before its March (31 + 29: year 0 is a leap year), hence the +60. */
-static unsigned long days_since_year0(unsigned long y, unsigned long m,
-                                      unsigned long d)
-{
-	unsigned long era;
-	unsigned long yoe;
-	unsigned long doy;
-	unsigned long doe;
+/* 1 January 2000, in seconds since 1970. A clock that reads earlier than
+*  this has not been set: the kernel's real-time clock starts at 1970 when
+*  the RTC holds no date (src/kernel/timer.c), and no certificate in use
+*  today was issued before it. */
+#define CLOCK_PLAUSIBLE  946684800L
 
-	if(m <= 2) y--;
-	era = y / 400;
-	yoe = y - era * 400;
-	doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
-	doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-
-	return era * 146097 + doe + 60;
-}
+/* Days from 1 January of year 0 to 1 January 1970 in the proleptic
+*  Gregorian calendar, which is how BearSSL counts days -- the number its
+*  own BR_USE_UNIX_TIME code adds. */
+#define DAYS_TO_1970     719528UL
 
 /* Tells the certificate checker what time it is, in UTC. Returns 0, or -1
 *  when the clock is not set -- the checker then fails with "time unknown",
 *  which is the honest answer. */
 static int set_clock(tls_conn *t)
 {
-	sys_datetime now;
-	unsigned long days;
-	long secs;
+	time_t now = time(0);
 
-	if(sys_time(&now) != 0 || !(now.flags & SYS_TIME_PLAUSIBLE)) return -1;
-	if(now.year < 2000 || now.month < 1 || now.month > 12) return -1;
+	if(now == (time_t)-1 || now < CLOCK_PLAUSIBLE) return -1;
 
-	days = days_since_year0(now.year, now.month, now.day);
-	secs = (long)(now.hour * 3600 + now.minute * 60 + now.second)
-	     - now.utc_offset_min * 60;
-
-	/* Taking the offset out can cross midnight either way. */
-	if(secs < 0)
-	{
-		secs += 86400;
-		days--;
-	}
-	else if(secs >= 86400)
-	{
-		secs -= 86400;
-		days++;
-	}
-
-	br_x509_minimal_set_time(&t->xc, (uint32_t)days, (uint32_t)secs);
+	br_x509_minimal_set_time(&t->xc,
+	                         (uint32_t)(now / 86400 + DAYS_TO_1970),
+	                         (uint32_t)(now % 86400));
 	return 0;
 }
 
@@ -317,10 +301,15 @@ static int is_address(const char *s)
 }
 
 /* The connection holds the engine's keys once the generator is seeded, so it
-*  is wiped on the way out, as tls_close() does. */
+*  is wiped on the way out, as tls_close() does.
+*
+*  explicit_bzero(), not memset(): this code is compiled against a hosted C
+*  library now, and the compiler knows that nothing can read a block after
+*  free() -- a memset() right before it is a store it may leave out, and at
+*  -O1 GCC does. explicit_bzero() is the one it must keep. */
 static void drop(tls_conn *t)
 {
-	memset(t, 0, sizeof(*t));
+	explicit_bzero(t, sizeof(*t));
 	free(t);
 }
 
@@ -329,7 +318,6 @@ tls_conn *tls_open(int sock, const char *host, unsigned flags, int *err)
 	unsigned char seed[32];
 	const char *sni;
 	tls_conn *t;
-	int rc;
 
 	/* BearSSL reads an empty name as "do not check the name at all", so an
 	*  empty host would quietly accept a certificate for ANY name a trusted
@@ -360,8 +348,7 @@ tls_conn *tls_open(int sock, const char *host, unsigned flags, int *err)
 	*  Nothing to do here. */
 	if(!(flags & TLS_INSECURE)) (void)set_clock(t);
 
-	rc = sys_getrandom(seed, (int)sizeof(seed));
-	if(rc != (int)sizeof(seed))
+	if(getentropy(seed, sizeof(seed)) != 0)
 	{
 		drop(t);
 		*err = TLS_ERROR(BR_ERR_NO_RANDOM);
@@ -369,7 +356,7 @@ tls_conn *tls_open(int sock, const char *host, unsigned flags, int *err)
 	}
 
 	br_ssl_engine_inject_entropy(&t->sc.eng, seed, sizeof(seed));
-	memset(seed, 0, sizeof(seed));
+	explicit_bzero(seed, sizeof(seed));
 
 	sni = host;
 	if((flags & TLS_INSECURE) && (host[0] == '\0' || is_address(host))) sni = 0;
@@ -388,6 +375,24 @@ tls_conn *tls_open(int sock, const char *host, unsigned flags, int *err)
 /* ------------------------------------------------------------------ */
 /* Moving records                                                      */
 /* ------------------------------------------------------------------ */
+
+/* send() and recv() as this file counts: bytes, or -errno -- -EAGAIN being
+*  "not now", which is TLS_AGAIN. MSG_NOSIGNAL because a server that went
+*  away is an error to report, not a signal to die of; TomatOS sends no
+*  SIGPIPE anyway, the flag says what this code expects. */
+static int net_send(int sock, const void *buf, size_t len)
+{
+	ssize_t n = send(sock, buf, len, MSG_NOSIGNAL);
+
+	return n < 0 ? -errno : (int)n;
+}
+
+static int net_recv(int sock, void *buf, size_t len)
+{
+	ssize_t n = recv(sock, buf, len, 0);
+
+	return n < 0 ? -errno : (int)n;
+}
 
 /* The engine has stopped: a clean close if it says "no error", a failure
 *  otherwise. Kept, so every later call answers the same. */
@@ -410,9 +415,10 @@ static int engine_closed(tls_conn *t)
 *  take or give anything more right now, or PUMP_BUDGET bytes came in.
 *  Returns 0, or a negative error (which is then also t->error).
 *
-*  sys_send() and sys_recv() move at most 4 KiB a call, and a record is up to
-*  16 KiB, so a record takes several turns of the loop; that is what the loop
-*  is for, not a sign of trouble. */
+*  send() takes what fits into the connection's send buffer (4 KiB) and
+*  recv() hands over what has arrived, and a record is up to 16 KiB, so a
+*  record takes several turns of the loop; that is what the loop is for, not
+*  a sign of trouble. */
 static int pump(tls_conn *t)
 {
 	br_ssl_engine_context *eng = &t->sc.eng;
@@ -437,14 +443,14 @@ static int pump(tls_conn *t)
 		if(state & BR_SSL_SENDREC)
 		{
 			buf = br_ssl_engine_sendrec_buf(eng, &len);
-			n = sys_send(t->sock, buf, (unsigned long)len);
+			n = net_send(t->sock, buf, len);
 
 			if(n > 0)
 			{
 				br_ssl_engine_sendrec_ack(eng, (size_t)n);
 				moved = 1;
 			}
-			else if(n < 0 && n != SYS_EAGAIN)
+			else if(n < 0 && n != -EAGAIN)
 			{
 				/* The server's close_notify is in, and this is our answer
 				*  to it. RFC 5246 lets a server close without waiting for
@@ -466,7 +472,7 @@ static int pump(tls_conn *t)
 		if((state & BR_SSL_RECVREC) && !t->eof)
 		{
 			buf = br_ssl_engine_recvrec_buf(eng, &len);
-			n = sys_recv(t->sock, buf, (unsigned long)len);
+			n = net_recv(t->sock, buf, len);
 
 			if(n > 0)
 			{
@@ -482,7 +488,7 @@ static int pump(tls_conn *t)
 				*  the callers decide what an end here means. */
 				t->eof = 1;
 			}
-			else if(n != SYS_EAGAIN)
+			else if(n != -EAGAIN)
 			{
 				t->error = n;
 				return n;
@@ -643,16 +649,35 @@ void tls_close(tls_conn *t)
 		while(br_ssl_engine_current_state(eng) & BR_SSL_SENDREC)
 		{
 			buf = br_ssl_engine_sendrec_buf(eng, &len);
-			n = sys_send(t->sock, buf, (unsigned long)len);
+			n = net_send(t->sock, buf, len);
 			if(n <= 0) break;
 			br_ssl_engine_sendrec_ack(eng, (size_t)n);
 		}
 	}
 
-	sys_close(t->sock);
+	close(t->sock);
 
 	/* The record buffers held keys and plaintext. */
 	drop(t);
+}
+
+/* After pump(), a record still waiting to go out means the socket took
+*  all it could: wait until it takes more. A record wanted means the engine
+*  has nothing to work on until the server sends. Both can be true at once
+*  -- BearSSL is full-duplex -- and then either is worth waking up for. */
+int tls_wants(tls_conn *t)
+{
+	unsigned state;
+	int events = 0;
+
+	if(t->error != 0 || t->closed) return 0;
+
+	state = br_ssl_engine_current_state(&t->sc.eng);
+	if(state & BR_SSL_CLOSED) return 0;
+
+	if(state & BR_SSL_SENDREC) events |= POLLOUT;
+	if((state & BR_SSL_RECVREC) && !t->eof) events |= POLLIN;
+	return events;
 }
 
 unsigned long tls_received(tls_conn *t)

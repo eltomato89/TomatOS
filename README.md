@@ -1581,8 +1581,8 @@ response parser that takes bytes however they arrive and removes chunked
 transfer coding. It is driven by a step function that never waits, so the
 same code can run inside a desktop program's event loop. `fetch` is a thin
 command line around it now: it follows up to five redirects and prints each
-hop, and a key stops it in any phase. `fetch HOST [PATH] [PORT]` still works
-and still means plain HTTP.
+hop, and a key stops it in any phase but the name lookup, which only Ctrl+C
+ends. `fetch HOST [PATH] [PORT]` still works and still means plain HTTP.
 
 ### What is in the kernel, and what is not
 
