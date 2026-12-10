@@ -176,10 +176,10 @@ area is 2 MiB, so test programs and large ports belong on the disk
 | network | TCP clients: `socket`, `connect`, `send`, `recv`, `shutdown`, socket options, `getsockname`, `getpeername`; `getaddrinfo` (numeric or one DNS answer), `getnameinfo` (numeric), `gethostbyname`, `inet_pton`/`ntop`/`aton`/`addr`/`ntoa` |
 | other | `getentropy` and `arc4random` (the kernel's ChaCha20), `setjmp`/`longjmp`, constructors and destructors |
 
-Some calls need kernel support that v0.8 is still adding: the file calls,
-`poll`, `posix_spawn` and the sockets. Until a call is there it fails with
-`ENOSYS`, and a program that checks for errors says so. `nltest` reports
-those tests as skipped.
+All of these reach the kernel's v0.8 calls; `nltest` exercises the file,
+`poll`, `posix_spawn` and socket paths in the smoke test. How the kernel
+side behaves is in [files.md](files.md), [processes.md](processes.md),
+[sockets.md](sockets.md) and [windows.md](windows.md).
 
 ## What is not supported
 
@@ -192,9 +192,9 @@ those tests as skipped.
   ignored.
 - **Signals.** Nothing delivers a signal asynchronously. `signal()` and
   `raise()` work within a program, because newlib implements them in user
-  space. `kill()` of the program itself takes the default action (most
-  signals end the program with status 128 + the signal number). `abort()`
-  works. There is no `sigaction`, and `sigprocmask` accepts any mask and
+  space. `kill()` ends the target program, the caller itself included,
+  and its parent's `waitpid()` sees `WIFSIGNALED` with that signal; no
+  handler runs. `abort()` works. There is no `sigaction`, and `sigprocmask` accepts any mask and
   changes nothing.
 - **Threads.** There are no pthreads, and newlib is built without its
   locking. Thread-local variables (`__thread`, `_Thread_local`) are refused

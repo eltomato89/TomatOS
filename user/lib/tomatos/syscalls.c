@@ -283,13 +283,13 @@ pid_t getpid(void)
 	return (pid_t)tos_getpid();
 }
 
-/* The kernel's kill() is part of the process calls. Until it answers,
-*  the one kill() that can still be done is a program's kill() of itself --
-*  which is what newlib's raise() does for a signal nobody has installed a
-*  handler for, and so what abort() comes down to. Done the way a Unix does
-*  it: the signals whose default is to do nothing do nothing, and the rest
-*  end the program with 128 plus the signal number, the shells' convention
-*  for "killed by". */
+/* kill() is the kernel's (src/kernel/sysproc.c): it ends the target, and
+*  the parent's waitpid() sees WIFSIGNALED with the signal. newlib's raise()
+*  ends up here for a signal nobody installed a handler for, which is what
+*  abort() comes down to. The fallback below only runs on a kernel without
+*  the call (ENOSYS): the signals whose default is to do nothing do
+*  nothing, and the rest end the program with 128 plus the signal number,
+*  the shells' convention for "killed by". */
 int kill(pid_t pid, int sig)
 {
 	int r = tos_kill(pid, sig);

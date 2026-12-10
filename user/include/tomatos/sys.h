@@ -11,12 +11,12 @@
 *
 *  The names are tos_* so that they never collide with the C library's own
 *  open(), read() and the rest, which a program may include in the same
-*  file. Three calls share their name with an ABI structure and are called
+*  file. Five calls share their name with an ABI structure and are called
 *  differently here: stat() is tos_path_stat(), win_create() is
 *  tos_win_open(), wm_map() is tos_wm_map_window(), and sysinfo() and
-*  fsinfo() are tos_sysinfo_get() and tos_fsinfo_get(). The numbers, structures and constants come from abi/tomatos/abi.h,
-*  the one header both the kernel and user space build against; nothing is
-*  copied here.
+*  fsinfo() are tos_sysinfo_get() and tos_fsinfo_get(). The numbers,
+*  structures and constants come from abi/tomatos/abi.h, the one header
+*  both the kernel and user space build against; nothing is copied here.
 *
 *  Up to five arguments: ebx, ecx, edx, esi, edi. ebp stays out of it -- the
 *  programs keep their frame pointer, and nothing in the ABI needs a sixth
