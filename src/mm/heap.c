@@ -83,6 +83,33 @@ static struct heap_block *heap_first = 0;   /* head of the address list */
 static uint32_t heap_bytes = 0;             /* total taken from the pmm */
 static int heap_ready = 0;
 
+/* THE LIST IS SHARED STATE. Splitting, merging and linking a block are each
+*  several pointer writes, and a task preempted halfway through one leaves the
+*  list in a shape the next malloc() walks straight off. The kernel used to get
+*  away with it because nearly all of its allocations happened at boot or
+*  inside one task at a time; the TCP buffers, the reaper and the frames a
+*  user heap pulls through the pmm make concurrent callers the normal case.
+*
+*  Same lock as pmm.c's and for the same reason: on one processor "interrupts
+*  off" is mutual exclusion, because only an interrupt can switch tasks. The
+*  public functions at the bottom of this file take it and the static ones
+*  above them assume it, which keeps realloc()'s use of malloc() and free()
+*  from having to think about it. Nothing below waits. The error paths do
+*  printf() with it held, which is what an exception handler does too. */
+static uint32_t heap_lock(void)
+{
+    uint32_t flags;
+
+    __asm__ __volatile__ ("pushfl; popl %0; cli" : "=r" (flags) : : "memory");
+    return flags;
+}
+
+static void heap_unlock(uint32_t flags)
+{
+    if(flags & 0x200)
+        __asm__ __volatile__ ("sti" : : : "memory");
+}
+
 /* --- Internal helpers ---------------------------------------------------- */
 
 /* Does b lie immediately behind the payload of a? Only then may the two be
@@ -335,7 +362,7 @@ void heap_init(void)
 *  way no caller has to treat 0 as a special case, and the return value may
 *  go to free() or realloc() perfectly normally. Dereferencing it is of
 *  course not allowed. (C permits both readings; this is ours.) */
-void *malloc(size_t size)
+static void *heap_malloc(size_t size)
 {
     struct heap_block *blk;
     uint32_t need;
@@ -376,7 +403,7 @@ void *malloc(size_t size)
     return (void *)((unsigned char *)blk + HEAP_HEADER_SIZE);
 }
 
-void free(void *ptr)
+static void heap_free(void *ptr)
 {
     struct heap_block *blk;
 
@@ -430,7 +457,7 @@ void *calloc(size_t num, size_t size)
     return ptr;
 }
 
-void *realloc(void *ptr, size_t size)
+static void *heap_realloc(void *ptr, size_t size)
 {
     struct heap_block *blk;
     void *newptr;
@@ -445,12 +472,12 @@ void *realloc(void *ptr, size_t size)
 
     /* realloc(0, n) is malloc(n) ... */
     if(ptr == 0)
-        return malloc(size);
+        return heap_malloc(size);
 
     /* ... and realloc(p, 0) is free(p). */
     if(size == 0)
     {
-        free(ptr);
+        heap_free(ptr);
         return 0;
     }
 
@@ -488,7 +515,7 @@ void *realloc(void *ptr, size_t size)
         return ptr;
     }
 
-    newptr = malloc(size);
+    newptr = heap_malloc(size);
     if(newptr == 0)
         return 0;               /* the old block stays untouched and valid */
 
@@ -499,8 +526,39 @@ void *realloc(void *ptr, size_t size)
         copy = need;
 
     memcpy(newptr, ptr, (size_t)copy);
-    free(ptr);
+    heap_free(ptr);
 
+    return newptr;
+}
+
+void *malloc(size_t size)
+{
+    uint32_t flags;
+    void *ptr;
+
+    flags = heap_lock();
+    ptr = heap_malloc(size);
+    heap_unlock(flags);
+    return ptr;
+}
+
+void free(void *ptr)
+{
+    uint32_t flags;
+
+    flags = heap_lock();
+    heap_free(ptr);
+    heap_unlock(flags);
+}
+
+void *realloc(void *ptr, size_t size)
+{
+    uint32_t flags;
+    void *newptr;
+
+    flags = heap_lock();
+    newptr = heap_realloc(ptr, size);
+    heap_unlock(flags);
     return newptr;
 }
 
@@ -511,8 +569,10 @@ uint32_t heap_used(void)
 {
     struct heap_block *blk;
     uint32_t sum;
+    uint32_t flags;
 
     sum = 0;
+    flags = heap_lock();
     blk = heap_first;
     while(blk != 0)
     {
@@ -520,6 +580,7 @@ uint32_t heap_used(void)
             sum += HEAP_HEADER_SIZE + blk->size;
         blk = blk->next;
     }
+    heap_unlock(flags);
     return sum;
 }
 
