@@ -9548,9 +9548,11 @@ static void help_programs(void)
 {
 	fat_dirent ent;
 	char name[FAT_NAME_MAX];
+	char found[BIN_NAME_MAX + 5];
 	int index;
 	int shown;
 	int mods;
+	int upper;
 	int len;
 	int ext;
 	int i;
@@ -9596,7 +9598,11 @@ static void help_programs(void)
 
 	for(index = 0; index < BIN_MAX_ENTRIES; index++)
 	{
-		rc = fat_readdir(BIN_DIR, index, &ent);
+		/* The long name when there is one that fits - and a name that
+		   does not fit would not fit run_path() either - else the 8.3
+		   name. Either way the name the file can be started by. */
+		rc = fat_readdir_name(BIN_DIR, index, &ent, found,
+		                      (uint32_t)sizeof(found));
 
 		/* 1 means the directory is exhausted, the normal way out. Anything
 		   negative -- including "no such directory" on a volume that has no
@@ -9607,17 +9613,29 @@ static void help_programs(void)
 
 		/* Only the files this mechanism can actually start. A README in
 		   there is not a command and must not be listed as one. */
-		len = (int)strlen(ent.name);
+		len = (int)strlen(found);
 		if(len <= ext) continue;
-		if(strcmp(ent.name + (len - ext), BIN_EXT) != 0) continue;
+		for(i = 0; i < ext; i++)
+		{
+			if(run_upper(found[len - ext + i]) != BIN_EXT[i]) break;
+		}
+		if(i < ext) continue;
 
-		/* The name as it is typed: extension off, lower case back on. */
+		/* The name as it is typed: extension off, and lower case back on
+		   for a name that is all upper case, as every 8.3 name without a
+		   long one is; a long name keeps the case it was given. Typing
+		   ignores case either way. */
 		len = len - ext;
 		if(len > (int)sizeof(name) - 1) len = (int)sizeof(name) - 1;
+		upper = 1;
 		for(i = 0; i < len; i++)
 		{
-			name[i] = (ent.name[i] >= 'A' && ent.name[i] <= 'Z')
-			          ? (char)(ent.name[i] - 'A' + 'a') : ent.name[i];
+			if(found[i] >= 'a' && found[i] <= 'z') upper = 0;
+		}
+		for(i = 0; i < len; i++)
+		{
+			name[i] = (upper && found[i] >= 'A' && found[i] <= 'Z')
+			          ? (char)(found[i] - 'A' + 'a') : found[i];
 		}
 		name[len] = EOS;
 

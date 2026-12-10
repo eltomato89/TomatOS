@@ -1494,6 +1494,7 @@ static int sys_readdir(struct regs *r)
 	char path[SYS_PATH_MAX];
 	fat_dirent entry;
 	sys_dirent result;
+	char shown[sizeof(result.name)];
 	uint32_t out;
 	int index;
 
@@ -1507,8 +1508,13 @@ static int sys_readdir(struct regs *r)
 	if(index < 0) return SYS_EINVAL;
 	if(!fat_mounted()) return SYS_ENOENT;
 
+	/* The long name when it fits the sixteen bytes the struct has, the 8.3
+	*  name when it does not. Both open the file again, so a program from
+	*  before long names lists and copies everything it could before, and
+	*  sees "Notes.txt" where it used to see NOTES.TXT. */
 	memset(&entry, 0, sizeof(entry));
-	if(fat_readdir(path, index, &entry) != 0) return SYS_ENOENT;
+	if(fat_readdir_name(path, index, &entry, shown,
+	                    (uint32_t)sizeof(shown)) != 0) return SYS_ENOENT;
 
 	/* Built here and copied out in one go, rather than written field by field
 	*  through the user pointer. The two are not the same: fat_dirent is 13
@@ -1516,7 +1522,7 @@ static int sys_readdir(struct regs *r)
 	*  filesystem side at all, and a translation done in place would be a
 	*  sequence of stores into memory that was checked once at the start. */
 	memset(&result, 0, sizeof(result));
-	field_copy(result.name, (int)sizeof(result.name), entry.name);
+	field_copy(result.name, (int)sizeof(result.name), shown);
 	result.size  = entry.is_dir ? 0u : entry.size;
 	result.flags = entry.is_dir ? (uint32_t)SYS_DIRENT_DIR : 0u;
 
