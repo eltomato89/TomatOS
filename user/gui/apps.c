@@ -39,6 +39,14 @@ extern void help_paint(gfx_surface *c, const gfx_rect *body, int active);
 extern void about_open(void);
 extern void about_paint(gfx_surface *c, const gfx_rect *body, int active);
 
+/* app_term.c */
+extern void term_open(void);
+extern void term_paint(gfx_surface *c, const gfx_rect *body, int active);
+extern void term_press(int x, int y, int clicks);
+extern void term_drag(int x, int y);
+extern void term_release(int x, int y);
+extern int  term_key(int key);
+
 static const app_desc app_table[APP_COUNT] =
 {
 	/* APP_FILES */
@@ -70,6 +78,15 @@ static const app_desc app_table[APP_COUNT] =
 	*  in the menu bar and no icon in the dock. */
 	{ STR_DESKTOP, STR_APP_ABOUT, 0, 340, 326, TITLE_H, 0,
 	  about_open, about_paint, 0, 0, 0, 0, 0, 0, 0 },
+
+	/* APP_TERM: 80 columns of 8 pixels, the padding and the scroll bar
+	*  across (see app_term.c), 25 rows of 16 down. Zoom makes it taller,
+	*  which is more rows; it stays 80 columns wide, the width the shell
+	*  writes for. The icon is the console's, which always was a shell. */
+	{ STR_APP_TERM, STR_APP_TERM, &img_dock_console, 666, 412, TITLE_H,
+	  APPF_DARK | APPF_ZOOM,
+	  term_open, term_paint, 0, term_press, term_drag, term_release, 0,
+	  term_key, 0 },
 };
 
 const app_desc *app_get(int app)

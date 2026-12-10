@@ -333,6 +333,9 @@ void gui_action(int action, int arg)
 		case ACT_CONSOLE:
 			gui_running = 0;
 			break;
+		case ACT_TERM:
+			wm_open(APP_TERM);
+			break;
 		case ACT_QUIT_APP:
 		case ACT_CLOSE:
 			if(f >= 0)
@@ -528,8 +531,9 @@ static void explain_no_screen(int rc)
 static int usage(const char *why)
 {
 	printf("gui: %s\n", why);
-	printf("Syntax: gui [-l en|de]\n");
+	printf("Syntax: gui [-l en|de] [-t]\n");
 	printf("        -l   the language of the desktop, English by default\n");
+	printf("        -t   open the Terminal as well as the welcome window\n");
 	printf("        Escape gives the screen back.\n");
 	return GUI_FAILED;
 }
@@ -549,9 +553,17 @@ int main(int argc, char **argv)
 	int next_tick;
 	int last_flush;
 	int now;
+	int with_term = 0;
 
 	for(i = 1; i < argc; i++)
 	{
+		/* -t is for whoever wants the shell in front from the start --
+		*  and for the smoke test, which cannot click the dock. */
+		if(strcmp(argv[i], "-t") == 0)
+		{
+			with_term = 1;
+			continue;
+		}
 		if(strcmp(argv[i], "-l") == 0 && i + 1 < argc)
 		{
 			lang = strings_lang_by_name(argv[++i]);
@@ -587,6 +599,8 @@ int main(int argc, char **argv)
 	menu_layout();
 
 	wm_open(APP_HELP);
+	if(with_term)
+		wm_open(APP_TERM);
 	check_focus();
 
 	/* The first frame is the one case where the whole screen really is
@@ -614,6 +628,9 @@ int main(int argc, char **argv)
 		rc = sys_input(&ev, GUI_INPUT_MS);
 		if(rc == 1)
 			on_event(&ev);
+
+		/* Every turn rather than every tick: see term_pump(). */
+		term_pump();
 
 		now = sys_uptime();
 		if(now - next_tick >= 0)
