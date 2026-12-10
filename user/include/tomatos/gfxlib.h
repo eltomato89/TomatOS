@@ -619,8 +619,8 @@ extern unsigned int gfx_utf8_next(const char **p);
 *  care where one came from.
 *
 *  gfx_font_get() never fails: a face whose file is missing or broken is
-*  replaced by one compiled into libgfx, and the program draws on, in a
-*  plainer type. The first call for a face loads it; the face then stays
+*  replaced by libgfx's 8x8 font, scaled near the face's size, and the
+*  program draws on, in a plainer type. The first call for a face loads it; the face then stays
 *  for the life of the process. */
 #define GFX_FONT_UI          0     /* Inter 13: menus, window bodies        */
 #define GFX_FONT_UI_BOLD     1     /* Inter SemiBold 13: titles             */
@@ -634,10 +634,27 @@ extern unsigned int gfx_utf8_next(const char **p);
 
 extern const gfx_font *gfx_font_get(int face);
 
+/* The same from any path, for a program that brings its own face or a test
+*  that wants to see the fallback: never 0, the face in the file or -- with
+*  one line on stderr -- the fallback that stands in for face (GFX_FONT_*,
+*  which picks its size). Not cached; gfx_font_free() gives back what this
+*  loaded and ignores fallbacks and gfx_font_get()'s faces.
+*  gfx_font_is_fallback() says whether a face is the 8x8 stand-in. */
+extern const gfx_font *gfx_font_load(const char *path, int face);
+extern void gfx_font_free(const gfx_font *f);
+extern int gfx_font_is_fallback(const gfx_font *f);
+
 /* A picture from a BMP file, premultiplied like every gfx_image, or 0 when
-*  it is missing, too large or not a BMP this loader reads -- the caller
-*  then draws its own fallback. gfx_image_free() gives it back. */
+*  it is missing, too large or not a BMP this loader reads -- one line on
+*  stderr says which, and the caller draws its own fallback.
+*  gfx_image_free() gives it back. docs/graphics.md has the BMP subset. */
 extern gfx_image *gfx_image_load(const char *path);
 extern void gfx_image_free(gfx_image *img);
+
+/* What this process has from files so far: the faces gfx_font_get() loaded
+*  from /SHARE/FONTS (not the fallbacks), and the pictures gfx_image_load()
+*  read. For a start line that says at a glance whether the volume's fonts
+*  and pictures are all there. Either pointer may be 0. */
+extern void gfx_load_stats(int *fonts, int *pictures);
 
 #endif

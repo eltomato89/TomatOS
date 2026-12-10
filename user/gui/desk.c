@@ -4,11 +4,23 @@
 *        on its right that are not menus -- the clock and the network.
 *
 *  ------------------------------------------------------------------------
+*  The wallpaper and the volume icon are files
+*  ------------------------------------------------------------------------
+*  Since v0.9 both are pictures in /SHARE/IMAGES (WALLPAPR.BMP, DISK64.BMP),
+*  read once at start by gfx_image_load(), so a new wallpaper is a copied
+*  file. Neither may cost the desktop its start: without the wallpaper the
+*  cache below is a gradient in its colours, and without the icon the
+*  volume is drawn as a shape of rounded rectangles. Either way the file's
+*  one line says why. desk_init() also asks for all eight faces up front
+*  and prints what came from files ("gui: 8 fonts, 2 pictures"), so one
+*  look at the log tells a complete install from a broken one.
+*
+*  ------------------------------------------------------------------------
 *  The wallpaper cache
 *  ------------------------------------------------------------------------
-*  The picture comes out of tools/gen-assets.py at 240x135 and is shown at
-*  the size of the screen, which at 1920x1080 is eight times larger in each
-*  direction. Scaling it on every repaint would put a bilinear filter -- four
+*  The picture tools/gen-assets.py makes is 240x135 and is shown at the size
+*  of the screen, which at 1920x1080 is eight times larger in each
+*  direction -- any other size is scaled the same way. Scaling it on every repaint would put a bilinear filter -- four
 *  source pixels, three channels, a dozen multiplications -- under every
 *  pixel of every damage rectangle, which is the one thing the damage design
 *  exists to keep cheap. So it is scaled ONCE, into a second screen-sized
@@ -35,8 +47,20 @@
 #define VOL_W             96       /* the volume icon's cell               */
 #define VOL_ICON          64
 
+#define WALLPAPER_FILE    "/SHARE/IMAGES/WALLPAPR.BMP"
+#define DISK_FILE         "/SHARE/IMAGES/DISK64.BMP"
+
+/* The gradient without a wallpaper: the sky of the one that ships. */
+#define WALL_TOP          0x253A8E
+#define WALL_BOTTOM       0x8A63D6
+
 static unsigned int wall_px[GFX_MAX_WIDTH * GFX_MAX_HEIGHT];
 static gfx_surface  wall;
+
+/* The picture while the cache is built from it, and the volume's icon for
+*  as long as the desktop runs. 0 means the fallback. */
+static gfx_image   *wall_src;
+static gfx_image   *disk_icon;
 
 /* The column mapping and two horizontally filtered source rows, in 1/256
 *  of a channel step: 255 * 256 fits in sixteen bits. Static, all of it;
@@ -55,23 +79,29 @@ static const unsigned char bayer4[16] =
 	15,  7, 13,  5
 };
 
+/* The source pixels are gfx_image's 0xAARRGGBB; a wallpaper is opaque, so
+*  premultiplying changed nothing and the channels are the colours. */
 static void filter_row(int sy, int w)
 {
-	const unsigned char *src = wallpaper_rgb + sy * WALLPAPER_W * 3;
+	const unsigned int *src = wall_src->px + sy * wall_src->w;
 	unsigned short *out = hrow[sy & 1];
-	const unsigned char *p;
+	unsigned int p0;
+	unsigned int p1;
 	unsigned int a;
 	unsigned int b;
 	int x;
 
 	for(x = 0; x < w; x++)
 	{
-		p = src + map_x0[x] * 3;
+		p0 = src[map_x0[x]];
+		p1 = src[map_x0[x] + 1];
 		b = map_wx[x];
 		a = 256 - b;
-		out[x * 3 + 0] = (unsigned short)(p[0] * a + p[3] * b);
-		out[x * 3 + 1] = (unsigned short)(p[1] * a + p[4] * b);
-		out[x * 3 + 2] = (unsigned short)(p[2] * a + p[5] * b);
+		out[x * 3 + 0] = (unsigned short)(((p0 >> 16) & 255) * a +
+		                                  ((p1 >> 16) & 255) * b);
+		out[x * 3 + 1] = (unsigned short)(((p0 >> 8) & 255) * a +
+		                                  ((p1 >> 8) & 255) * b);
+		out[x * 3 + 2] = (unsigned short)((p0 & 255) * a + (p1 & 255) * b);
 	}
 	hrow_src[sy & 1] = sy;
 }
@@ -96,6 +126,8 @@ static void map_pixel(int i, int off, int step, int limit, int *s0, int *w)
 
 static void build_wallpaper(int w, int h)
 {
+	int sw = wall_src->w;
+	int sh = wall_src->h;
 	unsigned int *row;
 	const unsigned short *ra;
 	const unsigned short *rb;
@@ -114,29 +146,29 @@ static void build_wallpaper(int w, int h)
 	int k;
 
 	/* Cover: fit the side that needs the larger scale, crop the other. */
-	if((long)w * WALLPAPER_H >= (long)h * WALLPAPER_W)
+	if((long)w * sh >= (long)h * sw)
 	{
-		step = (WALLPAPER_W << 16) / w;
+		step = (sw << 16) / w;
 		ox = 0;
-		oy = ((WALLPAPER_H << 16) - step * h) / 2;
+		oy = ((sh << 16) - step * h) / 2;
 	}
 	else
 	{
-		step = (WALLPAPER_H << 16) / h;
+		step = (sh << 16) / h;
 		oy = 0;
-		ox = ((WALLPAPER_W << 16) - step * w) / 2;
+		ox = ((sw << 16) - step * w) / 2;
 	}
 
 	for(x = 0; x < w; x++)
 	{
-		map_pixel(x, ox, step, WALLPAPER_W, &sx, &wx);
+		map_pixel(x, ox, step, sw, &sx, &wx);
 		map_x0[x] = (unsigned short)sx;
 		map_wx[x] = (unsigned char)wx;
 	}
 
 	for(y = 0; y < h; y++)
 	{
-		map_pixel(y, oy, step, WALLPAPER_H, &sy, &wy);
+		map_pixel(y, oy, step, sh, &sy, &wy);
 		if(hrow_src[sy & 1] != sy)
 			filter_row(sy, w);
 		if(hrow_src[(sy + 1) & 1] != sy + 1)
@@ -160,9 +192,38 @@ static void build_wallpaper(int w, int h)
 			row[x] = (v[0] << 16) | (v[1] << 8) | v[2];
 		}
 	}
+}
 
-	/* The menu bar's tint, once and for all. */
-	gfx_fill_rect_a(&wall, 0, 0, w, MENUBAR_H, MENUBAR_TINT, MENUBAR_TINT_A);
+/* Without a wallpaper: the sky's two colours top to bottom, dithered like
+*  the picture so that the gradient does not band either. */
+static void build_gradient(int w, int h)
+{
+	unsigned int *row;
+	unsigned int v[3];
+	unsigned int t;
+	unsigned int dith;
+	int x;
+	int y;
+	int k;
+
+	for(y = 0; y < h; y++)
+	{
+		row = (unsigned int *)gfx_row(&wall, y);
+		t = (unsigned int)((y * 65535L) / (h > 1 ? h - 1 : 1));
+		for(x = 0; x < w; x++)
+		{
+			dith = bayer4[((y & 3) << 2) | (x & 3)] * 4096u + 2048u;
+			for(k = 0; k < 3; k++)
+			{
+				v[k] = ((WALL_TOP >> (16 - 8 * k)) & 255) * (65536u - t) +
+				       ((WALL_BOTTOM >> (16 - 8 * k)) & 255) * t;
+				v[k] = (v[k] + dith) >> 16;
+				if(v[k] > 255)
+					v[k] = 255;
+			}
+			row[x] = (v[0] << 16) | (v[1] << 8) | v[2];
+		}
+	}
 }
 
 
@@ -209,6 +270,19 @@ static void find_volume(void)
 	vol_shown = 1;
 }
 
+/* The volume without DISK64.BMP: the same slab of metal with its status
+*  light, in rounded rectangles on the icon's 64 pixel grid. */
+static void draw_disk(gfx_surface *c, int x, int y)
+{
+	gfx_shadow(c, x + 6, y + 20, 52, 28, 6, 3, 2, 90);
+	gfx_fill_rrect(c, x + 6, y + 20, 52, 28, 6, 0xDCDCE0, 255);
+	gfx_fill_rrect(c, x + 6, y + 20, 52, 14, 6, 0xF0F0F2, 255);
+	gfx_fill_rect(c, x + 6, y + 30, 52, 4, 0xF0F0F2);
+	gfx_stroke_rrect(c, x + 6, y + 20, 52, 28, 6, 0x8E8E93, 160);
+	gfx_fill_rect_a(c, x + 8, y + 38, 48, 1, 0xA0A0A6, 255);
+	gfx_fill_rrect(c, x + 49, y + 41, 4, 4, 2, 0x34C759, 255);
+}
+
 static void paint_volume(gfx_surface *c)
 {
 	gfx_rect r;
@@ -235,7 +309,10 @@ static void paint_volume(gfx_surface *c)
 		gfx_fill_rrect(c, lx - 5, base - 13, lw + 10, 18, 4, COL_ACCENT, 255);
 	}
 
-	gfx_draw_image(c, r.x + (r.w - VOL_ICON) / 2, r.y, &img_disk64, 255, 0);
+	if(disk_icon)
+		gfx_draw_image(c, r.x + (r.w - VOL_ICON) / 2, r.y, disk_icon, 255, 0);
+	else
+		draw_disk(c, r.x + (r.w - VOL_ICON) / 2, r.y);
 
 	/* White on whatever the wallpaper is, with a soft dark copy beneath
 	*  it, the way desktop labels have always stayed readable. */
@@ -408,10 +485,39 @@ void desk_tick(int now_ms)
 void desk_init(gfx_surface *c)
 {
 	int now = now_ms();
+	int fonts;
+	int pictures;
+	int i;
+
+	/* All eight faces now rather than when first drawn: the desktop draws
+	*  with most of them anyway, and the count below is only worth printing
+	*  if it is the whole set. */
+	for(i = 0; i < GFX_FONT_COUNT; i++)
+		gfx_font_get(i);
 
 	gfx_surface_init(&wall, wall_px, c->w, c->h, (unsigned long)c->w * 4,
 	                 32, 16, 8, 8, 8, 0, 8);
-	build_wallpaper(c->w, c->h);
+	wall_src = gfx_image_load(WALLPAPER_FILE);
+	if(wall_src && (wall_src->w < 2 || wall_src->h < 2))
+	{
+		gfx_image_free(wall_src);       /* nothing to filter between */
+		wall_src = 0;
+	}
+	if(wall_src)
+		build_wallpaper(c->w, c->h);
+	else
+		build_gradient(c->w, c->h);
+	gfx_image_free(wall_src);           /* the cache is all that is needed */
+	wall_src = 0;
+
+	/* The menu bar's tint, once and for all. */
+	gfx_fill_rect_a(&wall, 0, 0, c->w, MENUBAR_H, MENUBAR_TINT,
+	                MENUBAR_TINT_A);
+
+	disk_icon = gfx_image_load(DISK_FILE);
+
+	gfx_load_stats(&fonts, &pictures);
+	printf("gui: %d fonts, %d pictures\n", fonts, pictures);
 
 	find_volume();
 	read_time();

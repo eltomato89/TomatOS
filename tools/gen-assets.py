@@ -1,60 +1,83 @@
 #!/usr/bin/env python3
 # ============================================================================
-#  TomatOS -- the desktop's fonts and pictures, as C
+#  TomatOS -- the desktop's fonts and pictures, as files and as C
 #
 #  WHY THIS IS A SCRIPT AND ITS OUTPUT IS COMMITTED
 #
 #  The desktop draws anti-aliased text in a proportional typeface, icons with
-#  soft edges and gradients, a pointer with a shadow, and a wallpaper. A ring
-#  3 program here has no font file to open and no image decoder (and had no
-#  floating point either when this was written), so every one of those
-#  arrives as initialised data: coverage bytes and premultiplied pixels in C
-#  arrays, linked into the program and loaded with it.
-#
-#  Producing those arrays needs a TrueType rasteriser and a 2D library, which
-#  is Pillow, and Pillow is not something the build should depend on: CI and
+#  soft edges and gradients, a pointer with a shadow, and a wallpaper.
+#  Producing those needs a TrueType rasteriser and a 2D library, which is
+#  Pillow, and Pillow is not something the build should depend on: CI and
 #  "make" need gcc, nasm and mtools and nothing else, and adding a Python
 #  imaging stack to that list for files that change once in a blue moon would
 #  be the tail wagging the dog. So this script is run BY HAND ("make assets")
-#  and what it writes is committed, the arrangement src/video/font8x16.c has
-#  always had. The script is the source; the C files are its output and say
-#  so in their first line.
+#  and what it writes is committed. The script is the source; its output says
+#  so in its first line or, for the binary files, in docs/graphics.md.
 #
 #  WHAT IT WRITES
 #
-#    user/lib/fonts/inter_*.c   one file per face: coverage, glyph table,
-#                               Latin-1 index, and the gfx_font itself
-#    user/include/tomatos/gfxfonts.h
-#                               the extern declarations for those faces
-#    user/lib/gfxassets.c       pointer, icons, masks and the wallpaper, in
-#    user/include/tomatos/gfxassets.h   libgfx for the desktop and its programs
+#  Until v0.9 everything below was C, linked into every program that drew.
+#  Since v0.9 the faces and the larger pictures are FILES on the volume,
+#  read at run time by user/lib/gfxload.c, so that a program carries none of
+#  them and a new wallpaper is a copied file rather than a rebuilt desktop:
 #
-#  and, with --preview DIR, PNGs of all of it, for looking at before
-#  committing.
+#    sysroot/SHARE/FONTS/*.TFN  one face per file in the TomatOS font
+#                               format (docs/graphics.md): the metrics, a
+#                               Latin-1 index, the glyph records exactly as
+#                               gfx_glyph lays them out, the coverage
+#    sysroot/SHARE/FONTS/LICENSE.TXT
+#                               Inter's licence, which travels with it
+#    sysroot/SHARE/IMAGES/*.BMP the wallpaper (24 bit), the logos, the
+#                               volume and the dock icons (32 bit with
+#                               alpha), all BITMAPV4HEADER
+#
+#  and what has to stay compiled, because a program must be able to draw it
+#  with no volume at all:
+#
+#    user/lib/gfxassets.c       the pointer, the window-chrome and menu-bar
+#    user/include/tomatos/gfxassets.h   masks, the 16 px file icons -- plus,
+#                               for now, the dock icons and the logos, which
+#                               the desktop's apps still name until they
+#                               load the files themselves
+#
+#  With --preview DIR it also writes PNGs of all of it, for looking at
+#  before committing.
 #
 #  THE TYPEFACE is Inter 4.0 by Rasmus Andersson, under the SIL Open Font
 #  License 1.1, which allows exactly this -- rendering it to bitmaps and
-#  shipping those inside a program -- as long as the licence travels with
-#  them: user/lib/fonts/LICENSE-Inter.txt. The release archive is downloaded
-#  once into build/assets-cache/ and checked against a pinned SHA-256, so a
-#  regeneration months from now renders the same font and not whatever the
-#  "latest" link points at by then.
+#  shipping those -- as long as the licence travels with them:
+#  sysroot/SHARE/FONTS/LICENSE.TXT, beside the faces. The release archive is
+#  downloaded once into build/assets-cache/, a directory of its own, and
+#  checked against a pinned SHA-256, so a regeneration months from now renders
+#  the same font and not whatever the "latest" link points at by then. The
+#  script reads that download, so it runs itself under "python3 -I": no
+#  module from the current directory, PYTHONPATH or the user's site can be
+#  loaded in place of the standard library's.
 #
 #  None of the pictures are copies of anybody's artwork. They are drawn
 #  below from rounded rectangles, ellipses and polygons -- the "macOS look"
 #  is the shape language (squircles, traffic lights, a dark arrow with a
 #  white rim), not Apple's icons, which are theirs.
 #
-#  Requires Python 3 and Pillow (python3-pil on Debian/Ubuntu). Everything
-#  is drawn at SS times the final size and filtered down, which is what
-#  anti-aliases the edges.
+#  Requires Python 3 and Pillow (python3-pil on Debian/Ubuntu; the build
+#  image has it). Everything is drawn at SS times the final size and filtered
+#  down, which is what anti-aliases the edges. The output is deterministic:
+#  the same Pillow renders the same bytes, so a run that changes nothing
+#  leaves "git status" clean.
 # ============================================================================
+
+import sys
+
+# Isolated mode before anything else is imported -- see the header.
+if not sys.flags.isolated:
+    import os
+    os.execv(sys.executable, [sys.executable, "-I"] + sys.argv)
 
 import argparse
 import hashlib
 import math
 import os
-import sys
+import struct
 import urllib.request
 import zipfile
 
@@ -124,28 +147,30 @@ EXTRAS = [0x2013, 0x2014, 0x2018, 0x2019, 0x201A, 0x201C, 0x201D, 0x201E,
 
 DIGITS = chars("0123456789")
 
-# (C name, file, pixel size, code points, what it is for)
+# (face file on the volume, Inter file, pixel size, code points, what it is
+# for). The order is GFX_FONT_* in tomatos/gfxlib.h, and the names are the
+# ones gfxload.c opens.
 FACES = [
-    ("ui",        "Inter-Regular.ttf",       13, LATIN1 + EXTRAS,
+    ("UI",        "Inter-Regular.ttf",       13, LATIN1 + EXTRAS,
      "menus, window bodies, the menu bar clock"),
-    ("ui_bold",   "Inter-SemiBold.ttf",      13, LATIN1 + EXTRAS,
+    ("UIBOLD",    "Inter-SemiBold.ttf",      13, LATIN1 + EXTRAS,
      "window titles, the focused app's name in the menu bar"),
-    ("small",     "Inter-Regular.ttf",       11, LATIN1 + EXTRAS,
+    ("SMALL",     "Inter-Regular.ttf",       11, LATIN1 + EXTRAS,
      "status lines, column headings, captions"),
-    ("large",     "Inter-SemiBold.ttf",      22, LATIN1 + EXTRAS,
+    ("LARGE",     "Inter-SemiBold.ttf",      22, LATIN1 + EXTRAS,
      "headings: the About window, the Clock's date"),
-    ("button",    "Inter-Regular.ttf",       24,
+    ("BUTTON",    "Inter-Regular.ttf",       24,
      DIGITS + chars(".,%ACx") + [0xB1],
      "the Calculator's digit and function keys"),
     # The operators are drawn larger and lighter than the digits: at the
     # digits' size Inter's division sign is a speck in a 54 pixel key.
-    ("op",        "Inter-Light.ttf",         36,
+    ("OP",        "Inter-Light.ttf",         36,
      chars("+=") + [0xD7, 0xF7, 0x2212],
      "the Calculator's operator keys"),
-    ("display",   "InterDisplay-Light.ttf",  48,
+    ("DISPLAY",   "InterDisplay-Light.ttf",  48,
      DIGITS + chars(" .,:-eEFhlor") + [0x2212],
      "the Clock's time and the Calculator's display"),
-    ("display_s", "InterDisplay-Light.ttf",  30,
+    ("DISPLYS",   "InterDisplay-Light.ttf",  30,
      DIGITS + chars(" .,:-eEFhlor") + [0x2212],
      "the Calculator's display when a number is too wide for 48"),
 ]
@@ -233,67 +258,49 @@ def c_bytes(data, per_line=16):
     return "\n".join(lines) if lines else "\t0"
 
 
-def write_face(name, fname, size, what, face, outdir):
+# The .TFN file: everything gfxload.c needs to hand out a gfx_font whose
+# arrays point straight into the file's own bytes, so loading a face is one
+# read and a check. All numbers little-endian, the layout docs/graphics.md
+# describes:
+#
+#   0    the header, 64 bytes (TFN_HEADER)
+#   64   the Latin-1 index, 256 signed 16-bit glyph numbers, -1 for none
+#   576  the glyph records, 12 bytes each, field for field a gfx_glyph
+#   ...  the coverage, w * h bytes per glyph, at the glyph's offset
+TFN_HEADER = struct.Struct("<4sIHHHHHHHhIIII24s")
+TFN_GLYPH = struct.Struct("<HBBbbHI")
+assert TFN_HEADER.size == 64 and TFN_GLYPH.size == 12
+
+
+def write_tfn(path, fname, size, face):
     glyphs = face["glyphs"]
     index = {g["code"]: i for i, g in enumerate(glyphs)}
     latin1 = [index.get(c, -1) for c in range(256)]
     # The subset faces have no '?', and drawing some arbitrary other glyph
     # in its place would be worse than drawing nothing.
     missing = index.get(ord("?"), -1)
+    cov = face["coverage"]
 
-    rows = []
+    lat_off = TFN_HEADER.size
+    gl_off = lat_off + 2 * 256
+    cov_off = gl_off + TFN_GLYPH.size * len(glyphs)
+    total = cov_off + len(cov)
+    name = ("%s %d" % (fname[:-4], size)).encode("ascii")[:23]
+
+    data = bytearray(TFN_HEADER.pack(
+        b"TFN1", total, size, face["ascent"], face["descent"],
+        face["ascent"] + face["descent"], face["cap_height"],
+        face["x_height"], len(glyphs), missing, lat_off, gl_off, cov_off,
+        len(cov), name))
+    data += struct.pack("<256h", *latin1)
     for g in glyphs:
-        rows.append("\t{ 0x%04X, %2d, %2d, %3d, %3d, %5d, %6d },"
-                    % (g["code"], g["w"], g["h"], g["left"], g["top"],
-                       g["advance"], g["offset"]))
-    lat = []
-    for i in range(0, 256, 16):
-        lat.append("\t" + ", ".join("%3d" % v for v in latin1[i:i + 16]) + ",")
-
-    path = os.path.join(outdir, "inter_%s.c" % name)
-    with open(path, "w") as f:
-        f.write(HEADER)
-        f.write("/* %s at %d pixels: %s.\n" % (fname[:-4], size, what))
-        f.write("*  %d glyphs, %d bytes of coverage. Inter is (c) 2016 The "
-                "Inter Project\n*  Authors, SIL Open Font License 1.1 -- see "
-                "LICENSE-Inter.txt beside this file. */\n"
-                % (len(glyphs), len(face["coverage"])))
-        f.write('#include <tomatos/gfxlib.h>\n#include <tomatos/gfxfonts.h>\n\n')
-        f.write("static const unsigned char coverage[%d] = {\n%s\n};\n\n"
-                % (max(1, len(face["coverage"])), c_bytes(face["coverage"])))
-        f.write("/* code, w, h, left, top, advance (1/64 px), offset */\n")
-        f.write("static const gfx_glyph glyphs[%d] = {\n%s\n};\n\n"
-                % (len(glyphs), "\n".join(rows)))
-        f.write("static const short latin1[256] = {\n%s\n};\n\n"
-                % "\n".join(lat))
-        f.write("const gfx_font font_%s = {\n" % name)
-        f.write('\t"%s %d",\n' % (fname[:-4], size))
-        f.write("\t%d,\t/* size        */\n" % size)
-        f.write("\t%d,\t/* ascent      */\n" % face["ascent"])
-        f.write("\t%d,\t/* descent     */\n" % face["descent"])
-        f.write("\t%d,\t/* line height */\n" % (face["ascent"] + face["descent"]))
-        f.write("\t%d,\t/* cap height  */\n" % face["cap_height"])
-        f.write("\t%d,\t/* x height    */\n" % face["x_height"])
-        f.write("\t%d,\t/* glyphs      */\n" % len(glyphs))
-        f.write("\tglyphs,\n\tcoverage,\n\tlatin1,\n")
-        f.write("\t%d\t/* drawn for a code point the face lacks%s */\n"
-                % (missing, ": '?'" if missing >= 0 else ", none"))
-        f.write("};\n")
-    return path
-
-
-def write_fonts_header(faces, path):
-    with open(path, "w") as f:
-        f.write(HEADER)
-        f.write("/* The anti-aliased faces the desktop draws with, one object "
-                "file each under\n*  user/lib/fonts/. Inter, SIL Open Font "
-                "License 1.1. */\n")
-        f.write("#ifndef TOMATOS_GFXFONTS_H\n#define TOMATOS_GFXFONTS_H\n\n")
-        f.write('#include <tomatos/gfxlib.h>\n\n')
-        for name, fname, size, _codes, what in faces:
-            f.write("extern const gfx_font font_%s;%s/* %s %d: %s */\n"
-                    % (name, " " * (12 - len(name)), fname[:-4], size, what))
-        f.write("\n#endif\n")
+        data += TFN_GLYPH.pack(g["code"], g["w"], g["h"], g["left"], g["top"],
+                               g["advance"], g["offset"])
+    data += cov
+    assert len(data) == total
+    with open(path, "wb") as f:
+        f.write(data)
+    return total
 
 
 # ---------------------------------------------------------------------------
@@ -799,6 +806,57 @@ def make_wallpaper():
 
 
 # ---------------------------------------------------------------------------
+#  The pictures as files
+# ---------------------------------------------------------------------------
+
+# A BITMAPFILEHEADER and a BITMAPV4HEADER, which is the subset gfxload.c
+# reads (docs/graphics.md): 24 bits per pixel uncompressed for a picture
+# without transparency, 32 bits with BI_BITFIELDS and an alpha mask for one
+# with. Written here rather than by Pillow, whose BMP writer has no alpha
+# mask in the header and so writes a 32-bit file other readers take for
+# opaque. Rows bottom-up, as BMP has them; the alpha straight, not
+# premultiplied -- the loader multiplies, with the rounding argb_words()
+# below uses, so the file draws to the bit like the compiled picture did.
+BMP_FILE = struct.Struct("<2sIHHI")
+BMP_V4 = struct.Struct("<IiiHHIIiiIIIIIII36sIII")
+assert BMP_FILE.size == 14 and BMP_V4.size == 108
+LCS_SRGB = 0x73524742
+
+
+def write_bmp(path, im):
+    w, h = im.size
+    if im.mode == "RGB":
+        bpp, compression, masks = 24, 0, (0, 0, 0, 0)
+    else:
+        im = im.convert("RGBA")
+        bpp, compression = 32, 3
+        masks = (0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000)
+    stride = (w * bpp // 8 + 3) & ~3
+    rows = []
+    px = im.load()
+    for y in range(h - 1, -1, -1):
+        row = bytearray()
+        for x in range(w):
+            p = px[x, y]
+            if bpp == 24:
+                row += bytes((p[2], p[1], p[0]))
+            else:
+                row += bytes((p[2], p[1], p[0], p[3]))
+        row += b"\0" * (stride - len(row))
+        rows.append(bytes(row))
+    off = BMP_FILE.size + BMP_V4.size
+    size = off + stride * h
+    with open(path, "wb") as f:
+        f.write(BMP_FILE.pack(b"BM", size, 0, 0, off))
+        f.write(BMP_V4.pack(BMP_V4.size, w, h, 1, bpp, compression,
+                            stride * h, 2835, 2835, 0, 0, masks[0], masks[1],
+                            masks[2], masks[3], LCS_SRGB, b"\0" * 36, 0, 0,
+                            0))
+        f.write(b"".join(rows))
+    return size
+
+
+# ---------------------------------------------------------------------------
 #  C output for the pictures
 # ---------------------------------------------------------------------------
 
@@ -852,23 +910,17 @@ class Assets:
                          im.height, what))
         self.bytes += len(data)
 
-    def rgb(self, name, im, what):
-        data = im.tobytes()
-        self.c.append("/* %s */\nconst unsigned char %s[%d] = {\n%s\n};\n"
-                      % (what, name, len(data), c_bytes(data)))
-        self.h.append("extern const unsigned char %s[%d];%s/* %s */"
-                      % (name, len(data), " " * 2, what))
-        self.bytes += len(data)
-
     def define(self, name, value, what):
         self.h.append("#define %-24s %4d   /* %s */" % (name, value, what))
 
     def write(self, c_path, h_path):
         with open(h_path, "w") as f:
             f.write(HEADER)
-            f.write("/* The pictures the desktop and its programs share (libgfx). Images are premultiplied "
-                    "0xAARRGGBB; alpha maps are\n*  8-bit coverage, tinted "
-                    "when drawn. */\n")
+            f.write("/* The pictures every program must be able to draw with "
+                    "no volume at all\n*  (libgfx); the rest are files in "
+                    "/SHARE/IMAGES, read by gfx_image_load().\n*  Images are "
+                    "premultiplied 0xAARRGGBB; alpha maps are 8-bit coverage, "
+                    "tinted\n*  when drawn. */\n")
             f.write("#ifndef TOMATOS_GFXASSETS_H\n#define TOMATOS_GFXASSETS_H\n\n")
             f.write('#include <tomatos/gfxlib.h>\n\n')
             f.write("\n".join(self.h))
@@ -932,6 +984,14 @@ def preview_sheet(faces_rendered, assets_list, path):
     sheet.save(path)
 
 
+# The pictures that become files, by the name on the volume. The names are
+# fixed: the desktop and its apps open them by these names (docs/graphics.md).
+# TRANSITIONAL marks the ones that are also still compiled into gfxassets.c,
+# because code outside libgfx names the compiled picture until it loads the
+# file instead; they leave gfxassets.c when nothing names them any more.
+TRANSITIONAL = "also compiled in until the apps load the file"
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--preview", metavar="DIR",
@@ -940,25 +1000,29 @@ def main():
 
     fontdir = fetch_inter()
 
-    lib_fonts = os.path.join(REPO, "user", "lib", "fonts")
-    os.makedirs(lib_fonts, exist_ok=True)
+    share = os.path.join(REPO, "sysroot", "SHARE")
+    fonts_dir = os.path.join(share, "FONTS")
+    images_dir = os.path.join(share, "IMAGES")
+    os.makedirs(fonts_dir, exist_ok=True)
+    os.makedirs(images_dir, exist_ok=True)
+
     rendered = []
     total = 0
     for name, fname, size, codes, what in FACES:
         face = render_face(os.path.join(fontdir, fname), size, codes)
-        path = write_face(name, fname, size, what, face, lib_fonts)
-        total += len(face["coverage"]) + 12 * len(face["glyphs"]) + 512
+        path = os.path.join(fonts_dir, name + ".TFN")
+        n = write_tfn(path, fname, size, face)
+        total += n
         rendered.append((name, face))
-        print("  FONT    %s  (%d glyphs)" % (os.path.relpath(path, REPO),
-                                             len(face["glyphs"])))
-    write_fonts_header(FACES, os.path.join(REPO, "user", "include", "tomatos",
-                                           "gfxfonts.h"))
+        print("  FONT    %s  (%d glyphs, %d bytes)"
+              % (os.path.relpath(path, REPO), len(face["glyphs"]), n))
     with open(os.path.join(fontdir, "LICENSE.txt"), "rb") as src, \
-         open(os.path.join(lib_fonts, "LICENSE-Inter.txt"), "wb") as dst:
+         open(os.path.join(fonts_dir, "LICENSE.TXT"), "wb") as dst:
         dst.write(src.read())
 
     a = Assets()
     shown = []
+    files = []
 
     cursor, (hx, hy) = make_cursor()
     a.image("img_cursor", cursor, "the pointer, tip at its hotspot")
@@ -967,25 +1031,30 @@ def main():
     shown.append(("cursor", cursor))
 
     bold = os.path.join(fontdir, "Inter-Bold.ttf")
-    for name, fn, what in (("img_dock_files", icon_files, "Files"),
-                           ("img_dock_calc", icon_calculator, "Calculator"),
-                           ("img_dock_clock", icon_clock, "Clock"),
-                           ("img_dock_activity", icon_activity, "Activity"),
-                           ("img_dock_help", lambda: icon_help(bold), "Help"),
-                           ("img_dock_console", lambda: icon_console(bold),
-                            "Return to Console")):
+    for name, bmp, fn, what in (
+            ("img_dock_files", "FILES", icon_files, "Files"),
+            ("img_dock_calc", "CALC", icon_calculator, "Calculator"),
+            ("img_dock_clock", "CLOCK", icon_clock, "Clock"),
+            ("img_dock_activity", "ACTIVITY", icon_activity, "Activity"),
+            ("img_dock_help", "WELCOME", lambda: icon_help(bold), "Help"),
+            ("img_dock_console", "TERMINAL", lambda: icon_console(bold),
+             "Terminal")):
         im = fn()
-        a.image(name, im, "dock icon: " + what)
+        a.image(name, im, "dock icon: %s, %s.BMP; %s" % (what, bmp,
+                                                        TRANSITIONAL))
+        files.append((bmp, im))
         shown.append((name, im))
 
     tom = make_tomato_colour(96)
-    a.image("img_tomato96", tom, "the logo, for the About window")
+    a.image("img_tomato96", tom, "the logo, TOMATO96.BMP; " + TRANSITIONAL)
+    files.append(("TOMATO96", tom))
     shown.append(("tomato96", tom))
     tom32 = make_tomato_colour(32)
-    a.image("img_tomato32", tom32, "the logo, small")
+    a.image("img_tomato32", tom32, "the logo, TOMATO32.BMP; " + TRANSITIONAL)
+    files.append(("TOMATO32", tom32))
     shown.append(("tomato32", tom32))
     disk = make_disk(64)
-    a.image("img_disk64", disk, "a volume, on the desktop")
+    files.append(("DISK64", disk))
     shown.append(("disk", disk))
     disk = make_disk(16)
     a.image("img_disk16", disk, "a volume, in the Files sidebar")
@@ -1012,17 +1081,25 @@ def main():
         a.alpha("mask_" + kind, m, kind + " mark")
         shown.append((kind, m))
 
+    # The wallpaper is small, WP_W x WP_H, and the desktop scales it up to
+    # the screen once at start (user/gui/desk.c): nothing in it is fine
+    # enough to need the pixels, and the file stays at 95 KB.
     wp = make_wallpaper()
-    a.rgb("wallpaper_rgb", wp, "the wallpaper, %dx%d RGB" % (WP_W, WP_H))
-    a.define("WALLPAPER_W", WP_W, "the wallpaper source")
-    a.define("WALLPAPER_H", WP_H, "")
+    files.append(("WALLPAPR", wp))
     shown.append(("wallpaper", wp.convert("RGBA")))
+
+    for bmp, im in files:
+        path = os.path.join(images_dir, bmp + ".BMP")
+        n = write_bmp(path, im)
+        total += n
+        print("  BMP     %s  (%dx%d, %d bytes)"
+              % (os.path.relpath(path, REPO), im.width, im.height, n))
 
     a.write(os.path.join(REPO, "user", "lib", "gfxassets.c"),
             os.path.join(REPO, "user", "include", "tomatos", "gfxassets.h"))
     print("  IMG     user/lib/gfxassets.c  (%d bytes of pictures)" % a.bytes)
-    print("  total   about %d KiB of initialised data" %
-          ((total + a.bytes) // 1024))
+    print("  total   %d KiB in files, %d KiB compiled" %
+          (total // 1024, a.bytes // 1024))
 
     if args.preview:
         os.makedirs(args.preview, exist_ok=True)
