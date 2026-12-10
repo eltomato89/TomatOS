@@ -285,10 +285,12 @@ static void test_malloc(void)
 	/* More than the address space below the framebuffer window: the
 	*  kernel refuses the break, sbrk() reports ENOMEM, malloc() 0. The
 	*  size is volatile for the same reason as the snprintf text above --
-	*  GCC knows it is absurd, which is the point. */
+	*  GCC knows it is absurd, which is the point. The pointer is volatile
+	*  too: a malloc() whose result is only compared with 0 and freed may
+	*  be removed altogether, and GCC 15 does that and calls it non-null. */
 	{
 		volatile size_t absurd = 0xC0000000u;
-		void *huge;
+		void *volatile huge;
 
 		errno = 0;
 		huge = malloc(absurd);

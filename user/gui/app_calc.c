@@ -71,7 +71,10 @@ static const unsigned long long p10[19] =
 
 static int calc_err;
 
-static unsigned long long uabs(long long v)
+/* The magnitude of v, LLONG_MIN included. Not called uabs(): GCC 15 knows
+*  a built-in of that name (C2y's, unsigned int uabs(int)) and warns about
+*  any other declaration of it. */
+static unsigned long long mag(long long v)
 {
 	return v < 0 ? (unsigned long long)(-(v + 1)) + 1 : (unsigned long long)v;
 }
@@ -88,7 +91,7 @@ static int ndigits(unsigned long long v)
 /* m / 10^k, rounded half away from zero. */
 static long long div_round(long long m, int k)
 {
-	unsigned long long a = uabs(m);
+	unsigned long long a = mag(m);
 	unsigned long long r;
 	unsigned long long q;
 
@@ -113,7 +116,7 @@ static dnum norm(dnum d)
 		return d;
 	}
 
-	n = ndigits(uabs(d.m));
+	n = ndigits(mag(d.m));
 	if(n > KEEP_DIGITS)
 	{
 		d.m = div_round(d.m, n - KEEP_DIGITS);
@@ -121,15 +124,15 @@ static dnum norm(dnum d)
 	}
 	for(;;)
 	{
-		if(uabs(d.m) % 10 != 0 || d.m == 0)
+		if(mag(d.m) % 10 != 0 || d.m == 0)
 			break;
 		d.m = div_round(d.m, 1);
 		d.e++;
 	}
 
-	if(d.e + ndigits(uabs(d.m)) > 100)
+	if(d.e + ndigits(mag(d.m)) > 100)
 		calc_err = 1;
-	if(d.e + ndigits(uabs(d.m)) < -99)
+	if(d.e + ndigits(mag(d.m)) < -99)
 	{
 		d.m = 0;
 		d.e = 0;
@@ -139,7 +142,7 @@ static dnum norm(dnum d)
 
 static dnum cut(dnum d, int digits)
 {
-	int n = ndigits(uabs(d.m));
+	int n = ndigits(mag(d.m));
 
 	if(n > digits)
 	{
@@ -165,7 +168,7 @@ static dnum d_add(dnum a, dnum b)
 	lo = (a.e >= b.e) ? b : a;
 	k = hi.e - lo.e;
 
-	while(k > 0 && uabs(hi.m) < p10[17])
+	while(k > 0 && mag(hi.m) < p10[17])
 	{
 		hi.m *= 10;
 		hi.e--;
@@ -217,15 +220,15 @@ static dnum d_div(dnum a, dnum b)
 		return a;
 
 	b = cut(b, 9);
-	den = uabs(b.m);
-	while(uabs(a.m) < p10[17])
+	den = mag(b.m);
+	while(mag(a.m) < p10[17])
 	{
 		a.m *= 10;
 		a.e--;
 	}
 
-	q = uabs(a.m) / den;
-	rem = uabs(a.m) % den;
+	q = mag(a.m) / den;
+	rem = mag(a.m) % den;
 	if(rem * 2 >= den)
 		q++;
 
@@ -303,7 +306,7 @@ static void format(dnum v, char *out, int size)
 		return;
 	}
 
-	n = snprintf(dig, sizeof dig, "%llu", uabs(v.m));
+	n = snprintf(dig, sizeof dig, "%llu", mag(v.m));
 	lead = n - 1 + v.e;              /* the power of ten of the first digit */
 	if(v.m < 0)
 		strlcpy(out, "-", size);
