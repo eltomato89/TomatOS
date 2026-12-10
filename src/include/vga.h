@@ -40,30 +40,8 @@ extern uint8_t *vga_framebuffer(void);
 *  so components run 0..63, not 0..255. */
 extern void vga_palette(uint8_t index, uint8_t r, uint8_t g, uint8_t b);
 
-/* --- Drawing (vgadraw.c) -------------------------------------------------
-*  Everything clips against the screen edges, so a caller may pass
-*  coordinates that lie partly or wholly outside without checking first. */
-
-extern void vga_clear(uint8_t colour);
-extern void vga_pixel(int x, int y, uint8_t colour);
-extern uint8_t vga_pixel_at(int x, int y);
-extern void vga_hline(int x, int y, int len, uint8_t colour);
-extern void vga_vline(int x, int y, int len, uint8_t colour);
-extern void vga_line(int x0, int y0, int x1, int y1, uint8_t colour);
-extern void vga_rect(int x, int y, int w, int h, uint8_t colour);
-extern void vga_fill(int x, int y, int w, int h, uint8_t colour);
-extern void vga_circle(int cx, int cy, int radius, uint8_t colour);
-extern void vga_disc(int cx, int cy, int radius, uint8_t colour);
-
-/* Text through the built-in 8x8 font. A colour of 0xFF for bg means
-*  transparent, so glyphs can be drawn over a picture. */
-extern void vga_char(int x, int y, char c, uint8_t fg, uint8_t bg);
-extern void vga_string(int x, int y, const char *s, uint8_t fg, uint8_t bg);
-
-/* --- The font (font8x8.c) ------------------------------------------------ */
-#define FONT_WIDTH   8
-#define FONT_HEIGHT  8
-/* One byte per row, most significant bit leftmost. Entries 0..127. */
-extern const uint8_t font8x8[128][FONT_HEIGHT];
+/* The drawing routines (vgadraw.c) and their 8x8 font went with the
+*  kernel shell's "gfx" demo in v0.9; /BIN/GFX.ELF draws on the framebuffer
+*  instead (docs/commands.md). */
 
 #endif
