@@ -33,6 +33,11 @@ extern struct cpu_features cpu_features;
 *  checkCPUID() has established that there is a CPUID to ask. */
 extern void cpu_init(void);
 
+/* 1 when IA32_PAT entry 1 has been made write-combining, so that a page
+*  table entry with PWT set and PCD clear maps WC memory. vmm_fb_flags() is
+*  the only place that should need to ask. */
+extern int cpu_pat_wc(void);
+
 /* THE FPU STATE OF A TASK is the 512 bytes FXSAVE writes. It belongs to the
 *  task, not to the processor: two programs that both use floating point
 *  would otherwise compute with each other's registers. The scheduler keeps

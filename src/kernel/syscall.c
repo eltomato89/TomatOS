@@ -2995,18 +2995,16 @@ static int sys_truncate(struct regs *r)
 *      is refused if anybody already has it, which makes fbcon.c the second
 *      opinion on the ownership this file records.
 *
-*  THE CACHING FLAGS ARE THE ONES vmm_map_mmio() ARGUES FOR, and the argument
-*  is not this file's to re-run: PAGE_NOCACHE with PAGE_WRITETHROUGH, i.e. the
-*  strongest uncached type available without PAT or MTRR setup. A framebuffer
-*  left write-back is the classic bug where the picture updates late or only
-*  when something else evicts the line -- the writes sit in the cache and the
-*  card has no way to be told. PCD forbids caching; PWT is set alongside it so
-*  the entry names fully uncached UC rather than the weaker UC- of the default
-*  PAT layout. Exactly what the kernel's own mapping of the same frames uses,
-*  which is the point: two mappings of one device with different cacheability
-*  is an architecturally undefined thing to do, and it would be undefined in a
-*  direction nobody could debug -- the console and the program disagreeing
-*  about pixels neither of them wrote.
+*  THE CACHING FLAGS COME FROM vmm_fb_flags(), and the argument is not this
+*  file's to re-run: write-combining where cpu.c could program the PAT, plain
+*  uncached where it could not, never write-back. A framebuffer left
+*  write-back is the classic bug where the picture updates late or only when
+*  something else evicts the line -- the writes sit in the cache and the card
+*  has no way to be told. The same helper picks the console's mapping of the
+*  same frames (vmm_map_fb()), which is the point: two mappings of one device
+*  with different cacheability is an architecturally undefined thing to do,
+*  and it would be undefined in a direction nobody could debug -- the console
+*  and the program disagreeing about pixels neither of them wrote.
 *
 *  PAGE_USER is what the kernel's mapping does not have, and it is the whole
 *  difference. It is added here only after the address, the range and the size
@@ -3112,8 +3110,7 @@ static int sys_mapfb(struct regs *r)
 		return SYS_EBUSY;
 	}
 
-	mapflags = PAGE_PRESENT | PAGE_WRITE | PAGE_USER
-	           | PAGE_NOCACHE | PAGE_WRITETHROUGH;
+	mapflags = PAGE_PRESENT | PAGE_WRITE | PAGE_USER | vmm_fb_flags();
 
 	for(off = 0; off < bytes; off += PAGE_SIZE)
 	{

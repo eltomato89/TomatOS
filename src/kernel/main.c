@@ -4738,6 +4738,13 @@ static uint32_t gfx_fb_read(int x, int y)
 
 	p = p + (uint32_t)y * fbcon_pitch() + (uint32_t)x * bytes;
 
+	/* The framebuffer is write-combining where the processor has a PAT
+	*  (cpu.c), and WC stores may still sit in the combining buffer when the
+	*  read is issued. A locked instruction drains the buffers; without it
+	*  the test could read a pixel the card has not been sent yet and
+	*  report a fault that is not there. */
+	__asm__ __volatile__ ("lock; orl $0, (%%esp)" : : : "memory");
+
 	value = 0;
 	for(i = 0; i < bytes; i++)
 	{
