@@ -317,27 +317,37 @@ proc *proc_self(void)
 	return proc_tab[pid];
 }
 
-void proc_release(int pid)
+/* Takes pid's proc out of the table and, in the same step with interrupts
+*  off, has sysproc_task_ending() fix how the program ended and put a
+*  record that is not ready yet into its parent's exits[]. One step,
+*  because of the slot: once the proc is out of the table, a spawn may give
+*  the slot to a new program, and a record pushed after that would be one
+*  for the new program's pid -- the parent's waitpid() for its new child
+*  would take the old one's end. The proc, now the caller's alone, or 0. */
+static proc *proc_claim(int pid)
 {
 	unsigned long irq;
-	kfile *f;
-	proc  *p;
-	int    aborted;
-	int    i;
-
-	if (pid < 0 || pid >= MAX_TASKS) return;
+	proc *p;
 
 	irq = irq_save();
 	p = proc_tab[pid];
 	proc_tab[pid] = 0;
+	if (p != 0) sysproc_task_ending(p);
 	irq_restore(irq);
 
-	if (p == 0) return;
+	return p;
+}
 
-	/* The parent first, while the proc still says who it is. */
-	sysproc_task_gone(p);
-	tty_task_gone(pid);
-	syswin_task_gone(pid);
+/* Everything after the claim, with interrupts on: the terminal, the
+*  windows, the descriptors, and only then the parent. */
+static void proc_finish(proc *p)
+{
+	kfile *f;
+	int    aborted;
+	int    i;
+
+	tty_task_gone(p->pid);
+	syswin_task_gone(p->pid);
 
 	/* How it ended decides how its descriptors end (kfile.aborted), and
 	*  the proc is the one place that knows: sys_exit() records a status
@@ -354,7 +364,24 @@ void proc_release(int pid)
 		if (f != 0) kfile_drop(f, aborted);
 	}
 
+	/* The parent last. A parent that waits for its child and then renames
+	*  the file the child wrote its output to -- a file the child never
+	*  closed, as most programs never close their stdout -- must find it
+	*  closed, and a socket the child held must be closed too. Told before
+	*  the loop above, the parent could run in between and get EBUSY. */
+	sysproc_task_gone(p);
+
 	free(p);
+}
+
+void proc_release(int pid)
+{
+	proc *p;
+
+	if (pid < 0 || pid >= MAX_TASKS) return;
+
+	p = proc_claim(pid);
+	if (p != 0) proc_finish(p);
 }
 
 void proc_note_exit(int status)

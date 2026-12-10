@@ -119,13 +119,17 @@ struct kfile
 #define PROC_FD_CLOEXEC  TOS_FD_CLOEXEC
 
 /* What a parent learns about a child that ended, for waitpid(). Written by
-*  sysproc_task_gone() into the PARENT's proc. */
+*  sysproc_task_ending() into the PARENT's proc when the child's proc is
+*  claimed for release, and made ready by sysproc_task_gone() once the
+*  child's descriptors are closed. Until then waitpid() does not hand it
+*  out, but knows from it that there is a child to wait for. */
 typedef struct
 {
 	int      pid;
 	uint32_t gen;
 	int      status;            /* TOS_W_EXITCODE() or TOS_W_SIGNALED()  */
 	int      used;
+	int      ready;             /* the child's descriptors are closed    */
 } proc_exitrec;
 
 #define PROC_EXITREC_MAX  8
@@ -155,7 +159,7 @@ typedef struct proc
 	/* How the program ended, when it said so itself: TOS_W_EXITCODE() of
 	*  the value it passed to exit(), set by sys_exit() just before the
 	*  release -- which runs before the task manager records the status,
-	*  so sysproc_task_gone() could not find it there. -1 for a program
+	*  so sysproc_task_ending() could not find it there. -1 for a program
 	*  that was aborted (a fault, Ctrl+C, kill()); for those the task
 	*  manager's abort reason is already recorded when the reaper
 	*  releases the proc. */
@@ -236,8 +240,19 @@ extern kfile *fdcon_open(void);
 
 /* --- hooks into the parts that keep per-process state of their own -------- */
 
-/* sysproc.c: the program behind p is ending; record its status for the
-*  parent. Called by proc_release() before the descriptors are closed. */
+/* sysproc.c: the program behind p is ending. Its status is fixed and a
+*  record that is not ready yet goes into the parent's exits[]. Called by
+*  proc_release() with interrupts off, in the same step that takes p out of
+*  the table, so that there is no moment in which the child is neither in
+*  the table nor known to its parent -- and none in which its slot can be
+*  given to a new program before the record is there. */
+extern void sysproc_task_ending(proc *p);
+
+/* sysproc.c: every descriptor of the program behind p is closed; the
+*  record becomes one waitpid() hands out, and the parent is woken. Called
+*  by proc_release() last, before p is freed. A parent that waited for the
+*  child can then rename or delete a file the child had open, and finds a
+*  socket the child held closed. */
 extern void sysproc_task_gone(proc *p);
 
 /* tty.c: undo terminal settings the program made. */

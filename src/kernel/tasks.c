@@ -2387,10 +2387,11 @@ int taskmgr_task_state(int pid)
 //
 //For waitpid() (sysproc.c), which tells a parent HOW its child ended: by a
 //signal, and which one, and a page fault is not the same answer as Ctrl+C.
-//The parent's exit record is written when the child's proc is released, and
-//that always happens before the slot can be given to anybody else --
-//proc_slot_recycled() runs ahead of everything occupy_slot() clears -- so
-//the text read here is still the dead task's own. A pointer into the table
+//The status in the parent's exit record is fixed when the child's proc is
+//claimed for release, and that always happens before the slot can be given
+//to anybody else -- proc_slot_recycled() runs ahead of everything
+//occupy_slot() clears -- so the text read here is still the dead task's
+//own. A pointer into the table
 //rather than a copy, because the one caller only compares it.
 const char *taskmgr_task_error(int pid)
 {

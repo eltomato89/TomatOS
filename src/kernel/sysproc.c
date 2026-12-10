@@ -10,12 +10,14 @@
 *
 *  HOW A PARENT LEARNS ABOUT A CHILD. When a program ends, however it ends,
 *  its proc is released -- by sys_exit() for a program that exits, by the
-*  reaper for one that was aborted -- and the release calls
-*  sysproc_task_gone() while the proc still says who the parent is. That
-*  writes an exit record into the PARENT's proc (exits[], PROC_EXITREC_MAX
-*  of them) and wakes the parent, which may be waiting in waitpid(). There
-*  are no zombies in the task table: the record is all that is left of the
-*  child, and waitpid() takes it.
+*  reaper for one that was aborted -- in two steps. Taking the proc out of
+*  the table calls sysproc_task_ending(), which writes an exit record into
+*  the PARENT's proc (exits[], PROC_EXITREC_MAX of them) that is not ready
+*  yet. Once every descriptor of the child is closed, sysproc_task_gone()
+*  makes it ready and wakes the parent, which may be waiting in waitpid().
+*  So a parent that has waited for its child finds the child's files closed
+*  and can rename them. There are no zombies in the task table: the record
+*  is all that is left of the child, and waitpid() takes it.
 *
 *  A parent that never calls waitpid() is not punished for it beyond
 *  losing old answers: when its exits[] are full, the oldest record is
@@ -68,12 +70,12 @@ extern char *exception_messages[];
 *
 *  The first four are a child spawnv() started and has not seen end yet.
 *  waitpid() has to know whether there is a child to wait for at all --
-*  ECHILD, rather than waiting for ever -- and the child's proc does not
-*  answer that reliably: proc_release() takes the proc out of the table
-*  first and calls sysproc_task_gone() after, so for a moment a child that
-*  is ending is neither alive nor recorded. pending is set when spawnv()
-*  hands out the pid and cleared in the same critical section that writes
-*  the exit record, which leaves no such moment.
+*  ECHILD, rather than waiting for ever. pending says so without asking
+*  how far the child's end has got: it is set when spawnv() hands out the
+*  pid and cleared in the same critical section that writes the exit
+*  record, and proc_release() takes the proc out of the table in that same
+*  section too (sysproc_task_ending()), so a child is always in at least
+*  one of the places sysproc_has_child() looks.
 *
 *  The last two are kill()'s: which signal ended the task, for the status
 *  its parent is given. Keyed by the generation, like everything that
@@ -111,8 +113,10 @@ static void sysproc_irq_restore(unsigned long flags)
 /* ------------------------------------------------------------------ */
 
 /* A record at the end of the parent's exits[], dropping the oldest when
-*  they are full. Interrupts off. exits[] is kept in order of arrival with
-*  the used entries first, so that waitpid(-1) hands out the oldest. */
+*  they are full. Not ready yet: the child's descriptors are still open
+*  (sysproc_task_gone() makes it ready). Interrupts off. exits[] is kept in
+*  order of arrival with the used entries first, so that waitpid(-1) hands
+*  out the oldest. */
 static void exitrec_push(proc *parent, int pid, uint32_t gen, int status)
 {
 	int n;
@@ -132,35 +136,83 @@ static void exitrec_push(proc *parent, int pid, uint32_t gen, int status)
 	parent->exits[n].gen    = gen;
 	parent->exits[n].status = status;
 	parent->exits[n].used   = 1;
+	parent->exits[n].ready  = 0;
 }
 
-/* Takes the oldest record for pid (-1: for any child) out of exits[].
-*  Interrupts off. 1 and *out filled in, or 0. */
+/* Entry i out of exits[], the ones behind it moved up. Interrupts off. */
+static void exitrec_remove(proc *self, int i)
+{
+	int j;
+
+	for (j = i + 1; j < PROC_EXITREC_MAX; j++)
+		self->exits[j - 1] = self->exits[j];
+	memset(&self->exits[PROC_EXITREC_MAX - 1], 0, sizeof(proc_exitrec));
+}
+
+/* Takes the oldest ready record for pid (-1: for any child) out of
+*  exits[]. Interrupts off. 1 and *out filled in, or 0. */
 static int exitrec_take(proc *self, int pid, proc_exitrec *out)
 {
 	int i;
-	int j;
 
 	for (i = 0; i < PROC_EXITREC_MAX && self->exits[i].used; i++)
 	{
+		if (!self->exits[i].ready) continue;
 		if (pid >= 0 && self->exits[i].pid != pid) continue;
 
 		*out = self->exits[i];
-		for (j = i + 1; j < PROC_EXITREC_MAX; j++)
-			self->exits[j - 1] = self->exits[j];
-		memset(&self->exits[PROC_EXITREC_MAX - 1], 0, sizeof(proc_exitrec));
+		exitrec_remove(self, i);
 		return 1;
 	}
 	return 0;
 }
 
-/* Every record for pid, gone. Interrupts off. */
+/* Every record for pid, ready or not, gone. Interrupts off. */
 static void exitrec_drop(proc *self, int pid)
 {
-	proc_exitrec unused;
+	int i;
 
-	while (exitrec_take(self, pid, &unused))
-		;
+	i = 0;
+	while (i < PROC_EXITREC_MAX && self->exits[i].used)
+	{
+		if (self->exits[i].pid == pid)
+			exitrec_remove(self, i);
+		else
+			i++;
+	}
+}
+
+/* Is there a record for pid (-1: for any child) that is not ready yet --
+*  a child that has ended and is still closing its descriptors? Interrupts
+*  off. */
+static int exitrec_closing(proc *self, int pid)
+{
+	int i;
+
+	for (i = 0; i < PROC_EXITREC_MAX && self->exits[i].used; i++)
+	{
+		if (self->exits[i].ready) continue;
+		if (pid < 0 || self->exits[i].pid == pid) return 1;
+	}
+	return 0;
+}
+
+/* Makes the record of the child pid in generation gen ready. 1 when there
+*  was one; 0 when it was dropped meanwhile -- exits[] overflowed, or
+*  spawnv() gave the slot to a new child of the same parent. Interrupts
+*  off. */
+static int exitrec_ready(proc *self, int pid, uint32_t gen)
+{
+	int i;
+
+	for (i = 0; i < PROC_EXITREC_MAX && self->exits[i].used; i++)
+	{
+		if (self->exits[i].pid != pid || self->exits[i].gen != gen)
+			continue;
+		self->exits[i].ready = 1;
+		return 1;
+	}
+	return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -404,29 +456,56 @@ static int sysproc_status(proc *p)
 	return TOS_W_SIGNALED(sysproc_abort_signal(taskmgr_task_error(p->pid)));
 }
 
-/* proc.c, from proc_release(): the program behind p is ending. Tells its
-*  parent, if the parent is still there. */
-void sysproc_task_gone(proc *p)
+/* The parent of the program behind p, if it is still there. Interrupts
+*  off. */
+static proc *sysproc_parent_of(proc *p)
 {
-	const void *chan;
+	proc *parent;
+
+	parent = (p->parent >= 0) ? proc_of(p->parent) : 0;
+	if (parent != 0 && parent->gen != p->parent_gen) parent = 0;
+	return parent;
+}
+
+/* proc.c, from proc_release(), with interrupts off and in the step that
+*  takes p out of the table: the program behind p is ending. Its status is
+*  fixed now, while the slot's words (taskmgr_task_error()) are still its
+*  own, and its parent gets a record that is not ready yet. */
+void sysproc_task_ending(proc *p)
+{
 	unsigned long irq;
 	proc *parent;
 	int status;
 
 	status = sysproc_status(p);
-	chan   = 0;
 
 	irq = sysproc_irq_save();
 
 	if (slots[p->pid].gen == p->gen) slots[p->pid].pending = 0;
 	if (slots[p->pid].kill_gen == p->gen) slots[p->pid].kill_sig = 0;
 
-	parent = (p->parent >= 0) ? proc_of(p->parent) : 0;
-	if (parent != 0 && parent->gen == p->parent_gen)
-	{
-		exitrec_push(parent, p->pid, p->gen, status);
+	parent = sysproc_parent_of(p);
+	if (parent != 0) exitrec_push(parent, p->pid, p->gen, status);
+
+	sysproc_irq_restore(irq);
+}
+
+/* proc.c, from proc_release(), once the program behind p has no
+*  descriptor left: its record becomes one waitpid() hands out, and the
+*  parent hears of it. */
+void sysproc_task_gone(proc *p)
+{
+	const void *chan;
+	unsigned long irq;
+	proc *parent;
+
+	chan = 0;
+
+	irq = sysproc_irq_save();
+
+	parent = sysproc_parent_of(p);
+	if (parent != 0 && exitrec_ready(parent, p->pid, p->gen))
 		chan = &parent->exits;
-	}
 
 	sysproc_irq_restore(irq);
 
@@ -436,7 +515,7 @@ void sysproc_task_gone(proc *p)
 }
 
 /* Whether self has a child -- pid, or any for -1 -- that has not ended yet,
-*  or is ending and has not been recorded. Interrupts off. */
+*  or has ended and is still closing its descriptors. Interrupts off. */
 static int sysproc_has_child(proc *self, int pid)
 {
 	sysproc_slot *s;
@@ -444,6 +523,9 @@ static int sysproc_has_child(proc *self, int pid)
 	int first;
 	int last;
 	int i;
+
+	/* Ended, recorded, and not ready for waitpid() yet. */
+	if (exitrec_closing(self, pid)) return 1;
 
 	first = (pid >= 0) ? pid : 0;
 	last  = (pid >= 0) ? pid : MAX_TASKS - 1;
