@@ -47,13 +47,13 @@
 
 typedef struct tls_conn tls_conn;
 
-/* The roots a certificate chain must end in: Mozilla's list, generated into
-*  user/lib/tls/trust_anchors.c by tools/gen-trust-anchors.py. Declared with
-*  BearSSL's type only where BearSSL's header is included. */
-#ifdef BR_BEARSSL_H__
-extern const br_x509_trust_anchor *const tls_trust_anchors;
-extern const size_t tls_trust_anchors_count;
-#endif
+/* The roots a certificate chain must end in are read from files the first
+*  time a connection checks one: /SHARE/TLS/CACERTS.PEM (Mozilla's list,
+*  shipped) and, if there is one, /ETC/TLS/CACERTS.PEM (the user's own).
+*  tls_use_roots() makes path the only file read instead; it must be called
+*  before that first connection. 0, or -1 when it is too late or path is
+*  empty. */
+int tls_use_roots(const char *path);
 
 /* Starts a client handshake on a connected, non-blocking socket. host is the
 *  name the certificate must be issued for, and is sent to the server (SNI)

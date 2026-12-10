@@ -1,13 +1,15 @@
 # ============================================================================
 #  The network programs: fetch, and the libraries under it
 #
-#  fetch is a boot module (USER_PROGS in the Makefile). Under it are three
-#  libraries that a browser will want as well:
+#  fetch is a program in /BIN (USER_PROGS in the Makefile). Under it are
+#  three libraries that a browser will want as well:
 #
 #    user/lib/http   URLs, the request, the response parser, and the step
 #                    function that drives one GET over a non-blocking socket
 #    user/lib/tls    BearSSL's client engine driven over that socket without
-#                    waiting, and the generated root certificates
+#                    waiting; the root certificates it checks against are
+#                    files, /SHARE/TLS/CACERTS.PEM and /ETC/TLS/CACERTS.PEM,
+#                    read the first time a connection needs them
 #    BearSSL         the TLS library itself, vendored unmodified in
 #                    third_party/bearssl -- TOMATOS.txt there says where it
 #                    came from, why it was chosen, and what each setting
@@ -74,13 +76,13 @@ $(BEARSSL_A): $(BEARSSL_OBJS)
 # --- http and tls -------------------------------------------------------------
 #
 # Two plain objects rather than archives: every program that links one uses
-# all of it. tls.c and trust_anchors.c include BearSSL's header; nothing
-# else needs its directory on the include path, so it is added to
-# USER_CFLAGS for these two objects alone. A target-specific "+=" appends to
+# all of it. tls.c includes BearSSL's header; nothing else needs its
+# directory on the include path, so it is added to USER_CFLAGS for that
+# object alone. A target-specific "+=" appends to
 # whatever the variable holds when the object is compiled, so it does not
 # matter that the Makefile defines USER_CFLAGS after this file is read.
 USER_HTTP_OBJ  := $(USER_OBJ_DIR)/lib/http/http.o
-USER_TLS_OBJS  := $(USER_OBJ_DIR)/lib/tls/tls.o $(USER_OBJ_DIR)/lib/tls/trust_anchors.o
+USER_TLS_OBJS  := $(USER_OBJ_DIR)/lib/tls/tls.o
 
 $(USER_TLS_OBJS): USER_CFLAGS += -I $(BEARSSL_DIR)/inc
 

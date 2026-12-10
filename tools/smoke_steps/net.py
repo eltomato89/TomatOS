@@ -1,11 +1,18 @@
-"""Smoke steps for fetch (v0.8).
+"""Smoke steps for fetch (v0.8) and its roots in files (v0.9).
 
 The first four check what fetch shows: a chunked page over HTTP, a page
 over TLS without checking the certificate (-k), the same page with the
-check -- which has to fail, since the test's certificate is signed by
-nobody the built-in roots know -- and a redirect from HTTP to HTTPS. They
-lived in smoke-test.py until v0.9 moved them here, next to the rest, so
-that the TLS changes of v0.9 touch this file only.
+check, and a redirect from HTTP to HTTPS.
+
+Since v0.9 the roots a certificate is checked against are files:
+/SHARE/TLS/CACERTS.PEM (Mozilla's list, shipped) and /ETC/TLS/CACERTS.PEM
+(the user's own, if there is one). prepare() copies the test server's
+self-made certificate into the second one on the image before it boots,
+so the checked fetch has to SUCCEED -- the certificate is a root the user
+added. "fetch -A /SHARE/TLS/CACERTS.PEM" then checks against the shipped
+list alone, which has to fail with "not signed by any authority". Booted
+from the USB stick that is also a test of stage 2: the file added after
+the build has to lie inside what it loads into the RAM disk.
 
 The others check the two things fetch does besides, both of which moved
 onto newlib's calls:
@@ -25,10 +32,16 @@ onto newlib's calls:
 fsck.fat (zz_fsck.py) then checks the volume with the file on it.
 """
 
+import importlib.util
 import os
 import shutil
 import subprocess
 import urllib.request
+
+_spec = importlib.util.spec_from_file_location(
+    "smoke_steps__keys", os.path.join(os.path.dirname(__file__), "_keys.py"))
+keys = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(keys)
 
 # Lower case and too long for 8.3, so fetch creates it with a long name.
 SAVED_NAME = "fetch-page.txt"
@@ -48,7 +61,7 @@ def console(servers):
             ("fetch -k https://10.0.2.2:%d/page" % servers.tls_port,
              ["TLS 1.2", "HTTP/1.1 200 OK", last]),
             ("fetch https://10.0.2.2:%d/page" % servers.tls_port,
-             ["not signed by any authority"]),
+             ["certificate verified for", "HTTP/1.1 200 OK", last]),
             ("fetch -k http://10.0.2.2:%d/redir" % servers.http_port,
              ["302 -- following it to https://", last, "1 redirect"]),
         ]
@@ -63,7 +76,39 @@ def console(servers):
     ]
 
 
+def _mtools(ctx, tool, *args):
+    env = dict(os.environ)
+    env["MTOOLS_SKIP_CHECK"] = "1"
+    return subprocess.run([tool, "-i", ctx.image] + list(args),
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          env=env)
+
+
+def prepare(ctx):
+    """The test server's certificate as the user's own root."""
+    cert = ctx.servers.cert_path
+    if cert is None:
+        return
+    mmd, mcopy = shutil.which("mmd"), shutil.which("mcopy")
+    if mmd is None or mcopy is None:
+        raise ctx.failure("no mmd/mcopy on the PATH (mtools) -- the test "
+                          "certificate cannot be put on the image")
+    _mtools(ctx, mmd, "::/ETC/TLS")      # fails harmlessly if it is there
+    result = _mtools(ctx, mcopy, "-o", cert, "::/ETC/TLS/CACERTS.PEM")
+    if result.returncode != 0:
+        raise ctx.failure("mcopy of the test certificate to "
+                          "/ETC/TLS/CACERTS.PEM failed:\n"
+                          + result.stdout.decode("utf-8", "replace"))
+    print("  prepare : the test certificate is /ETC/TLS/CACERTS.PEM")
+
+
 def console_session(ctx):
+    if ctx.servers.tls_port is not None:
+        # Typed by _keys, because the harness's own typing has no capitals.
+        keys.run(ctx, "fetch -A /SHARE/TLS/CACERTS.PEM https://10.0.2.2:%d/page"
+                 % ctx.servers.tls_port, ["not signed by any authority"])
+        ctx.report("fetch -A", "the shipped roots alone refuse the test server")
+
     mark = ctx.mark()
     ctx.monitor.type_line("fetch 10.0.2.2 / %d" % ctx.servers.silent_port)
     ctx.expect("fetch to connect to the server that never answers",

@@ -19,7 +19,7 @@
 *  ------------------------------------------------------------------------
 *  The command line: a URL, or the three old arguments
 *  ------------------------------------------------------------------------
-*      fetch [-i] [-k] [-o FILE] URL
+*      fetch [-i] [-k | -A FILE] [-o FILE] URL
 *      fetch [-i] [-o FILE] HOST [PATH] [PORT]
 *
 *  fetch used to refuse URLs: splitting one meant a parser, and the three
@@ -37,8 +37,9 @@
 *  HTTPS, and -k
 *  ------------------------------------------------------------------------
 *  An https URL gets TLS 1.2 and the server's certificate checked against
-*  Mozilla's list of roots: the chain, the signatures, the dates and the
-*  name. A certificate that fails any of it ends the fetch with the reason
+*  the roots in /SHARE/TLS/CACERTS.PEM (Mozilla's list) and, if there is
+*  one, /ETC/TLS/CACERTS.PEM (the user's own): the chain, the signatures,
+*  the dates and the name. -A FILE checks against the roots in FILE alone. A certificate that fails any of it ends the fetch with the reason
 *  in words ("the certificate has expired", "issued for a different name"),
 *  before the request is sent -- a page from a server that cannot prove who
 *  it is is not shown at all.
@@ -777,7 +778,7 @@ static const http_sink sink = { on_status, on_header, on_head_done, on_body };
 
 static void usage(void)
 {
-	printf("Syntax: fetch [-i] [-k] [-o FILE] URL\n");
+	printf("Syntax: fetch [-i] [-k | -A FILE] [-o FILE] URL\n");
 	printf("        fetch [-i] [-o FILE] HOST [PATH] [PORT]\n");
 	printf("          URL      http://... or https://...; http:// if no\n");
 	printf("                   scheme is given\n");
@@ -787,6 +788,8 @@ static void usage(void)
 	printf("          -i       print the response headers too\n");
 	printf("          -k       https WITHOUT checking the certificate --\n");
 	printf("                   for test servers only\n");
+	printf("          -A FILE  trust only the roots in FILE (PEM), not\n");
+	printf("                   /SHARE/TLS and /ETC/TLS/CACERTS.PEM\n");
 	printf("          -o FILE  write the body to FILE instead of the screen.\n");
 	printf("                   Only a %d is saved, and an existing FILE is\n",
 	       FETCH_STATUS_OK);
@@ -1508,6 +1511,22 @@ int main(int argc, char **argv)
 		{
 			insecure = 1;
 			arg++;
+			continue;
+		}
+
+		if(strcmp(argv[arg], "-A") == 0)
+		{
+			if(arg + 1 >= argc || argv[arg + 1][0] == '\0')
+			{
+				printf("fetch: -A wants a PEM file after it.\n");
+				usage();
+				return FETCH_USAGE;
+			}
+
+			/* Before the first connection, which is when the roots are
+			*  read; nothing has connected yet. */
+			tls_use_roots(argv[arg + 1]);
+			arg += 2;
 			continue;
 		}
 

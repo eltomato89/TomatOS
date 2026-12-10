@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
 # ============================================================================
-#  TomatOS -- the certificates HTTPS trusts, as C
+#  TomatOS -- the certificates HTTPS trusts
 #
 #  WHAT THIS MAKES
 #
-#  user/lib/tls/trust_anchors.c: the root certificates a TLS connection is
-#  allowed to end in, in the form BearSSL wants them -- br_x509_trust_anchor
-#  structures, a name and a public key each, as initialised data. A program
-#  that checks a server's certificate walks the chain the server sends up to
-#  one of these, and refuses the connection if it ends anywhere else.
+#  sysroot/SHARE/TLS/CACERTS.PEM: the root certificates a TLS connection is
+#  allowed to end in, as PEM. On the volume it is /SHARE/TLS/CACERTS.PEM,
+#  which user/lib/tls/tls.c reads the first time a program checks a
+#  certificate, together with /ETC/TLS/CACERTS.PEM if the user made one. A
+#  program that checks a server's certificate walks the chain the server
+#  sends up to one of these, and refuses the connection if it ends anywhere
+#  else.
+#
+#  Until v0.9 this script turned the list into C (trust_anchors.c, compiled
+#  into every program that spoke TLS). As a file the list can be replaced by
+#  an update without rebuilding a program, and the user can add a root of
+#  their own in /ETC without touching what ships.
 #
 #  WHERE THEY COME FROM
 #
@@ -21,123 +28,81 @@
 #
 #  HOW
 #
-#  BearSSL's own tool does the conversion -- "brssl ta", from the vendored,
-#  unmodified source in third_party/bearssl/tools -- so the structures are
-#  exactly what the library expects. It is built here for the build host,
-#  with the host's compiler and C library, into build/host/brssl. Nothing of
-#  that build reaches TomatOS; only the C it prints does.
+#  The download goes into a new, empty directory of its own, is checked
+#  against the pinned SHA-256 there, and only a file that matches is copied
+#  into the tree -- byte for byte, so that the hash in this script is the
+#  hash of the committed file and anyone can check the one against the
+#  other. Run with "python3 -I" (the Makefile does): nothing from the
+#  current directory or the download's is imported.
 #
 #  WHY THE OUTPUT IS COMMITTED
 #
 #  For the reason tools/gen-assets.py gives for its own: a normal build then
-#  needs no network and no second compiler run, and a change to what the
-#  system trusts shows up as a diff somebody can read.
+#  needs no network, and a change to what the system trusts shows up as a
+#  diff somebody can read.
 # ============================================================================
 
-import argparse
 import hashlib
 import os
-import subprocess
+import shutil
 import sys
+import tempfile
 import urllib.request
 
 PEM_URL    = "https://curl.se/ca/cacert-2026-12-03.pem"
 PEM_SHA256 = "e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12"
 PEM_DATE   = "2026-12-03"
 
-ROOT    = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BEARSSL = os.path.join(ROOT, "third_party", "bearssl")
-HOSTDIR = os.path.join(ROOT, "build", "host")
-OUTPUT  = os.path.join(ROOT, "user", "lib", "tls", "trust_anchors.c")
+ROOT   = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OUTPUT = os.path.join(ROOT, "sysroot", "SHARE", "TLS", "CACERTS.PEM")
+
+# A root store has well over a hundred; a file with fewer is not one.
+MIN_CERTS = 50
 
 
-def fetch_pem(path):
-    """The pinned bundle, downloaded once into build/host and checked."""
-    if not os.path.exists(path):
-        print("  GET     " + PEM_URL)
-        req = urllib.request.Request(PEM_URL, headers={"User-Agent": "tomatos-build"})
-        with urllib.request.urlopen(req, timeout=60) as r:
-            data = r.read()
-        with open(path, "wb") as f:
-            f.write(data)
-
+def sha256_of(path):
+    digest = hashlib.sha256()
     with open(path, "rb") as f:
-        digest = hashlib.sha256(f.read()).hexdigest()
-
-    if digest != PEM_SHA256:
-        sys.exit("ERROR: %s has SHA-256 %s, expected %s.\n"
-                 "       Delete it and run again, or update PEM_SHA256 if the\n"
-                 "       pinned bundle was changed on purpose." % (path, digest, PEM_SHA256))
-
-
-def build_brssl(cc):
-    """BearSSL's command line tool, for the build host."""
-    exe = os.path.join(HOSTDIR, "brssl")
-    srcs = []
-    for top in ("src", "tools"):
-        for dirpath, _, files in os.walk(os.path.join(BEARSSL, top)):
-            srcs += [os.path.join(dirpath, f) for f in files if f.endswith(".c")]
-    srcs.sort()
-
-    newest = max(os.path.getmtime(s) for s in srcs)
-    if os.path.exists(exe) and os.path.getmtime(exe) >= newest:
-        return exe
-
-    print("  CC/HOST %s (%d files)" % (exe, len(srcs)))
-    subprocess.check_call([cc, "-O1", "-w",
-                           "-I", os.path.join(BEARSSL, "inc"),
-                           "-I", os.path.join(BEARSSL, "src"),
-                           "-o", exe] + srcs)
-    return exe
+        for block in iter(lambda: f.read(1 << 16), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Regenerate user/lib/tls/trust_anchors.c")
-    ap.add_argument("--cc", default=os.environ.get("HOSTCC", "cc"),
-                    help="the build host's C compiler (default: cc)")
-    args = ap.parse_args()
+    if os.path.exists(OUTPUT) and sha256_of(OUTPUT) == PEM_SHA256:
+        print("  OK      %s is the pinned list of %s"
+              % (os.path.relpath(OUTPUT, ROOT), PEM_DATE))
+        return
 
-    os.makedirs(HOSTDIR, exist_ok=True)
-    pem = os.path.join(HOSTDIR, os.path.basename(PEM_URL))
+    workdir = tempfile.mkdtemp(prefix="tomatos-cacert-")
+    try:
+        download = os.path.join(workdir, "cacert.pem")
+        print("  GET     " + PEM_URL)
+        req = urllib.request.Request(PEM_URL,
+                                     headers={"User-Agent": "tomatos-build"})
+        with urllib.request.urlopen(req, timeout=60) as reply, \
+                open(download, "wb") as f:
+            shutil.copyfileobj(reply, f)
 
-    fetch_pem(pem)
-    brssl = build_brssl(args.cc)
+        digest = sha256_of(download)
+        if digest != PEM_SHA256:
+            sys.exit("ERROR: %s has SHA-256 %s, expected %s.\n"
+                     "       Update PEM_SHA256 only if the pinned bundle was "
+                     "changed on purpose." % (PEM_URL, digest, PEM_SHA256))
 
-    run = subprocess.run([brssl, "ta", "-q", pem], stdout=subprocess.PIPE,
-                         stderr=subprocess.PIPE, check=True)
-    body = run.stdout.decode("ascii")
+        with open(download, "rb") as f:
+            count = f.read().count(b"-----BEGIN CERTIFICATE-----")
+        if count < MIN_CERTS:
+            sys.exit("ERROR: %d certificates in %s; that is not a root store."
+                     % (count, PEM_URL))
 
-    count = body.count("BR_X509_TA_CA")
-    if count < 50:
-        sys.exit("ERROR: brssl found %d trust anchors; that is not a root store." % count)
+        os.makedirs(os.path.dirname(OUTPUT), exist_ok=True)
+        shutil.copyfile(download, OUTPUT)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
 
-    head = """/* TomatOS - the root certificates HTTPS trusts
-*
-*  GENERATED by tools/gen-trust-anchors.py ("make trust-anchors") -- do not
-*  edit. %d roots from Mozilla's root store as of %s, from curl's
-*  extract:
-*
-*      %s
-*      SHA-256 %s
-*
-*  converted by BearSSL's "brssl ta". tools/gen-trust-anchors.py says why
-*  this source and why the file is committed; user/lib/tls/tls.c is what uses
-*  it.
-*/
-#include "bearssl.h"
-#include <tomatos/tls.h>
-""" % (count, PEM_DATE, PEM_URL, PEM_SHA256)
-
-    tail = """
-const br_x509_trust_anchor *const tls_trust_anchors = TAs;
-const size_t tls_trust_anchors_count = TAs_NUM;
-"""
-
-    os.makedirs(os.path.dirname(OUTPUT), exist_ok=True)
-    with open(OUTPUT, "w") as f:
-        f.write(head + body + tail)
-
-    print("  GEN     %s (%d trust anchors)" % (os.path.relpath(OUTPUT, ROOT), count))
+    print("  GEN     %s (%d roots of %s)"
+          % (os.path.relpath(OUTPUT, ROOT), count, PEM_DATE))
 
 
 if __name__ == "__main__":

@@ -40,8 +40,8 @@
 *  Trust
 *  ------------------------------------------------------------------------
 *  A certificate is checked by BearSSL's "minimal" X.509 engine: the chain
-*  must end in one of tls_trust_anchors (Mozilla's roots, see
-*  tools/gen-trust-anchors.py), every signature on the way must verify,
+*  must end in one of the roots (see "The roots" below), every signature on
+*  the way must verify,
 *  every certificate must be inside its validity dates, and the first one
 *  must be issued for the host name. Not checked: revocation. BearSSL has no
 *  OCSP or CRL support, and nothing here adds it.
@@ -77,6 +77,8 @@
 #include <strings.h>
 #include <sys/socket.h>
 #include <time.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "bearssl.h"
@@ -186,6 +188,383 @@ static const br_x509_class insecure_vtable =
 };
 
 /* ------------------------------------------------------------------ */
+/* The roots                                                           */
+/* ------------------------------------------------------------------ */
+
+/* The certificates a chain may end in are files, PEM like everybody's:
+*
+*    /SHARE/TLS/CACERTS.PEM   Mozilla's list as curl publishes it, shipped
+*                             with the system and replaced by an update
+*                             (tools/gen-trust-anchors.py fetches it);
+*    /ETC/TLS/CACERTS.PEM     the user's own additions -- a company's root,
+*                             a test server's certificate -- if there is
+*                             one. /ETC is never touched by an update.
+*
+*  Both are read, the second added to the first. tls_use_roots() replaces
+*  both with one file of the caller's choice ("fetch -A FILE").
+*
+*  WHEN. Not before the first connection that checks a certificate: a
+*  program that never opens one, or opens it with TLS_INSECURE, never reads
+*  the 190 KB. And only once per process -- the files are decoded into
+*  BearSSL's trust anchors (a name and a public key each) on the first
+*  checked tls_open(), and every later connection reuses them.
+*
+*  HOW. As BearSSL's own brssl does it (third_party/bearssl/tools/certs.c
+*  and files.c): each "BEGIN CERTIFICATE" block is turned back into DER
+*  (in C here, see "The PEM armour"), BearSSL's X.509 decoder takes the
+*  subject's name and the public key out of that, and the name and key bytes are copied into one block per
+*  root, since the decoders' buffers are reused. Nothing about a root is
+*  checked here -- not its dates, not its signature: a root is trusted
+*  because it is in the file, which is the whole meaning of the file.
+*
+*  WHAT CAN GO WRONG. A file that is missing or cannot be read costs its
+*  roots and one line on stderr (the user's file only when it exists but
+*  cannot be read). Blocks that do not decode as certificates cost those
+*  blocks and one line. With no roots at all every checked connection ends
+*  in "not signed by any authority this machine trusts", which is then the
+*  truth. */
+
+#define TLS_ROOTS_SHARE   "/SHARE/TLS/CACERTS.PEM"
+#define TLS_ROOTS_ETC     "/ETC/TLS/CACERTS.PEM"
+
+/* A PEM file larger than this is not read. Mozilla's list is about 220 KB. */
+#define TLS_ROOTS_MAX     (2L * 1024 * 1024)
+
+static br_x509_trust_anchor *tls_roots;
+static size_t                tls_roots_count;
+static size_t                tls_roots_room;
+static int                   tls_roots_loaded;
+static const char           *tls_roots_only;     /* tls_use_roots()      */
+
+/* A growing byte buffer, for the DER of one certificate and for the name
+*  the X.509 decoder hands out in pieces. */
+typedef struct
+{
+	unsigned char *buf;
+	size_t         len;
+	size_t         room;
+	int            failed;
+} tls_bytes;
+
+static void bytes_add(void *ctx, const void *data, size_t len)
+{
+	tls_bytes *b = (tls_bytes *)ctx;
+	unsigned char *more;
+	size_t room;
+
+	if(b->failed) return;
+	if(b->len + len > b->room)
+	{
+		room = b->room ? b->room : 1024;
+		while(room < b->len + len) room *= 2;
+		more = (unsigned char *)realloc(b->buf, room);
+		if(more == 0) { b->failed = 1; return; }
+		b->buf  = more;
+		b->room = room;
+	}
+	memcpy(b->buf + b->len, data, len);
+	b->len += len;
+}
+
+/* One certificate's DER into a trust anchor. 0, or -1 when it does not
+*  decode or has a key BearSSL cannot use. */
+static int root_add(const unsigned char *der, size_t len)
+{
+	br_x509_decoder_context dc;
+	br_x509_trust_anchor *ta;
+	const br_x509_pkey *pk;
+	tls_bytes dn;
+	unsigned char *block;
+	size_t keylen, need;
+
+	memset(&dn, 0, sizeof dn);
+	br_x509_decoder_init(&dc, bytes_add, &dn);
+	br_x509_decoder_push(&dc, der, len);
+	pk = br_x509_decoder_get_pkey(&dc);
+	if(pk == 0 || dn.failed ||
+	   (pk->key_type != BR_KEYTYPE_RSA && pk->key_type != BR_KEYTYPE_EC))
+	{
+		free(dn.buf);
+		return -1;
+	}
+
+	if(tls_roots_count == tls_roots_room)
+	{
+		size_t room = tls_roots_room ? tls_roots_room * 2 : 64;
+		br_x509_trust_anchor *more = (br_x509_trust_anchor *)
+			realloc(tls_roots, room * sizeof(*more));
+		if(more == 0) { free(dn.buf); return -1; }
+		tls_roots      = more;
+		tls_roots_room = room;
+	}
+
+	/* The name and the key's bytes in one block, which the anchor points
+	*  into and which lives as long as the process. */
+	keylen = (pk->key_type == BR_KEYTYPE_RSA)
+	       ? pk->key.rsa.nlen + pk->key.rsa.elen : pk->key.ec.qlen;
+	need = dn.len + keylen;
+	block = (unsigned char *)malloc(need ? need : 1);
+	if(block == 0) { free(dn.buf); return -1; }
+
+	ta = &tls_roots[tls_roots_count];
+	memset(ta, 0, sizeof(*ta));
+	memcpy(block, dn.buf, dn.len);
+	ta->dn.data = block;
+	ta->dn.len  = dn.len;
+	ta->flags   = br_x509_decoder_isCA(&dc) ? BR_X509_TA_CA : 0;
+	free(dn.buf);
+
+	block += dn.len;
+	ta->pkey.key_type = pk->key_type;
+	if(pk->key_type == BR_KEYTYPE_RSA)
+	{
+		memcpy(block, pk->key.rsa.n, pk->key.rsa.nlen);
+		ta->pkey.key.rsa.n    = block;
+		ta->pkey.key.rsa.nlen = pk->key.rsa.nlen;
+		block += pk->key.rsa.nlen;
+		memcpy(block, pk->key.rsa.e, pk->key.rsa.elen);
+		ta->pkey.key.rsa.e    = block;
+		ta->pkey.key.rsa.elen = pk->key.rsa.elen;
+	}
+	else
+	{
+		memcpy(block, pk->key.ec.q, pk->key.ec.qlen);
+		ta->pkey.key.ec.curve = pk->key.ec.curve;
+		ta->pkey.key.ec.q     = block;
+		ta->pkey.key.ec.qlen  = pk->key.ec.qlen;
+	}
+
+	tls_roots_count++;
+	return 0;
+}
+
+/* The whole file, or 0 with errno set. One read() for all of it: through
+*  stdio the 190 KB would arrive a buffer of 1 KiB at a time, each one a
+*  system call and a trip through the FAT driver. */
+static unsigned char *read_file(const char *path, size_t *len)
+{
+	unsigned char *buf;
+	struct stat st;
+	size_t got = 0;
+	ssize_t n;
+	int fd;
+
+	fd = open(path, O_RDONLY);
+	if(fd < 0) return 0;
+	if(fstat(fd, &st) != 0)
+	{
+		close(fd);
+		return 0;
+	}
+	if(st.st_size > TLS_ROOTS_MAX)
+	{
+		close(fd);
+		errno = EFBIG;
+		return 0;
+	}
+
+	buf = (unsigned char *)malloc((size_t)st.st_size + 1);
+	if(buf == 0)
+	{
+		close(fd);
+		errno = ENOMEM;
+		return 0;
+	}
+	while(got < (size_t)st.st_size)
+	{
+		n = read(fd, buf + got, (size_t)st.st_size - got);
+		if(n < 0)
+		{
+			close(fd);
+			free(buf);
+			return 0;
+		}
+		if(n == 0) break;
+		got += (size_t)n;
+	}
+	close(fd);
+	buf[got] = '\0';
+	*len = got;
+	return buf;
+}
+
+/* The PEM armour, taken off in C.
+*
+*  BearSSL's PEM decoder (br_pem_decoder_*) is what brssl uses, and it was
+*  what this file used first. It is written in T0, BearSSL's interpreted
+*  stack language, and goes through the text one byte at a time: for
+*  Mozilla's 190 KB that was four fifths of the time it took to read the
+*  roots -- 1.2 s per https fetch under QEMU's emulation, where the whole
+*  handshake takes 0.1 s. With the table below the roots cost about 0.25 s
+*  there: 0.1 s to read the file, 0.13 s in the X.509 decoder. PEM is base64 between two
+*  marker lines, which a table does at the speed of a copy, so that part is
+*  done here. The certificate inside is still read by BearSSL's own X.509
+*  decoder (root_add()), which is the part that has to be exactly right. */
+
+static const char pem_begin[] = "-----BEGIN ";
+static const char pem_end[]   = "-----END ";
+
+/* 0..63 for a base64 digit, 64 for '=', 65 for what is skipped (white
+*  space), 66 for anything else. */
+static unsigned char b64_value(unsigned char c)
+{
+	if(c >= 'A' && c <= 'Z') return (unsigned char)(c - 'A');
+	if(c >= 'a' && c <= 'z') return (unsigned char)(c - 'a' + 26);
+	if(c >= '0' && c <= '9') return (unsigned char)(c - '0' + 52);
+	if(c == '+') return 62;
+	if(c == '/') return 63;
+	if(c == '=') return 64;
+	if(c == ' ' || c == '\t' || c == '\r' || c == '\n') return 65;
+	return 66;
+}
+
+/* Decodes [p, end) into out (room for (end - p) * 3 / 4 bytes). Returns the
+*  length, or -1 for a character that has no business there. */
+static long b64_decode(const unsigned char *p, const unsigned char *end,
+                       unsigned char *out)
+{
+	static unsigned char table[256];
+	static int ready;
+	unsigned long acc = 0;
+	long n = 0;
+	int bits = 0, pad = 0, i;
+	unsigned char v;
+
+	if(!ready)
+	{
+		for(i = 0; i < 256; i++) table[i] = b64_value((unsigned char)i);
+		ready = 1;
+	}
+
+	for(; p < end; p++)
+	{
+		v = table[*p];
+		if(v == 65) continue;
+		if(v == 66 || (pad && v != 64)) return -1;
+		if(v == 64) { pad++; continue; }
+		acc = (acc << 6) | v;
+		bits += 6;
+		if(bits >= 8)
+		{
+			bits -= 8;
+			out[n++] = (unsigned char)(acc >> bits);
+		}
+	}
+	return n;
+}
+
+/* The next line starting with prefix at or after p, or 0. */
+static const unsigned char *find_line(const unsigned char *p,
+                                      const unsigned char *end,
+                                      const char *prefix)
+{
+	size_t n = strlen(prefix);
+
+	while(p + n <= end)
+	{
+		if(memcmp(p, prefix, n) == 0) return p;
+		p = memchr(p, '\n', (size_t)(end - p));
+		if(p == 0) return 0;
+		p++;
+	}
+	return 0;
+}
+
+/* Every certificate in one PEM file. Returns how many were added; -1 with
+*  errno set when the file could not be read. Blocks of another kind (a
+*  key, a CRL) are passed over. */
+static int roots_from_file(const char *path)
+{
+	const unsigned char *p, *end, *body, *stop, *label;
+	unsigned char *text, *der = 0;
+	size_t len, room = 0;
+	long n;
+	int added = 0, bad = 0;
+
+	text = read_file(path, &len);
+	if(text == 0) return -1;
+
+	p = text;
+	end = text + len;
+	while((p = find_line(p, end, pem_begin)) != 0)
+	{
+		label = p + sizeof(pem_begin) - 1;
+		body = memchr(p, '\n', (size_t)(end - p));
+		if(body == 0) break;
+		body++;
+		stop = find_line(body, end, pem_end);
+		if(stop == 0)
+		{
+			bad++;
+			break;
+		}
+		p = stop + sizeof(pem_end) - 1;
+
+		if(memcmp(label, "CERTIFICATE-----", 16) != 0 &&
+		   memcmp(label, "X509 CERTIFICATE-----", 21) != 0)
+			continue;
+
+		if((size_t)(stop - body) > room)
+		{
+			free(der);
+			room = (size_t)(stop - body);
+			der = (unsigned char *)malloc(room);
+			if(der == 0)
+			{
+				room = 0;
+				bad++;
+				continue;
+			}
+		}
+
+		n = b64_decode(body, stop, der);
+		if(n > 0 && root_add(der, (size_t)n) == 0)
+			added++;
+		else
+			bad++;
+	}
+
+	free(der);
+	free(text);
+
+	if(bad > 0)
+		fprintf(stderr, "tls: %s: %d certificate%s that could not be "
+		        "used, left out\n", path, bad, bad == 1 ? "" : "s");
+	return added;
+}
+
+int tls_use_roots(const char *path)
+{
+	if(tls_roots_loaded || path == 0 || path[0] == '\0') return -1;
+	tls_roots_only = path;
+	return 0;
+}
+
+/* Reads the roots the first time a connection needs them. */
+static void roots_load(void)
+{
+	if(tls_roots_loaded) return;
+	tls_roots_loaded = 1;
+
+	if(tls_roots_only != 0)
+	{
+		if(roots_from_file(tls_roots_only) < 0)
+			fprintf(stderr, "tls: %s: %s -- no authority is trusted\n",
+			        tls_roots_only, strerror(errno));
+		return;
+	}
+
+	if(roots_from_file(TLS_ROOTS_SHARE) < 0)
+		fprintf(stderr, "tls: %s: %s -- only %s is trusted\n",
+		        TLS_ROOTS_SHARE, strerror(errno), TLS_ROOTS_ETC);
+
+	/* Optional: most machines have none. */
+	if(roots_from_file(TLS_ROOTS_ETC) < 0 && errno != ENOENT)
+		fprintf(stderr, "tls: %s: %s -- left out\n",
+		        TLS_ROOTS_ETC, strerror(errno));
+}
+
+/* ------------------------------------------------------------------ */
 /* Setting up                                                          */
 /* ------------------------------------------------------------------ */
 
@@ -228,8 +607,11 @@ static void tls_profile(tls_conn *t)
 	br_ssl_engine_set_default_rsavrfy(eng);
 	br_ssl_engine_set_default_ecdsa(eng);
 
+	/* With TLS_INSECURE the minimal engine is set up all the same but
+	*  never asked, and the roots are not read for it. */
+	if(!(t->flags & TLS_INSECURE)) roots_load();
 	br_x509_minimal_init(&t->xc, &br_sha256_vtable,
-	                     tls_trust_anchors, tls_trust_anchors_count);
+	                     tls_roots, tls_roots_count);
 	br_x509_minimal_set_rsa(&t->xc, br_ssl_engine_get_rsavrfy(eng));
 	br_x509_minimal_set_ecdsa(&t->xc, br_ssl_engine_get_ec(eng),
 	                          br_ssl_engine_get_ecdsa(eng));
