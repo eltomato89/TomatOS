@@ -68,7 +68,7 @@
 #include "lib.h"
 #include "syscall.h"
 #include "bearssl.h"
-#include "tls.h"
+#include <tomatos/tls.h>
 
 /* The certificate "checker" of TLS_INSECURE: decodes the first certificate
 *  of the chain for its public key, which the handshake needs to verify the

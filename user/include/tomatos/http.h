@@ -22,11 +22,11 @@
 *  of tls.h, and the HTTP_E* codes below. http_strerror() has a sentence for
 *  the last two kinds.
 */
-#ifndef __USER_HTTP_H
-#define __USER_HTTP_H
+#ifndef TOMATOS_HTTP_H
+#define TOMATOS_HTTP_H
 
 #include "stddef.h"
-#include "tls.h"
+#include <tomatos/tls.h>
 
 #define HTTP_HOST_MAX       256
 #define HTTP_PATH_MAX       1024

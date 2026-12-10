@@ -157,7 +157,7 @@
 */
 #include "syscall.h"
 #include "lib.h"
-#include "http.h"
+#include <tomatos/http.h>
 
 /* Exit statuses, as in ls and cat: 0 means the exchange completed, 1 means it
 *  did not, 2 means the command line was wrong and nothing was attempted. */

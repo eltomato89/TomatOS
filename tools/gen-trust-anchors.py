@@ -125,7 +125,7 @@ def main():
 *  it.
 */
 #include "bearssl.h"
-#include "tls.h"
+#include <tomatos/tls.h>
 """ % (count, PEM_DATE, PEM_URL, PEM_SHA256)
 
     tail = """

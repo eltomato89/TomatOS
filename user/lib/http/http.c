@@ -1,7 +1,7 @@
 /* TomatOS - HTTP for programs
 *  Desc: URLs, the response parser, and one GET driven without waiting.
 *
-*  user/include/http.h describes the three layers. What is below is the why
+*  <tomatos/http.h> describes the three layers. What is below is the why
 *  of the parts that are not obvious.
 *
 *  ------------------------------------------------------------------------
@@ -65,7 +65,7 @@
 #include "lib.h"
 #include "ctype.h"
 #include "syscall.h"
-#include "http.h"
+#include <tomatos/http.h>
 
 #define HTTP_AGENT          "TomatOS"
 

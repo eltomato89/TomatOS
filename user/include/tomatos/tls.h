@@ -17,8 +17,8 @@
 *  certificate, a broken record, an alert from the server), and TLS_ENOMEM.
 *  tls_strerror() turns the TLS ones into a sentence.
 */
-#ifndef __USER_TLS_H
-#define __USER_TLS_H
+#ifndef TOMATOS_TLS_H
+#define TOMATOS_TLS_H
 
 #include "stddef.h"
 
