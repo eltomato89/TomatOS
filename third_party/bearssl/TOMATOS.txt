@@ -1,0 +1,66 @@
+BearSSL 0.6 in TomatOS
+======================
+
+What this is
+------------
+BearSSL 0.6 by Thomas Pornin, the TLS library the TomatOS programs use for
+HTTPS. MIT licence, see LICENSE.txt. https://bearssl.org/
+
+Taken from the release tarball
+
+    https://bearssl.org/bearssl-0.6.tar.gz
+    SHA-256 6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14
+
+UNMODIFIED. Every file in inc/, src/ and tools/, and LICENSE.txt and
+README.txt, is byte for byte what the tarball holds. Anything TomatOS needs
+to say to BearSSL is said from outside: compiler flags (the BR_* settings
+below, from src/config.h) and code of our own in user/lib/tls/. An update is
+therefore: unpack the new release, replace these directories, check the
+SHA-256 against the one published, and update this file.
+
+Left out of the tarball, because nothing here builds or runs them: test/,
+samples/, T0/ and T0Comp.exe (the compiler for the .t0 sources -- the C it
+generates is in src/ already), build/, conf/, mk/, Makefile, Doxyfile.
+
+Why BearSSL
+-----------
+It is written for exactly this kind of system. It allocates no memory (the
+caller hands it every buffer), needs nothing from the C library beyond
+memcpy, memmove, memset, memcmp and strlen, does no I/O of its own (the
+caller moves bytes between the engine and the network, which is what lets
+it work with non-blocking sockets), compiles with a plain C compiler on
+32-bit x86, and is constant-time throughout. Its limits are known: TLS 1.2
+at most (no TLS 1.3) and no certificate revocation checking.
+
+How it is built
+---------------
+The Makefile compiles every src/*.c and src/*/*.c into
+build/user/libbearssl.a, an archive, so a program carries only the parts its
+configuration refers to. The flags are the user programs' flags with these
+differences:
+
+  -std=gnu99 -O2      BearSSL's own expectation, and the handshake's public
+                      key arithmetic is the one hot path TomatOS has.
+  -isystem <GCC's include directory>
+                      User programs build -nostdinc. BearSSL's x86 parts
+                      include <x86intrin.h> and <cpuid.h> -- headers that come
+                      with the compiler, not with a C library -- even when
+                      the code behind them is switched off. They are found in
+                      GCC's own directory; everything a C library would
+                      provide (<stddef.h>, <string.h>, ...) is still found in
+                      user/include first.
+
+  BR_USE_URANDOM=0 BR_USE_WIN32_RAND=0 BR_RDRAND=0
+                      No system random source inside BearSSL: user/lib/tls
+                      seeds every engine from SYS_GETRANDOM, which is the
+                      kernel's ChaCha20 generator (src/kernel/random.c).
+  BR_USE_UNIX_TIME=0 BR_USE_WIN32_TIME=0
+                      No time(): certificate validity is checked against
+                      SYS_TIME, set on the X.509 engine by user/lib/tls.
+  BR_AES_X86NI=0 BR_SSE2=0 BR_POWER8=0
+                      The portable constant-time code paths only. AES-NI and
+                      the SSE2 ChaCha20 would want CPU features checked at
+                      run time with CPUID; the portable code works anywhere
+                      TomatOS boots.
+  BR_64=0 BR_INT128=0 BR_UMUL128=0
+                      A 32-bit target. Stated rather than detected.

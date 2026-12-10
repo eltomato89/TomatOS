@@ -205,6 +205,25 @@ USER_LIB_OBJ := $(USER_OBJ_DIR)/lib/lib.o
 USER_LIBC_OBJS := $(USER_OBJ_DIR)/lib/malloc.o $(USER_OBJ_DIR)/lib/libc.o
 USER_LIBC_A    := $(USER_OBJ_DIR)/libc.a
 
+# BearSSL, the TLS library, vendored unmodified in third_party/bearssl --
+# TOMATOS.txt there says where it came from, why it was chosen, and what each
+# of the settings below is for. It becomes an archive for the same reason
+# libc.a is one: the library is large and a program links only the parts its
+# TLS configuration refers to.
+BEARSSL_DIR    := third_party/bearssl
+BEARSSL_SRCS   := $(sort $(wildcard $(BEARSSL_DIR)/src/*.c $(BEARSSL_DIR)/src/*/*.c))
+BEARSSL_OBJS   := $(patsubst $(BEARSSL_DIR)/src/%.c,$(USER_OBJ_DIR)/bearssl/%.o,$(BEARSSL_SRCS))
+BEARSSL_A      := $(USER_OBJ_DIR)/libbearssl.a
+
+# GCC's own header directory, for <x86intrin.h> and <cpuid.h> -- see
+# TOMATOS.txt. Asked lazily, like LIBGCC.
+GCC_INC         = $(shell $(CC) -m32 -print-file-name=include)
+
+BEARSSL_CONFIG := -DBR_USE_URANDOM=0 -DBR_USE_WIN32_RAND=0 -DBR_RDRAND=0 \
+                  -DBR_USE_UNIX_TIME=0 -DBR_USE_WIN32_TIME=0 \
+                  -DBR_AES_X86NI=0 -DBR_SSE2=0 -DBR_POWER8=0 \
+                  -DBR_64=0 -DBR_INT128=0 -DBR_UMUL128=0
+
 # Libraries a program opts into, named per program. gfxlib is NOT in
 # USER_LIB_OBJ and must not be: its back buffer is 8.3 MB of .bss at the
 # 1920x1080 ceiling, and linking it into every program would give "ls" an
@@ -227,7 +246,7 @@ USER_ELFS  := $(patsubst %,$(BUILD_DIR)/%.elf,$(USER_PROGS))
 USER_OBJS  := $(foreach p,$(USER_PROGS),$(call user_objs,$(p)))
 USER_DEPS  := $(USER_OBJS:.o=.d) $(USER_LIB_OBJ:.o=.d) $(USER_GFX_OBJ:.o=.d) \
               $(USER_GFXAA_OBJ:.o=.d) $(USER_FONT_OBJS:.o=.d) \
-              $(USER_LIBC_OBJS:.o=.d)
+              $(USER_LIBC_OBJS:.o=.d) $(BEARSSL_OBJS:.o=.d)
 
 # The objects deliberately land in a directory of their own. Nothing forces
 # the separation otherwise: both sides are -m32 freestanding ELF objects, and
@@ -273,6 +292,24 @@ USER_CFLAGS := \
 	-O1 \
 	-fno-omit-frame-pointer \
 	-Wall
+
+# BearSSL's flags: the user programs' flags, with its own C dialect, -O2, its
+# configuration, and GCC's header directory behind ours. third_party/bearssl/
+# TOMATOS.txt has the reasons. No -Wall: the code is not ours to change, so a
+# warning in it is not ours to fix either.
+BEARSSL_CFLAGS = \
+	-m32 \
+	-std=gnu99 \
+	-msse2 -mfpmath=sse \
+	-fno-pic -fno-pie \
+	-ffreestanding -fno-builtin -nostdinc \
+	-I $(USER_INC_DIR) -isystem $(GCC_INC) \
+	-I $(BEARSSL_DIR)/inc -I $(BEARSSL_DIR)/src \
+	-fno-strict-aliasing \
+	-fno-stack-protector \
+	-fno-asynchronous-unwind-tables \
+	-O2 \
+	$(BEARSSL_CONFIG)
 
 # --no-warn-rwx-segments: user.ld puts text, rodata and bss into a single
 # read-write-execute PT_LOAD, which newer ld warns about by default. The
@@ -926,7 +963,7 @@ $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
 
 # --- user space programs ---------------------------------------------------
-user: $(USER_ELFS) $(USER_MODULES)
+user: $(USER_ELFS) $(USER_MODULES) $(BEARSSL_A)
 
 # The program plus the libraries, and nothing else on the link line: no
 # kernel objects and no crt files. What comes out is a static ET_EXEC with a
@@ -955,6 +992,16 @@ $(USER_LIBC_A): $(USER_LIBC_OBJS)
 	@echo "  AR/U    $@"
 	@rm -f $@
 	$(AR) rcs $@ $^
+
+$(USER_OBJ_DIR)/bearssl/%.o: $(BEARSSL_DIR)/src/%.c
+	@mkdir -p $(dir $@)
+	@echo "  CC/TLS  $<"
+	@$(CC) $(BEARSSL_CFLAGS) $(DEPFLAGS) -c $< -o $@
+
+$(BEARSSL_A): $(BEARSSL_OBJS)
+	@echo "  AR/U    $@"
+	@rm -f $@
+	@$(AR) rcs $@ $^
 
 # The bare-name alias QEMU loads (see the Multiboot module block at the top).
 # Relative symlink, so moving $(BUILD_DIR) does not break it.
