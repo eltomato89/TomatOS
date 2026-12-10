@@ -48,6 +48,9 @@
 #define CR0_TS		(1UL << 3)
 #define CR0_NE		(1UL << 5)
 
+#define CR0_NW		(1UL << 29)
+#define CR0_CD		(1UL << 30)
+
 #define CR4_OSFXSR	(1UL << 9)
 #define CR4_OSXMMEXCPT	(1UL << 10)
 
@@ -55,9 +58,19 @@
 *  flush-to-zero. FNINIT does not touch MXCSR, so it is loaded by hand. */
 #define MXCSR_DEFAULT	0x1F80UL
 
+/* IA32_PAT and the layout written into it: entries 0..3 are WB, WC, UC-, UC
+*  and 4..7 repeat the power-on default WB, WT, UC-, UC. The only change from
+*  the power-on value 0x0007040600070406 is entry 1, WT -> WC; the low half
+*  is spelled out rather than patched so the table is known whatever the
+*  firmware left. This is also the layout Linux uses. */
+#define MSR_PAT		0x277
+#define PAT_LOW		0x00070106UL
+#define PAT_HIGH	0x00070406UL
+
 struct cpu_features cpu_features;
 
 static int fpu_on = 0;
+static int pat_wc = 0;
 
 /* The clean state, made by the processor: FNINIT plus the MXCSR default,
 *  then FXSAVE. Writing it by hand is the classic mistake -- in the FXSAVE
@@ -166,10 +179,71 @@ static void fpu_setup(void)
 	                           " (no SSE: programs will fault)");
 }
 
+/* WRITE-COMBINING FOR THE FRAMEBUFFER.
+*
+*  A page table entry picks its memory type with three bits, PAT, PCD and
+*  PWT, which index the eight entries of IA32_PAT. The framebuffer has always
+*  been mapped PCD|PWT, entry 3, uncached: correct, because nothing cached
+*  can sit between the processor and the card, and slow, because every store
+*  is its own bus transaction. Write-combining is the type made for exactly
+*  this memory -- stores still bypass the cache, but neighbouring ones are
+*  merged in a buffer and leave as one burst. Copying a frame to the screen
+*  is nothing but neighbouring stores.
+*
+*  Entry 1 (PWT alone) becomes WC. Nothing in this kernel maps with PWT alone
+*  -- the direct map and the boot tables carry no cache bits, the device
+*  windows carry both -- so the change moves no existing mapping, and bit 7,
+*  which means PAT in a page table entry and "4 MiB page" in a directory
+*  entry, stays unused. vmm_fb_flags() hands PWT to both framebuffer
+*  mappings, the console's and a program's, so the two always agree.
+*
+*  THE SEQUENCE is the one the SDM prescribes for changing memory types:
+*  caches off (CD=1, NW=0), flush, flush the TLB, write the MSR, flush both
+*  again, caches back on. Interrupts off throughout, which this early is the
+*  state anyway. QEMU without hardware virtualisation ignores memory types
+*  entirely, so this changes nothing there and everything on real hardware.
+*/
+static void pat_setup(void)
+{
+	uint32_t flags;
+	uint32_t cr0;
+	uint32_t cr3;
+
+	if(!cpu_features.pat || !cpu_features.msr)
+	{
+		printf("PAT: not available, the framebuffer stays uncached\n");
+		return;
+	}
+
+	__asm__ __volatile__ ("pushfl; popl %0; cli" : "=r" (flags) : : "memory");
+
+	cr0 = read_cr0();
+	write_cr0((cr0 | CR0_CD) & ~CR0_NW);
+	__asm__ __volatile__ ("wbinvd" : : : "memory");
+	__asm__ __volatile__ ("movl %%cr3, %0; movl %0, %%cr3" : "=r" (cr3) : : "memory");
+
+	__asm__ __volatile__ ("wrmsr" : : "c" (MSR_PAT), "a" (PAT_LOW), "d" (PAT_HIGH));
+
+	__asm__ __volatile__ ("wbinvd" : : : "memory");
+	__asm__ __volatile__ ("movl %%cr3, %0; movl %0, %%cr3" : "=r" (cr3) : : "memory");
+	write_cr0(cr0 & ~(CR0_CD | CR0_NW));
+
+	if(flags & 0x200) __asm__ __volatile__ ("sti" : : : "memory");
+
+	pat_wc = 1;
+	printf("PAT: the framebuffer is write-combining\n");
+}
+
 void cpu_init(void)
 {
 	detect_features();
 	fpu_setup();
+	pat_setup();
+}
+
+int cpu_pat_wc(void)
+{
+	return pat_wc;
 }
 
 int cpu_fpu_enabled(void)

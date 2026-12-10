@@ -50,6 +50,7 @@
 #include <stdio.h>
 #include <mm.h>
 #include <vmm.h>
+#include <cpu.h>
 
 /* Symbols from the linker script. Declared as arrays so that the name
 *  itself already is the address - the same trick pmm.c uses. With the
@@ -702,22 +703,40 @@ void vmm_init(void)
 *  Nothing here allocates physical memory at all; the only frames involved are
 *  the page tables, and those were taken during vmm_init().
 *
-*  Cache attributes: PAGE_NOCACHE together with PAGE_WRITETHROUGH, i.e. the
-*  strongest uncached type the processor offers without PAT or MTRR setup. A
-*  framebuffer left write-back is the classic "the picture updates late, or
-*  only when something else happens to evict the line" bug: the writes sit in
-*  the cache, the card has not seen them, and there is no coherency mechanism
-*  that would tell it. PCD is the bit that actually forbids caching; PWT is set
-*  as well so that the entry names the fully uncached type rather than the
-*  weaker UC- in the default PAT layout, which is the deterministic choice while
-*  nothing in this kernel programs MTRRs. Should write combining ever be worth
-*  the trouble - and for a framebuffer it is, byte by byte writes to uncached
-*  memory are slow - the change is to drop PWT here and let a WC MTRR or a PAT
-*  entry take effect over UC-.
+*  Cache attributes: PAGE_NOCACHE together with PAGE_WRITETHROUGH, which
+*  selects PAT entry 3, fully uncached UC. Device registers need exactly that:
+*  every read and write reaches the device, in program order, once. A range
+*  left write-back is the classic "the picture updates late, or only when
+*  something else happens to evict the line" bug: the writes sit in the cache,
+*  the card has not seen them, and there is no coherency mechanism that would
+*  tell it. PCD is the bit that actually forbids caching; PWT is set as well so
+*  that the entry names the fully uncached type rather than the weaker UC-.
+*
+*  A framebuffer is the one exception, and it goes through vmm_map_fb() below
+*  instead: pixels are plain memory on the card, and uncached stores to them
+*  are slow in a way write-combining fixes (cpu.c has the details).
 *
 *  PAGE_WRITE, no PAGE_USER: the window is kernel only, and its four directory
 *  entries are copied into every task's directory. */
+static void *map_window(uint32_t phys, uint32_t size, uint32_t cache);
+
 void *vmm_map_mmio(uint32_t phys, uint32_t size)
+{
+	return map_window(phys, size, PAGE_NOCACHE | PAGE_WRITETHROUGH);
+}
+
+void *vmm_map_fb(uint32_t phys, uint32_t size)
+{
+	return map_window(phys, size, vmm_fb_flags());
+}
+
+uint32_t vmm_fb_flags(void)
+{
+	if (cpu_pat_wc()) return PAGE_WRITETHROUGH;
+	return PAGE_NOCACHE | PAGE_WRITETHROUGH;
+}
+
+static void *map_window(uint32_t phys, uint32_t size, uint32_t cache)
 {
 	uint32_t offset;
 	uint32_t base;
@@ -749,7 +768,7 @@ void *vmm_map_mmio(uint32_t phys, uint32_t size)
 	if (pages > MMIO_WINDOW_PAGES - mmio_next_page) return 0;
 
 	first = mmio_next_page;
-	flags = PAGE_PRESENT | PAGE_WRITE | PAGE_NOCACHE | PAGE_WRITETHROUGH;
+	flags = PAGE_PRESENT | PAGE_WRITE | cache;
 
 	for (i = 0; i < pages; i++)
 	{

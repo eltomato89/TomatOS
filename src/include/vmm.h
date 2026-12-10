@@ -138,6 +138,24 @@ extern uint32_t vmm_read_cr2(void);
 *  would exist only in whichever directory happened to be active. */
 extern void *vmm_map_mmio(uint32_t phys, uint32_t size);
 
+/* The same for a framebuffer, with the cache type vmm_fb_flags() names
+*  instead of uncached. Only for memory that holds pixels: a device register
+*  mapped this way could see speculative reads and merged writes, which
+*  registers with side effects do not survive. */
+extern void *vmm_map_fb(uint32_t phys, uint32_t size);
+
+/* The cache bits every mapping of the framebuffer uses, the console's and
+*  a program's (SYS_MAPFB) alike: PAGE_WRITETHROUGH alone, which with the
+*  PAT cpu.c programs selects write-combining, or PAGE_NOCACHE |
+*  PAGE_WRITETHROUGH, plain uncached, on a processor without a PAT. Two
+*  mappings of one frame with different types are undefined, so neither
+*  mapping may pick its own.
+*
+*  WARNING: once the PAT is programmed, PWT without PCD means WC, not
+*  write-through. Nothing else in the kernel may use that combination for
+*  anything but a framebuffer. */
+extern uint32_t vmm_fb_flags(void);
+
 /* --- Address spaces ------------------------------------------------------
 *
 *  Every task can own a page directory. The upper quarter of it -- entries

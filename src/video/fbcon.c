@@ -106,12 +106,14 @@
 
 /* --- The mapping ---------------------------------------------------------
 *
-*  vmm_map_mmio() from vmm.h does the whole of it:
+*  vmm_map_fb() from vmm.h does the whole of it:
 *
-*      void *vmm_map_mmio(uint32_t phys, uint32_t size);
+*      void *vmm_map_fb(uint32_t phys, uint32_t size);
 *
-*  It returns a kernel pointer to the byte at phys, or 0, mapped uncached in
-*  a window at the top of the kernel half and visible in every address space.
+*  It returns a kernel pointer to the byte at phys, or 0, mapped in a window
+*  at the top of the kernel half and visible in every address space -- the
+*  same window as vmm_map_mmio(), with write-combining instead of uncached
+*  where the processor has a PAT (cpu.c says why).
 *  The mapping is never released, which suits a console exactly -- it takes
 *  the framebuffer at activation and keeps it for the life of the machine.
 *
@@ -758,7 +760,7 @@ int fbcon_activate(void)
 		return fbcon_give_up();
 	size = fb_pitch * fb_height;
 
-	virt = vmm_map_mmio(fb_phys, size);
+	virt = vmm_map_fb(fb_phys, size);
 	if(virt == 0)
 		return fbcon_give_up();                      /* stays in text mode */
 
