@@ -57,6 +57,40 @@ static int       pmm_have_top = 0;      /* was anything found at all?         */
 static uint32_t  pmm_hint = 0;          /* word index to start searching at   */
 static int       pmm_capped = 0;        /* RAM dropped above the direct map   */
 
+/* --- Locking -------------------------------------------------------------- */
+
+/* THE BITMAP IS SHARED STATE, and for a long time nothing in this file said
+*  so. Finding a free frame and marking it used are two steps, and marking is
+*  itself a read-modify-write of a whole word; a task preempted between the
+*  two hands the same frame to whoever runs next, and a free preempted in the
+*  middle of its word update quietly clears a bit somebody else just set. It
+*  never showed because, for most of this kernel's life, frames were taken at
+*  boot, at spawn, and at nearly no other time. A heap that grows on demand
+*  and a reaper that hands a dead program's memory back while another one is
+*  growing make it routine.
+*
+*  The lock is "interrupts off", which on a single processor is the whole of
+*  mutual exclusion: the only thing that can take the processor away from a
+*  task in here is an interrupt, and the scheduler only ever runs from one.
+*  pushf first, so a caller that already had them off -- an exception
+*  handler, the scheduler -- gets them back off rather than switched on
+*  underneath it. Nothing in this file waits, sleeps or prints while it is
+*  held, and the longest hold, pmm_alloc_frames() walking the bitmap, is a
+*  few thousand word reads. */
+static uint32_t pmm_lock(void)
+{
+	uint32_t flags;
+
+	__asm__ __volatile__ ("pushfl; popl %0; cli" : "=r" (flags) : : "memory");
+	return flags;
+}
+
+static void pmm_unlock(uint32_t flags)
+{
+	if (flags & 0x200)
+		__asm__ __volatile__ ("sti" : : : "memory");
+}
+
 /* --- Bit level ------------------------------------------------------------ */
 
 /* 1 = used. Everything outside the bitmap counts as used, so that no caller
@@ -518,13 +552,17 @@ static uint32_t frame_find_free(void)
 void *pmm_alloc_frame(void)
 {
 	uint32_t idx;
+	uint32_t flags;
 
 	if (pmm_frames == 0) return 0;
 
+	flags = pmm_lock();
 	idx = frame_find_free();
-	if (idx == PMM_NO_FRAME) return 0;
+	if (idx != PMM_NO_FRAME)
+		frame_mark_used(idx);
+	pmm_unlock(flags);
 
-	frame_mark_used(idx);
+	if (idx == PMM_NO_FRAME) return 0;
 	return (void *)(idx << 12);
 }
 
@@ -532,6 +570,7 @@ void pmm_free_frame(void *frame)
 {
 	uint32_t addr;
 	uint32_t idx;
+	uint32_t flags;
 
 	if (frame == 0) return;			/* null pointer is allowed */
 	if (pmm_frames == 0) return;
@@ -544,20 +583,19 @@ void pmm_free_frame(void *frame)
 
 	/* frame_mark_free() only counts down when the bit really was set - so a
 	*  double free() has no effect. */
+	flags = pmm_lock();
 	if ((idx >> 5) < pmm_hint) pmm_hint = idx >> 5;
 	frame_mark_free(idx);
+	pmm_unlock(flags);
 }
 
-void *pmm_alloc_frames(uint32_t count)
+/* The search proper, with the lock held by the caller. */
+static void *frames_take(uint32_t count)
 {
 	uint32_t i;
 	uint32_t j;
 	uint32_t run;
 	uint32_t start;
-
-	if (count == 0) return 0;
-	if (count == 1) return pmm_alloc_frame();
-	if (pmm_frames == 0 || count > pmm_frames) return 0;
 
 	run   = 0;
 	start = 0;
@@ -595,11 +633,27 @@ void *pmm_alloc_frames(uint32_t count)
 	return 0;
 }
 
+void *pmm_alloc_frames(uint32_t count)
+{
+	void *frames;
+	uint32_t flags;
+
+	if (count == 0) return 0;
+	if (count == 1) return pmm_alloc_frame();
+	if (pmm_frames == 0 || count > pmm_frames) return 0;
+
+	flags = pmm_lock();
+	frames = frames_take(count);
+	pmm_unlock(flags);
+	return frames;
+}
+
 void pmm_free_frames(void *frames, uint32_t count)
 {
 	uint32_t addr;
 	uint32_t idx;
 	uint32_t i;
+	uint32_t flags;
 
 	if (frames == 0 || count == 0) return;
 	if (pmm_frames == 0) return;
@@ -611,10 +665,12 @@ void pmm_free_frames(void *frames, uint32_t count)
 	/* Phrased so that idx + count cannot overflow. */
 	if (idx >= pmm_frames || count > pmm_frames - idx) return;
 
+	flags = pmm_lock();
 	if ((idx >> 5) < pmm_hint) pmm_hint = idx >> 5;
 
 	for (i = 0; i < count; i++)
 		frame_mark_free(idx + i);
+	pmm_unlock(flags);
 }
 
 /* --- Statistics ----------------------------------------------------------- */
