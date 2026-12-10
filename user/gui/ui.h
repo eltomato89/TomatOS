@@ -17,14 +17,23 @@
 *  Nothing in here allocates. Every structure is a file scope static in the
 *  module that owns it -- written when the stack was one 4 KiB page and there
 *  was no heap, and still the simplest arrangement for a program whose every
-*  structure has a fixed size. gfxscreen.c tells that story.
+*  structure has a fixed size. gfxscreen.c tells that story. (The C library
+*  allocates a little on the desktop's behalf: stdout's buffer, and a DIR
+*  while Files reads a folder.)
+*
+*  The desktop is built against newlib (mk/gfx.mk): the C library for
+*  printf, strings and the time of day, and tomatos/sys.h for what POSIX
+*  has no word for -- the screen, raw input, the console's stream and the
+*  kernel's counters. Those calls answer -TOS_Exxx and set no errno.
 */
 #ifndef __GUI_UI_H
 #define __GUI_UI_H
 
-#include "syscall.h"
-#include "lib.h"
-#include <tomatos/abi.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include <tomatos/sys.h>
 #include <tomatos/gfxlib.h>
 #include <tomatos/gfxfonts.h>
 #include "assets.h"
@@ -233,10 +242,11 @@ extern int  strings_lang(void);
 extern int  strings_lang_by_name(const char *name);  /* -1 if unknown       */
 extern const char *S(int id);
 
-/* "Wed 9 Dec 21:52" / "Mi. 9. Dez. 21:52" */
-extern void fmt_clock(char *buf, int size, const sys_datetime *t);
+/* "Wed 9 Dec 21:52" / "Mi. 9. Dez. 21:52" -- local time, as localtime_r()
+*  gives it */
+extern void fmt_clock(char *buf, int size, const struct tm *t);
 /* "Wednesday, 9 December 2026" / "Mittwoch, 9. Dezember 2026" */
-extern void fmt_date_long(char *buf, int size, const sys_datetime *t);
+extern void fmt_date_long(char *buf, int size, const struct tm *t);
 /* "2 h 05 min" -- seconds of uptime */
 extern void fmt_duration(char *buf, int size, unsigned long seconds);
 /* "523 bytes", "12 KB", "1.5 MB": decimal units like Finder, locale's
@@ -395,9 +405,13 @@ extern void desk_paint(gfx_surface *c);
 extern int  desk_press(int x, int y, int clicks);
 extern void desk_tick(int now_ms);
 extern const char *desk_clock_text(void);
-extern const sys_datetime *desk_time(void);
+/* The local time at the last reading, twice a second. desk_time_known() is
+*  0 while the clock holds no date -- a flat CMOS battery leaves the kernel
+*  counting from 1970 -- and then the time is not to be shown. */
+extern const struct tm *desk_time(void);
+extern int  desk_time_known(void);
 extern int  desk_net_state(void);
-extern const sys_sysinfo *desk_sysinfo(void);
+extern const tos_sysinfo *desk_sysinfo(void);
 extern void desk_volume_label(char *buf, int size);
 extern void fmt_ip(char *buf, int size, unsigned long ip);
 
@@ -459,6 +473,12 @@ enum
 };
 
 extern void gui_action(int action, int arg);
+
+/* Milliseconds since boot, from the monotonic clock: what every timer in
+*  the desktop counts in. An int, which wraps after 24 days; every
+*  comparison is written as a difference ("now - then >= delay"), which
+*  survives the wrap. */
+extern int  now_ms(void);
 
 extern int  scr_w;
 extern int  scr_h;

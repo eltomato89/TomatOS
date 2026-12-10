@@ -7,10 +7,11 @@
 *  ------------------------------------------------------------------------
 *  src/video/fbdraw.c already draws lines, rectangles and text into the very same
 *  framebuffer. None of it is reachable from here: this is a separate binary
-*  on a FAT volume, linked -nostdlib against user/lib.o and nothing else, and
-*  the constraint that user/include/syscall.h states -- a program must not depend on
-*  kernel internals -- is not a style rule, it is the reason a program on disk
-*  can be older than the kernel that runs it. So the shapes are written again.
+*  on a FAT volume, linked against the C library and nothing of the kernel's,
+*  and the constraint abi/tomatos/abi.h states -- a program sees the contract
+*  and never the kernel's internals -- is not a style rule, it is the reason
+*  a program on disk can be older than the kernel that runs it. So the shapes
+*  are written again.
 *
 *  What is NOT written again is the thinking. Three decisions are copied out
 *  of fbdraw.c deliberately and are the reason this file is short:
@@ -56,7 +57,7 @@
 *  fbdraw.h explains why its callers pass an index: mode 13h has a hardware
 *  palette, an index is what colour MEANS there, and mirroring vga.h let the
 *  same drawing code target both. Neither half of that argument survives the
-*  trip to ring 3. There is no mode 13h here -- sys_mapfb() hands over a
+*  trip to ring 3. There is no mode 13h here -- fb_map() hands over a
 *  direct colour surface or nothing at all -- so a palette would be a 256
 *  entry table translating from a namespace nobody else speaks, plus a lookup
 *  on every call, to arrive at the value gfx_rgb() could have produced once at
@@ -108,8 +109,9 @@
 *  the four places that have to agree about it -- vbe_res_table in
 *  boot/vbe.inc, the Multiboot video request in src/kernel/start.asm, the console's
 *  shadow buffer, and this. The number cannot be included from there: a ring 3
-*  binary must not depend on kernel internals, for the reason user/include/syscall.h
-*  gives, so this is a COPY and raising one means raising the other by hand.
+*  binary must not depend on kernel internals, for the reason given at the top
+*  of this file, so this is a COPY and raising one means raising the other by
+*  hand.
 *
 *  It is not a guess about what might turn up. Stage 2 walks vbe_res_table
 *  downwards and takes the highest mode the card actually reports, so the mode
@@ -201,7 +203,7 @@ typedef struct
 	int            bytes;        /* bytes per pixel, 1..4                    */
 	unsigned long  bpp;          /* bits per pixel, 32/24/16/15/8            */
 
-	/* Where the channels sit, straight out of sys_fbinfo. Kept so that
+	/* Where the channels sit, straight out of tos_fbinfo. Kept so that
 	*  gfx_rgb() can pack against the format the card actually reported
 	*  rather than against the assumption that 32 bpp means 0x00RRGGBB. */
 	unsigned char  red_pos;
@@ -289,20 +291,24 @@ extern void gfx_clip_get(const gfx_surface *s, gfx_rect *out);
 
 /* Takes the screen and prepares the back buffer.
 *
-*  Returns 0 on success. On failure it returns the negative SYS_* code, and
-*  the two a caller has to tell apart are:
+*  Returns 0 on success. On failure it returns -TOS_Exxx, the kernel's answer
+*  to fb_map() or its own, and the two a caller has to tell apart are:
 *
-*    SYS_ENODEV   the machine booted into text mode and there is no
+*    -TOS_ENODEV  the machine booted into text mode and there is no
 *                 framebuffer at all. An ORDINARY outcome -- "make run" boots
 *                 exactly like that, because QEMU's -kernel loader does not
 *                 implement the Multiboot video request -- and a program that
 *                 meets it should say so and exit, not draw nowhere.
-*    SYS_EBUSY    another task is holding the screen.
+*    -TOS_EBUSY   another task is holding the screen.
 *
-*  SYS_ENOMEM means the mode is larger than GFX_MAX_WIDTH x GFX_MAX_HEIGHT, so
+*  -TOS_ENOMEM means the mode is larger than GFX_MAX_WIDTH x GFX_MAX_HEIGHT, so
 *  the back buffer compiled into this program cannot hold a frame of it. The
 *  screen is handed straight back before returning, so a refusal never leaves
 *  the console suspended.
+*
+*  No errno: like the calls in tomatos/sys.h it is built on, this answers
+*  with the error itself, and a caller that wants a message has strerror()
+*  of its negation.
 *
 *  Nothing is drawn and the screen is not cleared: what is on it is still the
 *  console's last frame until the caller paints and flushes. */

@@ -55,17 +55,18 @@
 *  frames, which the kernel keeps alive until this program lets go of it.
 */
 #include "ui.h"
-#include <tomatos/sys.h>
+#include <spawn.h>
 
 /* What one wm_poll() can report. A burst larger than this -- eight new
 *  windows at once -- is taken over the next turns of the loop, which
-*  syswin.c makes immediate: sys_input() returns at once while anything is
+*  syswin.c makes immediate: tos_input() returns at once while anything is
 *  still pending. */
 #define CLIENT_NOTICES   8
 
 /* File menu, "New Demo Window". */
 #define DEMO_PATH        "/BIN/WDEMO.ELF"
-#define DEMO_PRIORITY    5               /* TASK_PRIORITY_NORMAL         */
+
+extern char **environ;
 
 /* What a window shows where its buffer has nothing: before the first
 *  mapping, or past its edge while a resize is under way. */
@@ -149,7 +150,7 @@ static void post(client *c, int type, int x, int y, int buttons, int key)
 
 	memset(&ev, 0, sizeof ev);
 	ev.type    = (uint16_t)type;
-	ev.time_ms = (uint32_t)sys_uptime();
+	ev.time_ms = (uint32_t)now_ms();
 	ev.x       = x;
 	ev.y       = y;
 	ev.buttons = (uint32_t)buttons;
@@ -539,12 +540,22 @@ void clients_shown(int a, int shown)
 
 /* File menu, "New Demo Window": the demo is a program like any other, and
 *  starting it here is starting it from the shell without the shell. Its
-*  window arrives through clients_pump() a moment later, like anybody's. */
+*  window arrives through clients_pump() a moment later, like anybody's.
+*
+*  posix_spawn() with no file actions: the demo inherits the desktop's 0, 1
+*  and 2 -- the console, so what it prints goes where the Terminal reads --
+*  and its environment, TZ and PATH included. It becomes the desktop's
+*  child, and nothing here waits for it. That costs nothing: the kernel
+*  keeps no zombie for a child nobody waits for, only an exit record in
+*  the parent, and drops the oldest of those when a ninth arrives
+*  (src/kernel/sysproc.c). posix_spawn() answers an errno, not -1. */
 void clients_new_demo(void)
 {
-	int pid;
+	char *argv[] = { "wdemo", 0 };
+	pid_t pid;
+	int rc;
 
-	pid = sys_spawn(DEMO_PATH, 0, DEMO_PRIORITY);
-	if(pid < 0)
-		printf("gui: could not start %s, error %d\n", DEMO_PATH, pid);
+	rc = posix_spawn(&pid, DEMO_PATH, 0, 0, argv, environ);
+	if(rc != 0)
+		printf("gui: could not start %s: %s\n", DEMO_PATH, strerror(rc));
 }

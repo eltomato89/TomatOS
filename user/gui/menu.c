@@ -203,7 +203,7 @@ static void sep(void)
 
 static void build_net(void)
 {
-	const sys_sysinfo *si = desk_sysinfo();
+	const tos_sysinfo *si = desk_sysinfo();
 	char ip[20];
 
 	add(S(STR_NET), ACT_NONE, 0, MI_HEADER);
@@ -234,7 +234,7 @@ static void build_net(void)
 		add_fmt(STR_NET_DNS, ip, ACT_NONE, MI_INFO);
 	}
 	sep();
-	add(S((si->net_flags & SYS_NET_DHCP) ? STR_NET_DHCP : STR_NET_MANUAL),
+	add(S((si->net_flags & TOS_NET_DHCP) ? STR_NET_DHCP : STR_NET_MANUAL),
 	    ACT_NONE, 0, MI_INFO);
 }
 

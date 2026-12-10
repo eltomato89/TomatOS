@@ -18,19 +18,19 @@
 #define ROW       26
 #define REFRESH_MS 500
 
-static sys_sysinfo si;
+static tos_sysinfo si;
 static int         refreshed_at;
 
 static void refresh(void)
 {
 	memset(&si, 0, sizeof si);
-	sys_info(&si);
+	tos_sysinfo_get(&si, sizeof si);
 }
 
 void activity_open(void)
 {
 	refresh();
-	refreshed_at = sys_uptime();
+	refreshed_at = now_ms();
 }
 
 void activity_tick(int now_ms)
@@ -53,8 +53,7 @@ static void bar(gfx_surface *c, int x, int y, int w, unsigned long part,
 	int fill = 0;
 
 	if(whole > 0)
-		fill = (int)u64_divmod((unsigned long long)part * (unsigned long)w,
-		                       whole, 0);
+		fill = (int)((unsigned long long)part * (unsigned long)w / whole);
 	gfx_fill_rrect(c, x, y, w, 6, 3, COL_BLACK, 22);
 	if(fill > 0)
 		gfx_fill_rrect(c, x, y, clampi(fill, 6, w), 6, 3, colour, 255);
@@ -92,7 +91,8 @@ void activity_paint(gfx_surface *c, const gfx_rect *b, int active)
 	bar(c, vx, y + 7, vw, si.heap_used, si.heap_total, COL_ACCENT);
 	y += ROW + 10;
 
-	snprintf(buf, sizeof buf, S(STR_A_TASKS_FMT), si.tasks, si.tasks_blocked);
+	snprintf(buf, sizeof buf, S(STR_A_TASKS_FMT), (unsigned long)si.tasks,
+	         (unsigned long)si.tasks_blocked);
 	gfx_font_text(c, &font_ui, b->x + LABEL_X, y, S(STR_A_TASKS), COL_TEXT2);
 	gfx_font_text(c, &font_ui, vx, y, buf, COL_TEXT);
 	y += ROW;
@@ -102,7 +102,7 @@ void activity_paint(gfx_surface *c, const gfx_rect *b, int active)
 	gfx_font_text(c, &font_ui, vx, y, buf, COL_TEXT);
 	y += ROW;
 
-	snprintf(buf, sizeof buf, "%lu", si.syscalls);
+	snprintf(buf, sizeof buf, "%lu", (unsigned long)si.syscalls);
 	gfx_font_text(c, &font_ui, b->x + LABEL_X, y, S(STR_A_SYSCALLS),
 	              COL_TEXT2);
 	gfx_font_text(c, &font_ui, vx, y, buf, COL_TEXT);

@@ -4,13 +4,15 @@
 *        kind, and a status bar with the count and the free space. It only
 *        looks -- nothing is opened, moved or deleted from here.
 *
-*  WHAT A DIRECTORY COSTS TO READ. sys_readdir() is index based, and the
-*  FAT driver walks the directory from its first sector for every index
-*  (user/ls/ls.c has the whole story), so reading n entries is O(n^2)
-*  sector reads. That is fine once and wrong per frame, so a folder is read
-*  ONCE when it is entered, into a fixed table, and every repaint draws from
-*  the table. FILES_MAX entries are kept; a folder with more says so in the
-*  status bar rather than pretending to be shorter.
+*  WHAT A DIRECTORY COSTS TO READ. A folder is read with opendir() and
+*  readdir(), which hand over the names -- long names, as the volume keeps
+*  them -- and whether each is a folder (d_type). The size is not in a
+*  directory record, so every file costs a stat() of its own, and stat()
+*  looks its name up from the root again. That is fine once and wrong per
+*  frame, so a folder is read ONCE when it is entered, into a fixed table,
+*  and every repaint draws from the table. FILES_MAX entries are kept; a
+*  folder with more says so in the status bar rather than pretending to be
+*  shorter.
 *
 *  The list is sorted folders first and then by name, which ls does not
 *  do -- ls streams, this has the whole folder in hand.
@@ -20,10 +22,20 @@
 *  the track above or below it for a page.
 */
 #include "ui.h"
+#include <dirent.h>
+#include <errno.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
 
+/* The table is static and the names in it are as long as a FAT long name
+*  can be: 128 x 264 bytes, 33 KiB of .bss, which is nothing beside the
+*  back buffer. A path is as long as the kernel takes one (TOS_PATH_MAX). */
 #define FILES_MAX     128
-#define PATH_MAX       64
+#define NAME_LEN      (TOS_NAME_MAX + 1)
+#define PATH_LEN      TOS_PATH_MAX
 #define HISTORY         8
+
+#define SIZE_UNKNOWN  (~0ull)    /* stat() failed: shown as "--"          */
 
 #define SIDEBAR_W     176
 #define STATUS_H       26
@@ -39,9 +51,9 @@
 
 typedef struct
 {
-	char          name[SYS_NAME_MAX];
-	unsigned long size;
-	int           dir;
+	char               name[NAME_LEN];
+	unsigned long long size;
+	int                dir;
 } fentry;
 
 static fentry ents[FILES_MAX];
@@ -52,8 +64,8 @@ static int    read_error;
 static fentry places[8];         /* the root's folders, for the sidebar */
 static int    n_places;
 
-static char   path[PATH_MAX] = "/";
-static char   hist[HISTORY][PATH_MAX];
+static char   path[PATH_LEN] = "/";
+static char   hist[HISTORY][PATH_LEN];
 static int    hist_n;
 static int    hist_pos;
 
@@ -75,28 +87,67 @@ static int before(const fentry *a, const fentry *b)
 	return strcmp(a->name, b->name) < 0;
 }
 
+/* dir/name into buf; 0 when it does not fit, which a name the kernel
+*  handed out next to a path it accepted cannot quite rule out. */
+static int join(char *buf, int size, const char *dir, const char *name)
+{
+	int n;
+
+	if(strcmp(dir, "/") == 0)
+		n = snprintf(buf, size, "/%s", name);
+	else
+		n = snprintf(buf, size, "%s/%s", dir, name);
+	return n > 0 && n < size;
+}
+
+/* The folder's entries, sorted, at most max of them; -errno when the
+*  folder cannot be opened, or fails before its first entry. A failure
+*  later keeps what was read, as the end of the folder would. A file whose
+*  stat() fails is listed without a size rather than left out: it IS in
+*  the folder. */
 static int read_dir(const char *p, fentry *out, int max, int dirs_only,
                     int *more)
 {
-	sys_dirent de;
-	fentry t;
+	/* Static, like every buffer here that is sized by a path or a name. */
+	static char full[PATH_LEN];
+	static fentry t;
+	struct dirent *de;
+	struct stat st;
+	DIR *d;
 	int n = 0;
-	int i;
+	int err;
 	int j;
-	int rc;
 
 	*more = 0;
-	for(i = 0; ; i++)
+	d = opendir(p);
+	if(d == 0)
+		return -errno;
+
+	for(;;)
 	{
-		memset(&de, 0, sizeof de);
-		rc = sys_readdir(p, i, &de);
-		if(rc == SYS_ENOENT)
-			break;
-		if(rc < 0)
-			return (i == 0) ? rc : n;
-		if(strcmp(de.name, ".") == 0 || strcmp(de.name, "..") == 0)
+		errno = 0;
+		de = readdir(d);
+		if(de == 0)
+		{
+			err = errno;
+			closedir(d);
+			return (err != 0 && n == 0) ? -err : n;
+		}
+		if(strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
 			continue;
-		if(dirs_only && !(de.flags & SYS_DIRENT_DIR))
+
+		t.dir = (de->d_type == DT_DIR);
+		t.size = t.dir ? 0 : SIZE_UNKNOWN;
+		if(de->d_type == DT_UNKNOWN || (!t.dir && !dirs_only))
+		{
+			if(join(full, sizeof full, p, de->d_name) &&
+			   stat(full, &st) == 0)
+			{
+				t.dir = S_ISDIR(st.st_mode);
+				t.size = t.dir ? 0 : (unsigned long long)st.st_size;
+			}
+		}
+		if(dirs_only && !t.dir)
 			continue;
 		if(n >= max)
 		{
@@ -104,9 +155,7 @@ static int read_dir(const char *p, fentry *out, int max, int dirs_only,
 			break;
 		}
 
-		strlcpy(t.name, de.name, sizeof t.name);
-		t.size = de.size;
-		t.dir = (de.flags & SYS_DIRENT_DIR) != 0;
+		strlcpy(t.name, de->d_name, sizeof t.name);
 
 		/* Insertion sort: a few dozen entries, read once. */
 		for(j = n; j > 0 && before(&t, &out[j - 1]); j--)
@@ -114,22 +163,25 @@ static int read_dir(const char *p, fentry *out, int max, int dirs_only,
 		out[j] = t;
 		n++;
 	}
+
+	closedir(d);
 	return n;
 }
 
+/* The free space, in the units Finder uses; empty when nothing is
+*  mounted, which statvfs() says as a volume of no blocks (or by failing:
+*  without a volume there is no "/" to stat). */
 static void read_free(void)
 {
-	sys_fsinfo fs;
-	char size[20];
+	struct statvfs fs;
 
-	memset(&fs, 0, sizeof fs);
-	if(sys_statfs(&fs) < 0 || fs.type[0] == '\0')
+	if(statvfs("/", &fs) != 0 || fs.f_blocks == 0)
 	{
 		free_text[0] = '\0';
 		return;
 	}
-	fmt_size(size, sizeof size, (unsigned long long)fs.free_kib * 1024);
-	strlcpy(free_text, size, sizeof free_text);
+	fmt_size(free_text, sizeof free_text,
+	         (unsigned long long)fs.f_bavail * fs.f_frsize);
 }
 
 static void load(void)
@@ -162,10 +214,10 @@ static void go(const char *p, int remember)
 				hist_n = hist_pos + 1;
 			if(hist_n == HISTORY)
 			{
-				memmove(hist[0], hist[1], (HISTORY - 1) * PATH_MAX);
+				memmove(hist[0], hist[1], (HISTORY - 1) * PATH_LEN);
 				hist_n--;
 			}
-			strlcpy(hist[hist_n], path, PATH_MAX);
+			strlcpy(hist[hist_n], path, PATH_LEN);
 			hist_pos = hist_n;
 			hist_n++;
 		}
@@ -174,15 +226,14 @@ static void go(const char *p, int remember)
 	wm_damage(APP_FILES);
 }
 
+/* A folder whose path would not fit is not entered at all: entering a
+*  truncated path would show some other folder, or none, under its name. */
 static void enter(const char *name)
 {
-	char p[PATH_MAX];
+	static char p[PATH_LEN];
 
-	if(strcmp(path, "/") == 0)
-		snprintf(p, sizeof p, "/%s", name);
-	else
-		snprintf(p, sizeof p, "%s/%s", path, name);
-	go(p, 1);
+	if(join(p, sizeof p, path, name))
+		go(p, 1);
 }
 
 static void back(void)
@@ -335,8 +386,8 @@ void files_paint_bar(gfx_surface *c, const gfx_rect *bar, int active)
 
 static void paint_sidebar(gfx_surface *c, const gfx_rect *b, int active)
 {
+	static char p[PATH_LEN];
 	char label[20];
-	char p[PATH_MAX];
 	int y = b->y + 14;
 	int i;
 	int on;
@@ -450,7 +501,7 @@ static void paint_list(gfx_surface *c, const gfx_rect *b, int active)
 		gfx_draw_image(c, l.x + 12, y + 4, icon_of(e), 255, 0);
 		gfx_font_text_fit(c, &font_ui, l.x + 34, y + 16, e->name, name_w,
 		                  ink);
-		if(e->dir)
+		if(e->dir || e->size == SIZE_UNKNOWN)
 			strlcpy(size, "--", sizeof size);
 		else
 			fmt_size(size, sizeof size, e->size);
@@ -530,7 +581,7 @@ int files_bar_press(int x, int y)
 
 static void sidebar_press(int y)
 {
-	char p[PATH_MAX];
+	static char p[PATH_LEN];
 	int i = (y - 34) / 28 - 1;
 
 	if(y < 34 || i >= n_places)

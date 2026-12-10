@@ -52,7 +52,6 @@
 *  same contract: partly outside is drawn in place as far as it reaches,
 *  never shifted, never refused.
 */
-#include "lib.h"
 #include <tomatos/gfxlib.h>
 
 #define AA_INLINE static __inline__ __attribute__((always_inline))

@@ -25,9 +25,10 @@
 *
 *  Results keep fifteen significant digits and the display shows nine,
 *  rounded. 64-bit multiplication is an inline instruction sequence on
-*  i386, but 64-bit division is a call into libgcc, which was not linked
-*  when this was written, so every division goes through u64_divmod() in
-*  user/lib/lib.c.
+*  i386, and 64-bit division is a call into libgcc (__udivdi3 and
+*  friends). libgcc was not linked when this was written, and the divisions
+*  went through a shift-and-subtract helper of the legacy library's; every
+*  program links it now, so "/" and "%" are what they look like.
 *
 *  ------------------------------------------------------------------------
 *  What the keys do
@@ -96,7 +97,8 @@ static long long div_round(long long m, int k)
 		return m;
 	if(k > 18)
 		return 0;
-	q = u64_divmod(a, p10[k], &r);
+	q = a / p10[k];
+	r = a % p10[k];
 	if(r * 2 >= p10[k])
 		q++;
 	return m < 0 ? -(long long)q : (long long)q;
@@ -104,7 +106,6 @@ static long long div_round(long long m, int k)
 
 static dnum norm(dnum d)
 {
-	unsigned long long r;
 	int n;
 
 	if(d.m == 0)
@@ -121,8 +122,7 @@ static dnum norm(dnum d)
 	}
 	for(;;)
 	{
-		u64_divmod(uabs(d.m), 10, &r);
-		if(r != 0 || d.m == 0)
+		if(uabs(d.m) % 10 != 0 || d.m == 0)
 			break;
 		d.m = div_round(d.m, 1);
 		d.e++;
@@ -225,7 +225,8 @@ static dnum d_div(dnum a, dnum b)
 		a.e--;
 	}
 
-	q = u64_divmod(uabs(a.m), den, &rem);
+	q = uabs(a.m) / den;
+	rem = uabs(a.m) % den;
 	if(rem * 2 >= den)
 		q++;
 
@@ -303,7 +304,7 @@ static void format(dnum v, char *out, int size)
 		return;
 	}
 
-	n = u64_to_dec(dig, uabs(v.m));
+	n = snprintf(dig, sizeof dig, "%llu", uabs(v.m));
 	lead = n - 1 + v.e;              /* the power of ten of the first digit */
 	if(v.m < 0)
 		strlcpy(out, "-", size);

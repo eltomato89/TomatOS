@@ -22,6 +22,12 @@
 #                rectangles does not carry them.
 #
 # None of it is in USER_LIB_OBJ, which every program links whole.
+#
+# The library and both programs that link it, the desktop here and wdemo
+# in mk/win.mk, are built against newlib (docs/libc.md). The library's
+# objects say so through USER_NEWLIB_LIB_OBJS: compiled against the
+# legacy headers instead, their idea of size_t, errno and the string
+# functions would not be the programs'.
 
 LIBGFX_OBJS := $(USER_OBJ_DIR)/lib/gfxdraw.o $(USER_OBJ_DIR)/lib/gfxscreen.o \
                $(USER_OBJ_DIR)/lib/gfxaa.o \
@@ -29,8 +35,10 @@ LIBGFX_OBJS := $(USER_OBJ_DIR)/lib/gfxdraw.o $(USER_OBJ_DIR)/lib/gfxscreen.o \
                  $(sort $(wildcard $(USER_LIB_DIR)/fonts/*.c)))
 LIBGFX_A    := $(USER_OBJ_DIR)/libgfx.a
 
-USER_MK_OBJS  += $(LIBGFX_OBJS)
-USER_LIBS_gui := $(LIBGFX_A)
+USER_MK_OBJS         += $(LIBGFX_OBJS)
+USER_NEWLIB_LIB_OBJS += $(LIBGFX_OBJS)
+USER_LIBS_gui        := $(LIBGFX_A)
+USER_FLAVOR_gui      := newlib
 
 $(LIBGFX_A): $(LIBGFX_OBJS)
 	@echo "  AR/U    $@"

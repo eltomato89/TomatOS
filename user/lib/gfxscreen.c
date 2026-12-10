@@ -17,9 +17,12 @@
 *      4 KiB page when this was written). A frame of 1920x1080x32 is a
 *      hundred and thirty times that, so this is not a candidate for even a
 *      fraction of it;
-*    - the heap, which SYS_BRK grows on request. It did not exist when this
-*      was written, and it does not change the answer: a buffer whose size is
-*      known before the program starts gains nothing from being allocated;
+*    - the heap, newlib's malloc() on top of brk(). It did not exist when
+*      this was written, and it does not change the answer: a buffer whose
+*      size is known before the program starts gains nothing from being
+*      allocated -- and malloc() would have to find 8.3 MB of contiguous
+*      break at a moment the program chose, where .bss is there before
+*      main() or the program does not start at all;
 *    - file scope, which is .bss.
 *
 *  So it is .bss, and .bss turns out to be the right answer rather than the
@@ -47,7 +50,7 @@
 *
 *  The size is fixed at the largest mode that can turn up rather than fitted
 *  to the mode that did, because there is no way to fit it afterwards -- the
-*  mode is not known until sys_mapfb() answers, and by then every byte the
+*  mode is not known until fb_map() answers, and by then every byte the
 *  program will ever have is already mapped. A mode larger than GFX_MAX_WIDTH
 *  x GFX_MAX_HEIGHT is refused by gfx_open(); a smaller one leaves the tail of
 *  the array unused, which is the ORDINARY case and not a failure: 640x480x32
@@ -74,8 +77,7 @@
 *  screen, so the claim is checkable rather than asserted -- and the ratio
 *  between them grows with the mode.
 */
-#include "syscall.h"
-#include "lib.h"
+#include <tomatos/sys.h>
 #include <tomatos/gfxlib.h>
 #include "gfxpriv.h"
 
@@ -113,7 +115,7 @@ typedef char gfx_back_size_check[
 /* State                                                               */
 /* ------------------------------------------------------------------ */
 
-static sys_fbinfo  gfx_info;      /* what sys_mapfb() reported                */
+static tos_fbinfo  gfx_info;      /* what fb_map() reported                   */
 static gfx_surface gfx_scr;       /* the framebuffer itself                   */
 static gfx_surface gfx_buf;       /* gfx_back, described                      */
 static int         gfx_have_fb;   /* non-zero between open and close          */
@@ -135,9 +137,9 @@ int gfx_open(void)
 	if(gfx_have_fb)
 		return 0;               /* already ours */
 
-	rc = sys_mapfb(&gfx_info);
+	rc = tos_fb_map(&gfx_info);
 	if(rc < 0)
-		return rc;              /* SYS_ENODEV, SYS_EBUSY, ... */
+		return rc;              /* -TOS_ENODEV, -TOS_EBUSY, ... */
 
 	gfx_have_fb = 1;
 
@@ -159,7 +161,7 @@ int gfx_open(void)
 	   bytes > GFX_MAX_BYTES)
 	{
 		gfx_close();
-		return SYS_ENOMEM;
+		return -TOS_ENOMEM;
 	}
 
 	/* The invariant the whole arrangement rests on, stated in the one form
@@ -171,7 +173,7 @@ int gfx_open(void)
 	if(gfx_info.width * 4ul * gfx_info.height > GFX_BACK_BYTES)
 	{
 		gfx_close();
-		return SYS_ENOMEM;
+		return -TOS_ENOMEM;
 	}
 
 	/* The mapping has to actually contain what the geometry claims. The
@@ -184,7 +186,7 @@ int gfx_open(void)
 	   gfx_info.height > gfx_info.size / gfx_info.pitch)
 	{
 		gfx_close();
-		return SYS_EINVAL;
+		return -TOS_EINVAL;
 	}
 
 	if(!gfx_surface_init(&gfx_scr, (void *)gfx_info.addr,
@@ -195,7 +197,7 @@ int gfx_open(void)
 	                     gfx_info.blue_pos, gfx_info.blue_size))
 	{
 		gfx_close();
-		return SYS_EINVAL;
+		return -TOS_EINVAL;
 	}
 
 	/* The canvas is XRGB8888 whatever the screen is, with a pitch of its own.
@@ -234,7 +236,7 @@ int gfx_open(void)
 	                     16, 8, 8, 8, 0, 8))
 	{
 		gfx_close();
-		return SYS_EINVAL;
+		return -TOS_EINVAL;
 	}
 
 	/* Whether the blit can copy, or has to convert. Only an exact match
@@ -259,7 +261,7 @@ void gfx_close(void)
 	gfx_buf.mem = 0;
 	gfx_dmg_n = 0;
 
-	sys_unmapfb();
+	tos_fb_unmap();
 }
 
 gfx_surface *gfx_canvas(void)

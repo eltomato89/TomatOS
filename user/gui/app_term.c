@@ -5,7 +5,7 @@
 *
 *  WHERE THE TEXT COMES FROM. Not from the console's screen: that is as wide
 *  as the monitor and keeps only what fits on it. The kernel also keeps what
-*  the console was told as a stream of bytes (SYS_CONREAD, see "The console
+*  the console was told as a stream of bytes (con_read(), see "The console
 *  as a stream" in src/video/scrn.c), and this reads the stream and lays it
 *  out in a grid of its own -- 80 columns, the width every command of the
 *  shell is written for -- with a scrollback of TERM_LINES lines. The stream
@@ -21,7 +21,7 @@
 *  empty window that has to be typed into blind.
 *
 *  WHERE THE KEYS GO. Every key the focused window gets goes to the console
-*  with SYS_CONWRITE, and nothing is echoed here: the shell echoes what it
+*  with con_write(), and nothing is echoed here: the shell echoes what it
 *  reads, and the echo comes back through the stream like everything else,
 *  so what the window shows is exactly what the console printed. Ctrl+C is
 *  key 3 and stops what the shell is running. The desktop keeps Escape (back
@@ -86,7 +86,7 @@ static int            follow = 1;   /* show the newest lines                */
 static unsigned long  view;         /* top line shown when not following    */
 static int            thumb_drag = -1;
 
-static unsigned long  conpos;       /* where in the console's stream       */
+static uint32_t       conpos;       /* where in the console's stream       */
 static unsigned char  rd[READ_CHUNK];
 
 /* The lines written to since the window was last told what changed, so
@@ -426,7 +426,7 @@ void term_pump(void)
 
 	for(rounds = 0; rounds < READ_ROUNDS; rounds++)
 	{
-		n = sys_conread(&conpos, rd, READ_CHUNK);
+		n = tos_con_read(&conpos, rd, READ_CHUNK);
 		if(n <= 0)
 			break;
 		for(i = 0; i < n; i++)
@@ -628,7 +628,7 @@ int term_key(int key)
 	if(k == 0)
 		return 0;
 
-	sys_conwrite(&k, 1);
+	tos_con_write(&k, 1);
 
 	if(!follow)
 	{

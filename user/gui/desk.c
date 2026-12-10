@@ -187,14 +187,17 @@ void desk_volume_label(char *buf, int size)
 	strlcpy(buf, vol_label, size);
 }
 
+/* The label comes from the kernel's own description of the volume:
+*  statvfs() has sizes but no name and no type, and the icon needs both --
+*  an empty type means nothing is mounted. */
 static void find_volume(void)
 {
-	sys_fsinfo fs;
+	tos_fsinfo fs;
 	int n;
 
 	memset(&fs, 0, sizeof fs);
 	vol_shown = 0;
-	if(sys_statfs(&fs) < 0 || fs.type[0] == '\0')
+	if(tos_fsinfo_get(&fs) < 0 || fs.type[0] == '\0')
 		return;
 
 	strlcpy(vol_label, fs.label, sizeof vol_label);
@@ -274,10 +277,18 @@ int desk_press(int x, int y, int clicks)
 #define TIME_EVERY_MS   500
 #define NET_EVERY_MS   2000
 
-static sys_datetime now_time;
+/* 2000-01-01 00:00 UTC. The RTC keeps two digits of the year and the
+*  kernel puts 2000 in front of them, so a clock that holds a date never
+*  reads earlier than this; one that holds none leaves CLOCK_REALTIME at
+*  1970 plus the uptime (clock_realtime_ms() in src/kernel/timer.c), which
+*  always does. The legacy time call said the same with a flag. */
+#define TIME_EARLIEST  946684800
+
+static struct tm    now_time;
+static int          now_known;
 static char         clock_text[48];
 static int          time_read_at;
-static sys_sysinfo  info;
+static tos_sysinfo  info;
 static int          info_read_at;
 static int          net_state = -1;
 
@@ -286,12 +297,17 @@ const char *desk_clock_text(void)
 	return clock_text;
 }
 
-const sys_datetime *desk_time(void)
+const struct tm *desk_time(void)
 {
 	return &now_time;
 }
 
-const sys_sysinfo *desk_sysinfo(void)
+int desk_time_known(void)
+{
+	return now_known;
+}
+
+const tos_sysinfo *desk_sysinfo(void)
 {
 	return &info;
 }
@@ -310,15 +326,30 @@ void fmt_ip(char *buf, int size, unsigned long ip)
 /* Read twice a second, not once: at one read a second, each landing a
 *  little later than the last, a second would now and then be skipped on
 *  the Clock's face. Twice a second can be late by half a second but never
-*  skips one. */
+*  skips one.
+*
+*  The kernel's clock is UTC, seconds since 1970, and localtime_r() makes
+*  the local time out of it with the rule in TZ. Every program's
+*  environment carries that rule (EXEC_DEFAULT_ENV in src/kernel/exec.c,
+*  and crt0 for an empty one), and it is the rule the kernel's own local
+*  time follows (TIMEZONE_* in src/kernel/timer.c), so the menu bar and the
+*  console's status line agree. Without TZ the C library would take the
+*  time for UTC and the menu bar would be an hour or two behind. tm_isdst
+*  says which half of the year it is. */
 static void read_time(void)
 {
 	char text[48];
+	time_t t;
 
-	memset(&now_time, 0, sizeof now_time);
-	sys_time(&now_time);
+	t = time(0);
+	now_known = (t >= TIME_EARLIEST);
+	if(localtime_r(&t, &now_time) == 0)
+	{
+		memset(&now_time, 0, sizeof now_time);
+		now_known = 0;
+	}
 
-	if(now_time.flags & SYS_TIME_PLAUSIBLE)
+	if(now_known)
 		fmt_clock(text, sizeof text, &now_time);
 	else
 		strlcpy(text, "--:--", sizeof text);
@@ -336,11 +367,11 @@ static void read_info(void)
 	int state;
 
 	memset(&info, 0, sizeof info);
-	sys_info(&info);
+	tos_sysinfo_get(&info, sizeof info);
 
-	if(!(info.net_flags & SYS_NET_CARD))
+	if(!(info.net_flags & TOS_NET_CARD))
 		state = NET_NO_CARD;
-	else if(!(info.net_flags & SYS_NET_ADDRESS))
+	else if(!(info.net_flags & TOS_NET_ADDRESS))
 		state = NET_NO_ADDRESS;
 	else
 		state = NET_UP;
@@ -373,7 +404,7 @@ void desk_tick(int now_ms)
 
 void desk_init(gfx_surface *c)
 {
-	int now = sys_uptime();
+	int now = now_ms();
 
 	gfx_surface_init(&wall, wall_px, c->w, c->h, (unsigned long)c->w * 4,
 	                 32, 16, 8, 8, 8, 0, 8);

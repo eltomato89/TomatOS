@@ -53,7 +53,7 @@
 *  ------------------------------------------------------------------------
 *  Where the frames go
 *  ------------------------------------------------------------------------
-*  sys_input() blocks with a timeout, so the loop is not a spin: the task is
+*  tos_input() blocks with a timeout, so the loop is not a spin: the task is
 *  descheduled while nobody is doing anything. Damage is ACCUMULATED across
 *  events and flushed only when the queue runs dry or the frame budget is
 *  up. Dragging a window produces a burst of motion events, and without the
@@ -85,7 +85,7 @@
 #define GUI_NO_SCREEN    1
 #define GUI_FAILED       2
 
-/* How long sys_input() may wait: it bounds how late the clock and the
+/* How long tos_input() may wait: it bounds how late the clock and the
 *  periodic refreshes can be. Not 0, which means "forever". */
 #define GUI_INPUT_MS    20
 
@@ -133,6 +133,20 @@ static int           press_clicks;
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
 /* ------------------------------------------------------------------ */
+
+/* The kernel's monotonic clock counts milliseconds since boot and never
+*  steps, which is what the legacy uptime call answered too; only the
+*  arithmetic to a single number is here. Truncated to 32 bits first, so
+*  that the wrap ui.h promises is the same wrap on every turn. */
+int now_ms(void)
+{
+	struct timespec ts;
+
+	if(clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+		return 0;
+	return (int)((uint32_t)ts.tv_sec * 1000u +
+	             (uint32_t)ts.tv_nsec / 1000000u);
+}
 
 int clampi(int v, int lo, int hi)
 {
@@ -263,7 +277,7 @@ static void gui_frame(void)
 	int n;
 	int t0;
 
-	t0 = sys_uptime();
+	t0 = now_ms();
 	n = gfx_damage_count();
 	for(i = 0; i < n; i++)
 	{
@@ -275,7 +289,7 @@ static void gui_frame(void)
 	gfx_clip_none(c);
 
 	bytes = gfx_flush();
-	gui_flush_ms += sys_uptime() - t0;
+	gui_flush_ms += now_ms() - t0;
 
 	gui_frames++;
 	gui_flush_rects += (unsigned long)n;
@@ -383,7 +397,7 @@ void gui_action(int action, int arg)
 /* Input                                                               */
 /* ------------------------------------------------------------------ */
 
-static void on_press(const sys_input_event *ev)
+static void on_press(const tos_input_event *ev)
 {
 	int x = ptr_x;
 	int y = ptr_y;
@@ -441,13 +455,13 @@ static void on_key(int key)
 	wm_key(key);
 }
 
-static void on_event(const sys_input_event *ev)
+static void on_event(const tos_input_event *ev)
 {
-	if(ev->type == SYS_INPUT_KEY)
+	if(ev->type == TOS_INPUT_KEY)
 	{
 		on_key((int)(ev->key & 0xFF));
 	}
-	else if(ev->type == SYS_INPUT_MOUSE)
+	else if(ev->type == TOS_INPUT_MOUSE)
 	{
 		move_pointer((int)ev->x, (int)ev->y);
 		ptr_buttons = (int)ev->buttons;
@@ -476,7 +490,7 @@ static void on_event(const sys_input_event *ev)
 /* ------------------------------------------------------------------ */
 
 /* Times the two expensive things, so Activity can report numbers rather
-*  than adjectives. By repetition, because sys_uptime() counts milliseconds.
+*  than adjectives. By repetition, because now_ms() counts milliseconds.
 *  The canvas already holds the finished picture, so blitting it again and
 *  repainting it again changes nothing anybody can see. */
 static void benchmark(void)
@@ -485,24 +499,25 @@ static void benchmark(void)
 	int t0;
 	int i;
 
-	t0 = sys_uptime();
+	t0 = now_ms();
 	for(i = 0; i < GUI_BENCH_ROUNDS; i++)
 		gfx_blit(0, 0, c->w, c->h);
-	gui_bench_blit_us = ((sys_uptime() - t0) * 1000) / GUI_BENCH_ROUNDS;
+	gui_bench_blit_us = ((now_ms() - t0) * 1000) / GUI_BENCH_ROUNDS;
 
-	t0 = sys_uptime();
+	t0 = now_ms();
 	for(i = 0; i < GUI_BENCH_ROUNDS; i++)
 		paint_scene(c);
-	gui_bench_paint_us = ((sys_uptime() - t0) * 1000) / GUI_BENCH_ROUNDS;
+	gui_bench_paint_us = ((now_ms() - t0) * 1000) / GUI_BENCH_ROUNDS;
 }
 
 /* Why there is no picture, in terms the person at the machine can act on.
-*  SYS_ENODEV is not a fault: it is how "make run" boots. */
+*  TOS_ENODEV is not a fault: it is how "make run" boots. rc is what
+*  gfx_open() answered, -TOS_Exxx. */
 static void explain_no_screen(int rc)
 {
-	switch(rc)
+	switch(-rc)
 	{
-		case SYS_ENODEV:
+		case TOS_ENODEV:
 			printf("gui: this machine booted into text mode -- there is no\n");
 			printf("     framebuffer to draw on, which is normal and not a\n");
 			printf("     fault. QEMU's \"-kernel\" loader, which \"make run\"\n");
@@ -512,13 +527,13 @@ static void explain_no_screen(int rc)
 			printf("         make run-bootdisk\n");
 			break;
 
-		case SYS_EBUSY:
+		case TOS_EBUSY:
 			printf("gui: another task is holding the screen. Only one may:\n");
 			printf("     the kernel console lives on it too and stops\n");
 			printf("     painting while somebody else has it.\n");
 			break;
 
-		case SYS_ENOMEM:
+		case TOS_ENOMEM:
 			printf("gui: the screen is larger than %dx%d, which is more than\n",
 			       GFX_MAX_WIDTH, GFX_MAX_HEIGHT);
 			printf("     the back buffer compiled into this program can hold.\n");
@@ -529,13 +544,13 @@ static void explain_no_screen(int rc)
 			printf("     program.\n");
 			break;
 
-		case SYS_ENOSYS:
-			printf("gui: this kernel has no sys_mapfb() -- it is older than\n");
+		case TOS_ENOSYS:
+			printf("gui: this kernel has no fb_map() -- it is older than\n");
 			printf("     this program. Nothing to do but boot a newer one.\n");
 			break;
 
 		default:
-			printf("gui: could not take the screen, error %d.\n", rc);
+			printf("gui: could not take the screen: %s.\n", strerror(-rc));
 			break;
 	}
 }
@@ -557,7 +572,7 @@ static int usage(const char *why)
 
 int main(int argc, char **argv)
 {
-	sys_input_event ev;
+	tos_input_event ev;
 	gfx_surface *c;
 	int rc;
 	int i;
@@ -593,7 +608,7 @@ int main(int argc, char **argv)
 	if(rc < 0)
 	{
 		explain_no_screen(rc);
-		return (rc == SYS_ENODEV) ? GUI_NO_SCREEN : GUI_FAILED;
+		return (rc == -TOS_ENODEV) ? GUI_NO_SCREEN : GUI_FAILED;
 	}
 
 	c = gfx_canvas();
@@ -630,26 +645,26 @@ int main(int argc, char **argv)
 
 	benchmark();
 
-	now = sys_uptime();
+	now = now_ms();
 	next_tick = now + GUI_TICK_MS;
 	last_flush = now;
 	gui_running = 1;
 
 	while(gui_running)
 	{
-		rc = sys_input(&ev, GUI_INPUT_MS);
+		rc = tos_input(&ev, GUI_INPUT_MS);
 		if(rc == 1)
 			on_event(&ev);
 
 		/* Every turn rather than every tick: see term_pump(). The other
-		*  programs' windows likewise -- sys_input() comes back early when
+		*  programs' windows likewise -- tos_input() comes back early when
 		*  one of them has news (syswin.c wakes it), so their pictures are
 		*  as prompt as the pointer. */
 		term_pump();
 		clients_pump();
 		check_focus();
 
-		now = sys_uptime();
+		now = now_ms();
 		if(now - next_tick >= 0)
 		{
 			desk_tick(now);

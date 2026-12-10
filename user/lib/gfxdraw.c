@@ -28,23 +28,30 @@
 *  ------------------------------------------------------------------------
 *  Why rows are copied by hand
 *  ------------------------------------------------------------------------
-*  NOT WITH memcpy(). user/lib/lib.c's memcpy() is a byte at a time loop, and
-*  says so in as many words -- "nothing in a user program moves enough
-*  memory for it to matter" was true of every program on this disk until the
-*  desktop. Eight million byte loads and eight million byte stores per frame
-*  is four times the memory traffic a dword copy needs and four times the
-*  loop overhead. gfx_copy_row() below is that dword copy; gfx_copy(),
-*  gfx_copy_at() and gfxscreen.c's blit all go through it.
+*  It was NOT WITH memcpy() when this was written: the legacy library's
+*  memcpy() was a byte at a time loop and said so in as many words --
+*  "nothing in a user program moves enough memory for it to matter" was true
+*  of every program on this disk until the desktop. Eight million byte loads
+*  and eight million byte stores per frame is four times the memory traffic
+*  a dword copy needs and four times the loop overhead. gfx_copy_row() below
+*  is that dword copy; gfx_copy(), gfx_copy_at() and gfxscreen.c's blit all
+*  go through it.
+*
+*  The library is built against newlib now (mk/gfx.mk), whose memcpy() for
+*  i386 is a "rep movsl" and would do the same work. The loop stays anyway:
+*  it is what Activity's copy and paint figures were measured with, and a
+*  change of C library is not the moment to change the hottest loop in the
+*  desktop as well.
 *
 *  ------------------------------------------------------------------------
 *  Where the glyphs come from
 *  ------------------------------------------------------------------------
-*  user/include/lib.h has no font and there is no font file on the volume to load, so
-*  the table below is a COPY of the first 128 glyphs of src/video/font8x8.c. A copy
-*  and not a reference, for the same reason user/include/syscall.h is a copy of the
-*  kernel's call numbers: this program links against user/lib.o and nothing
-*  else, and reaching into src/ would make a ring 3 binary depend on a kernel
-*  object it is not built with.
+*  The C library has no font and there is no font file on the volume to load,
+*  so the table below is a COPY of the first 128 glyphs of src/video/font8x8.c.
+*  A copy and not a reference, because a program links against the C library
+*  and nothing of the kernel's: reaching into src/ would make a ring 3 binary
+*  depend on a kernel object it is not built with -- the line abi/tomatos/
+*  abi.h draws, which shares the contract and nothing else.
 *
 *  src/video/font8x8.c REMAINS THE AUTHORITY. Each glyph there carries a picture of
 *  itself in the comment above it and the picture is what to fix if a
@@ -56,7 +63,7 @@
 *  console look identical, and that identity is the point of copying these
 *  particular glyphs rather than inventing new ones.
 */
-#include "lib.h"
+#include <string.h>
 #include <tomatos/gfxlib.h>
 #include "gfxpriv.h"
 
@@ -1109,8 +1116,8 @@ int gfx_text_width(const char *text, int scale)
 *
 *  Dwords first, then whatever is left over. Four bytes at a time is four
 *  times fewer loop iterations and four times fewer bus transactions than the
-*  byte loop in user/lib/lib.c's memcpy(), and on a full screen that is the
-*  difference between a frame and a slideshow.
+*  byte loop the legacy library's memcpy() was, and on a full screen that is
+*  the difference between a frame and a slideshow.
 *
 *  The dword accesses are NOT guaranteed to be aligned. Two surfaces have
 *  different pitches and a copy starts at an arbitrary column, so either

@@ -350,34 +350,37 @@ const char *S(int id)
 	return t ? t : "?";
 }
 
-static unsigned long wd(const sys_datetime *t)
+/* The names are this table's and not strftime()'s: the C library knows
+*  the "C" locale only, which is English, and German needs its own words
+*  and its own order. The numbers come straight out of struct tm. */
+static int wd(const struct tm *t)
 {
-	return t->weekday % 7;
+	return (t->tm_wday >= 0 && t->tm_wday <= 6) ? t->tm_wday : 0;
 }
 
-static unsigned long mo(const sys_datetime *t)
+static int mo(const struct tm *t)
 {
-	return (t->month >= 1 && t->month <= 12) ? t->month - 1 : 0;
+	return (t->tm_mon >= 0 && t->tm_mon <= 11) ? t->tm_mon : 0;
 }
 
-void fmt_clock(char *buf, int size, const sys_datetime *t)
+void fmt_clock(char *buf, int size, const struct tm *t)
 {
 	if(cur_lang == LANG_DE)
-		snprintf(buf, size, "%s %lu. %s %02lu:%02lu", day_short_de[wd(t)],
-		         t->day, mon_short_de[mo(t)], t->hour, t->minute);
+		snprintf(buf, size, "%s %d. %s %02d:%02d", day_short_de[wd(t)],
+		         t->tm_mday, mon_short_de[mo(t)], t->tm_hour, t->tm_min);
 	else
-		snprintf(buf, size, "%s %lu %s %02lu:%02lu", day_short_en[wd(t)],
-		         t->day, mon_short_en[mo(t)], t->hour, t->minute);
+		snprintf(buf, size, "%s %d %s %02d:%02d", day_short_en[wd(t)],
+		         t->tm_mday, mon_short_en[mo(t)], t->tm_hour, t->tm_min);
 }
 
-void fmt_date_long(char *buf, int size, const sys_datetime *t)
+void fmt_date_long(char *buf, int size, const struct tm *t)
 {
 	if(cur_lang == LANG_DE)
-		snprintf(buf, size, "%s, %lu. %s %lu", day_long_de[wd(t)], t->day,
-		         mon_long_de[mo(t)], t->year);
+		snprintf(buf, size, "%s, %d. %s %d", day_long_de[wd(t)], t->tm_mday,
+		         mon_long_de[mo(t)], t->tm_year + 1900);
 	else
-		snprintf(buf, size, "%s, %lu %s %lu", day_long_en[wd(t)], t->day,
-		         mon_long_en[mo(t)], t->year);
+		snprintf(buf, size, "%s, %d %s %d", day_long_en[wd(t)], t->tm_mday,
+		         mon_long_en[mo(t)], t->tm_year + 1900);
 }
 
 void fmt_duration(char *buf, int size, unsigned long s)
@@ -434,7 +437,7 @@ static void size_in(char *buf, int size, unsigned long long bytes,
 	}
 
 	/* Rounded to tenths of the unit. */
-	tenths = (unsigned long)u64_divmod(bytes * 10 + div / 2, div, 0);
+	tenths = (unsigned long)((bytes * 10 + div / 2) / div);
 	if(tenths >= 100)
 	{
 		snprintf(num, sizeof num, "%lu", (tenths + 5) / 10);

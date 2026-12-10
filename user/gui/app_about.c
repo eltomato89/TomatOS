@@ -60,7 +60,7 @@ void cpu_brand(char *buf, int size)
 
 void about_open(void)
 {
-	const sys_sysinfo *si = desk_sysinfo();
+	const tos_sysinfo *si = desk_sysinfo();
 	gfx_surface *scr = gfx_screen();
 	int n;
 
@@ -93,7 +93,7 @@ static void row(gfx_surface *c, const gfx_rect *b, int y, int label,
 
 void about_paint(gfx_surface *c, const gfx_rect *b, int active)
 {
-	const sys_sysinfo *si = desk_sysinfo();
+	const tos_sysinfo *si = desk_sysinfo();
 	char net[48];
 	char ip[20];
 	int cx = b->x + b->w / 2;

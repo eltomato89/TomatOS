@@ -18,15 +18,16 @@
 *
 *  It is written against tomatos/twin.h and draws with gfxdraw.c, the half
 *  of the drawing library that knows nothing about the screen: the buffer
-*  the kernel hands out is a gfx_surface like any other. And it never draws
+*  the kernel hands out is a gfx_surface like any other. The rest is the C
+*  library (newlib, mk/win.mk): printf, snprintf, memmove. And it never draws
 *  faster than the desktop shows: after a damage it waits for TOS_EV_FRAME
 *  before the next one -- the desktop's "that is on the screen now" -- so a
 *  slow machine gets fewer pictures rather than a queue of stale ones.
 */
-#include "syscall.h"
-#include "lib.h"
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 #include <tomatos/gfxlib.h>
-#include <tomatos/sys.h>
 #include <tomatos/twin.h>
 
 #define DEMO_W        420
