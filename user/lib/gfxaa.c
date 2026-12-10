@@ -19,9 +19,9 @@
 *  ------------------------------------------------------------------------
 *  Mixing c into d by a/255 is, per channel, (c * a + d * (255 - a)) / 255.
 *  Done naively that is six multiplications and three divisions per pixel,
-*  and there is no floating point to lean on (user code is built
-*  -mgeneral-regs-only, and the FPU state is not even saved across task
-*  switches). Two things make it cheap:
+*  and this was written when there was no floating point to lean on (user
+*  code was built -mgeneral-regs-only). Integers are still the faster way
+*  per pixel, and two things make it cheap:
 *
 *    - red and blue are blended TOGETHER. In 0x00RRGGBB, masking with
 *      0x00FF00FF leaves red in bits 16..23 and blue in 0..7, sixteen bits

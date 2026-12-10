@@ -3,11 +3,14 @@
 *
 *  See user/include/lib.h for what each of these promises. This file is about how.
 *
-*  Built freestanding and linked -nostdlib, so there is no libgcc to fall
-*  back on either. That rules out one thing in particular and it is worth
-*  naming: no 64-bit arithmetic anywhere below. A "long long" divide would
-*  become a call to __udivdi3, which nothing would resolve. 32-bit unsigned
-*  division is a single x86 instruction, so everything here stays in it.
+*  Built freestanding and linked -nostdlib. libgcc is linked into every
+*  program now, so a 64-bit divide would resolve, but nothing below needs
+*  one: 32-bit unsigned division is a single x86 instruction, and this file
+*  was written to stay in it when there was no libgcc to fall back on.
+*
+*  The heap and the rest of the standard functions are in malloc.c and
+*  libc.c, which go into an archive so that a program carries only what it
+*  calls -- this file is linked whole into every program, they are not.
 */
 #include "lib.h"
 
@@ -46,12 +49,15 @@
 *  status to the kernel.
 *
 *  On stack alignment: GCC assumes a 16-byte aligned stack at function entry
-*  on i386 and the kernel's frame makes no such promise. It does not matter
-*  here, because the programs are built -mgeneral-regs-only: there is no SSE
-*  code to fault on a misaligned spill, and GCC realigns its own frame for
-*  anything that would care. If that flag ever goes away, this function
-*  needs __attribute__((force_align_arg_pointer)).
+*  on i386, and SSE instructions such as movaps fault on a misaligned
+*  operand -- a spill of an XMM register to a stack slot is exactly that.
+*  The kernel's frame makes no promise about alignment. So this one function
+*  realigns: force_align_arg_pointer makes it align its own frame to 16 on
+*  entry, and every function it calls then finds the stack the way GCC
+*  assumed. Nothing else in a program is entered from outside GCC's own
+*  calling convention.
 */
+__attribute__((force_align_arg_pointer))
 void _start(int argc, char **argv)
 {
 	sys_exit(main(argc, argv));

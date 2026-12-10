@@ -86,6 +86,7 @@ USB_BOOT_SH := $(TOOLS_DIR)/usb-boot.sh
 CC          := gcc
 AS          := nasm
 LD          := ld
+AR          := ar
 QEMU        := qemu-system-i386
 GRUB_MKRESCUE := grub-mkrescue
 OBJCOPY     := objcopy
@@ -181,7 +182,7 @@ LDFLAGS  := -m elf_i386 -T $(LINKER_SCRIPT) -nostdlib -no-pie
 # command. Keep the names to eight characters: they end up as 8.3 entries on a
 # FAT16 volume, and a longer one would need a VFAT long name entry, which the
 # kernel's directory reader skips.
-USER_PROGS := hello ls cat fetch rm cp gui
+USER_PROGS := hello ls cat fetch rm cp gui fputest
 
 # The sources and the objects of one program, by name. Wildcarded, so adding
 # a second file to a program is dropping it in that program's directory.
@@ -191,10 +192,18 @@ user_objs = $(patsubst $(USER_DIR)/%.c,$(USER_OBJ_DIR)/%.o,$(call user_srcs,$(1)
 
 # The C library every program links against: user/lib/lib.c, holding _start
 # (which calls main), printf, the string routines and the file helpers. It is
-# a plain object rather than an archive -- with a handful of programs, "ar"
-# would only add a step and a chance for a stale index, and the linker
-# garbage collects nothing here either way.
+# a plain object rather than an archive, because every program uses it and
+# _start has to be in every program whether anything calls it or not.
 USER_LIB_OBJ := $(USER_OBJ_DIR)/lib/lib.o
+
+# The rest of the C library -- malloc and friends, and the string and number
+# functions ported code wants -- IS an archive, and for the opposite reason:
+# most programs use none of it. The linker takes an object out of an archive
+# only when something on the line refers to it, so "ls" does not carry a heap
+# because a TLS library needed one. It goes after everything a program links,
+# so whatever they refer to is known by the time the archive is searched.
+USER_LIBC_OBJS := $(USER_OBJ_DIR)/lib/malloc.o $(USER_OBJ_DIR)/lib/libc.o
+USER_LIBC_A    := $(USER_OBJ_DIR)/libc.a
 
 # Libraries a program opts into, named per program. gfxlib is NOT in
 # USER_LIB_OBJ and must not be: its back buffer is 8.3 MB of .bss at the
@@ -217,7 +226,8 @@ USER_LIBS_gui  := $(USER_GFX_OBJ) $(USER_GFXAA_OBJ) $(USER_FONT_OBJS)
 USER_ELFS  := $(patsubst %,$(BUILD_DIR)/%.elf,$(USER_PROGS))
 USER_OBJS  := $(foreach p,$(USER_PROGS),$(call user_objs,$(p)))
 USER_DEPS  := $(USER_OBJS:.o=.d) $(USER_LIB_OBJ:.o=.d) $(USER_GFX_OBJ:.o=.d) \
-              $(USER_GFXAA_OBJ:.o=.d) $(USER_FONT_OBJS:.o=.d)
+              $(USER_GFXAA_OBJ:.o=.d) $(USER_FONT_OBJS:.o=.d) \
+              $(USER_LIBC_OBJS:.o=.d)
 
 # The objects deliberately land in a directory of their own. Nothing forces
 # the separation otherwise: both sides are -m32 freestanding ELF objects, and
@@ -225,13 +235,20 @@ USER_DEPS  := $(USER_OBJS:.o=.d) $(USER_LIB_OBJ:.o=.d) $(USER_GFX_OBJ:.o=.d) \
 # code into a ring 3 binary that would then fault on its first privileged
 # instruction -- or worse, not fault at all and quietly work.
 #
-# The flags are the kernel's, minus what does not apply:
+# The flags are the kernel's, minus what does not apply, plus floating point:
 #
-#   -mgeneral-regs-only   Same reason as for the kernel, and it matters even
-#                         more here: CR4.OSFXSR is never set, so an SSE
-#                         instruction in ring 3 is an immediate #UD, and the
-#                         kernel would report a fault in a program that looks
-#                         perfectly innocent in its source.
+#   -msse2 -mfpmath=sse   Programs may use floating point, and do it in SSE2.
+#                         The kernel enables x87 and SSE for ring 3 and saves
+#                         both with every task switch (src/kernel/cpu.c and
+#                         schedule() in tasks.c), so a double in a program is
+#                         as safe as an int. SSE2 rather than the x87 for
+#                         float and double because it is what every compiler
+#                         and library written this century expects; long
+#                         double still uses the x87. SSE2 is the ceiling:
+#                         AVX would need XSAVE, which the kernel does not do,
+#                         so never -march=native here. The kernel itself
+#                         stays -mgeneral-regs-only -- see CFLAGS -- so it
+#                         never touches a program's registers.
 #   -fno-pic -fno-pie     The loader maps an ET_EXEC at fixed addresses and
 #                         performs no relocations at all. Position
 #                         independent code would need a GOT and someone to
@@ -246,7 +263,7 @@ USER_DEPS  := $(USER_OBJS:.o=.d) $(USER_LIB_OBJ:.o=.d) $(USER_GFX_OBJ:.o=.d) \
 USER_CFLAGS := \
 	-m32 \
 	-std=gnu89 \
-	-mgeneral-regs-only \
+	-msse2 -mfpmath=sse \
 	-fno-pic -fno-pie \
 	-ffreestanding -fno-builtin -nostdinc \
 	-I $(USER_INC_DIR) \
@@ -911,10 +928,14 @@ $(BUILD_DIR):
 # --- user space programs ---------------------------------------------------
 user: $(USER_ELFS) $(USER_MODULES)
 
-# The program plus the library, and nothing else on the link line: no kernel
-# objects, no libgcc, no crt files. What comes out is a static ET_EXEC with a
+# The program plus the libraries, and nothing else on the link line: no
+# kernel objects and no crt files. What comes out is a static ET_EXEC with a
 # single PT_LOAD segment and not one relocation -- verify with
 # "readelf -l" and "readelf -r".
+#
+# libgcc goes last. It holds what GCC calls instead of emitting code -- 64-bit
+# division (__udivdi3 and friends) above all -- and is an archive, so a
+# program that divides no long longs takes nothing from it.
 #
 # lib.o carries _start, so it has to be on the line even for a program that
 # never calls anything else in it; ENTRY(_start) in user.ld would otherwise
@@ -924,9 +945,16 @@ user: $(USER_ELFS) $(USER_MODULES)
 # and USER_LIBS_<name>, the libraries only that program links.
 .SECONDEXPANSION:
 $(USER_ELFS): $(BUILD_DIR)/%.elf: $$(call user_objs,$$*) $(USER_LIB_OBJ) \
-                                  $$(USER_LIBS_$$*) $(USER_LINKER_SCRIPT) | $(BUILD_DIR)
+                                  $$(USER_LIBS_$$*) $(USER_LIBC_A) \
+                                  $(USER_LINKER_SCRIPT) | $(BUILD_DIR)
 	@echo "  LD/U    $@"
-	$(LD) $(USER_LDFLAGS) -o $@ $(call user_objs,$*) $(USER_LIB_OBJ) $(USER_LIBS_$*)
+	$(LD) $(USER_LDFLAGS) -o $@ $(call user_objs,$*) $(USER_LIB_OBJ) \
+	      $(USER_LIBS_$*) $(USER_LIBC_A) $(LIBGCC)
+
+$(USER_LIBC_A): $(USER_LIBC_OBJS)
+	@echo "  AR/U    $@"
+	@rm -f $@
+	$(AR) rcs $@ $^
 
 # The bare-name alias QEMU loads (see the Multiboot module block at the top).
 # Relative symlink, so moving $(BUILD_DIR) does not break it.
