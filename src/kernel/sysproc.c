@@ -1,32 +1,640 @@
 /* TomatOS - processes and time
 *  Desc: spawnv, waitpid, kill, getppid, clock_gettime, nanosleep.
 *
-*  The clocks and getppid are here from the start; spawnv, waitpid and kill
-*  answer -TOS_ENOSYS until stream B of v0.8 (docs/posix-milestone.md),
-*  which also fills in sysproc_task_gone() -- the exit record a parent's
-*  waitpid() reads.
+*  A program starts another with spawnv() -- fork() and exec() in one call,
+*  since there is no fork() -- learns how it ended with waitpid(), and can
+*  end it early with kill(). The pieces this needs are elsewhere: exec.c
+*  builds the task, proc.c gives it its descriptors and remembers its
+*  parent, and tasks.c knows whether it still runs. What lives here is the
+*  bookkeeping between a parent and its children.
+*
+*  HOW A PARENT LEARNS ABOUT A CHILD. When a program ends, however it ends,
+*  its proc is released -- by sys_exit() for a program that exits, by the
+*  reaper for one that was aborted -- and the release calls
+*  sysproc_task_gone() while the proc still says who the parent is. That
+*  writes an exit record into the PARENT's proc (exits[], PROC_EXITREC_MAX
+*  of them) and wakes the parent, which may be waiting in waitpid(). There
+*  are no zombies in the task table: the record is all that is left of the
+*  child, and waitpid() takes it.
+*
+*  A parent that never calls waitpid() is not punished for it beyond
+*  losing old answers: when its exits[] are full, the oldest record is
+*  dropped to make room. A shell that starts nine programs in the
+*  background and asks about none of them can still ask about the last
+*  eight. A record for a parent that has itself ended goes nowhere.
+*
+*  THE STATUS is newlib's encoding (TOS_W_EXITCODE, TOS_W_SIGNALED). A
+*  program that called exit() has its code; one that was stopped from
+*  outside died of a signal -- the one kill() sent, SIGINT for Ctrl+C, and
+*  for a fault the signal a Unix would have raised for that exception.
+*
+*  NO SIGNAL HANDLERS. A signal here only ever ends a program: kill() is an
+*  abort with a number attached. Signals whose default action is to do
+*  nothing are accepted and do nothing; the stop signals are refused, since
+*  nothing can stop a task and resume it later.
 */
 #include <system.h>
 #include <string.h>
+#include <mm.h>
+#include <fat.h>
+#include <exec.h>
 #include <proc.h>
 #include <sysimpl.h>
 #include <uaccess.h>
+#include <syssock.h>
 
-int sys_spawnv(struct regs *r)  { (void)r; return -TOS_ENOSYS; }
-int sys_waitpid(struct regs *r) { (void)r; return -TOS_ENOSYS; }
-int sys_kill(struct regs *r)    { (void)r; return -TOS_ENOSYS; }
+/* The texts the task manager keeps for an abort (taskmgr_task_error()), as
+*  written elsewhere: the exception names are isrs.c's table, and the
+*  shell's Ctrl+C is main.c's run_wait(). */
+extern char *exception_messages[];
+#define SYSPROC_EXCEPTIONS  32
+#define SYSPROC_CTRL_C      "Interrupted with Ctrl+C"
 
+/* Signal numbers beyond the ones abi.h names, newlib's (sys/signal.h). */
+#define SYSPROC_SIGURG     16
+#define SYSPROC_SIGSTOP    17
+#define SYSPROC_SIGTSTP    18
+#define SYSPROC_SIGCONT    19
+#define SYSPROC_SIGCHLD    20
+#define SYSPROC_SIGTTIN    21
+#define SYSPROC_SIGTTOU    22
+#define SYSPROC_SIGWINCH   28
+#define SYSPROC_NSIG       32
+
+/* The longest one wait in waitpid() lasts. A child's end wakes the parent
+*  at once; this only bounds a wait whose wake went somewhere else. */
+#define SYSPROC_WAIT_MS  1000
+
+/* What this file knows about a task slot, beyond what its proc says.
+*
+*  The first four are a child spawnv() started and has not seen end yet.
+*  waitpid() has to know whether there is a child to wait for at all --
+*  ECHILD, rather than waiting for ever -- and the child's proc does not
+*  answer that reliably: proc_release() takes the proc out of the table
+*  first and calls sysproc_task_gone() after, so for a moment a child that
+*  is ending is neither alive nor recorded. pending is set when spawnv()
+*  hands out the pid and cleared in the same critical section that writes
+*  the exit record, which leaves no such moment.
+*
+*  The last two are kill()'s: which signal ended the task, for the status
+*  its parent is given. Keyed by the generation, like everything that
+*  outlives the task it describes. */
+typedef struct
+{
+	int      parent;
+	uint32_t parent_gen;
+	uint32_t gen;
+	int      pending;
+
+	int      kill_sig;
+	uint32_t kill_gen;
+} sysproc_slot;
+
+/* Read and written with interrupts off: the releasing task and the parent
+*  are different tasks. */
+static sysproc_slot slots[MAX_TASKS];
+
+static unsigned long sysproc_irq_save(void)
+{
+	unsigned long flags;
+
+	__asm__ __volatile__ ("pushfl; popl %0; cli" : "=r" (flags) : : "memory");
+	return flags;
+}
+
+static void sysproc_irq_restore(unsigned long flags)
+{
+	__asm__ __volatile__ ("pushl %0; popfl" : : "r" (flags) : "memory", "cc");
+}
+
+/* ------------------------------------------------------------------ */
+/* Exit records                                                        */
+/* ------------------------------------------------------------------ */
+
+/* A record at the end of the parent's exits[], dropping the oldest when
+*  they are full. Interrupts off. exits[] is kept in order of arrival with
+*  the used entries first, so that waitpid(-1) hands out the oldest. */
+static void exitrec_push(proc *parent, int pid, uint32_t gen, int status)
+{
+	int n;
+	int i;
+
+	for (n = 0; n < PROC_EXITREC_MAX && parent->exits[n].used; n++)
+		;
+
+	if (n == PROC_EXITREC_MAX)
+	{
+		for (i = 1; i < PROC_EXITREC_MAX; i++)
+			parent->exits[i - 1] = parent->exits[i];
+		n = PROC_EXITREC_MAX - 1;
+	}
+
+	parent->exits[n].pid    = pid;
+	parent->exits[n].gen    = gen;
+	parent->exits[n].status = status;
+	parent->exits[n].used   = 1;
+}
+
+/* Takes the oldest record for pid (-1: for any child) out of exits[].
+*  Interrupts off. 1 and *out filled in, or 0. */
+static int exitrec_take(proc *self, int pid, proc_exitrec *out)
+{
+	int i;
+	int j;
+
+	for (i = 0; i < PROC_EXITREC_MAX && self->exits[i].used; i++)
+	{
+		if (pid >= 0 && self->exits[i].pid != pid) continue;
+
+		*out = self->exits[i];
+		for (j = i + 1; j < PROC_EXITREC_MAX; j++)
+			self->exits[j - 1] = self->exits[j];
+		memset(&self->exits[PROC_EXITREC_MAX - 1], 0, sizeof(proc_exitrec));
+		return 1;
+	}
+	return 0;
+}
+
+/* Every record for pid, gone. Interrupts off. */
+static void exitrec_drop(proc *self, int pid)
+{
+	proc_exitrec unused;
+
+	while (exitrec_take(self, pid, &unused))
+		;
+}
+
+/* ------------------------------------------------------------------ */
+/* spawnv()                                                            */
+/* ------------------------------------------------------------------ */
+
+/* Everything spawnv() copies in from the caller, in one allocation: three
+*  kilobytes, which is not something for a 4 KiB kernel stack. The strings
+*  of argv and envp share TOS_ARG_MAX, as they share ARG_MAX on Unix. */
+typedef struct
+{
+	const char    *argv[TOS_ARGV_MAX + 1];
+	const char    *envp[TOS_ARGV_MAX + 1];
+	char           strings[TOS_ARG_MAX];
+	tos_spawn_opts opts;
+} spawn_args;
+
+/* Copies the NULL terminated vector at user address uvec into out[], the
+*  strings into b->strings from *used on. *count is how many there were.
+*  E2BIG past TOS_ARGV_MAX entries or TOS_ARG_MAX bytes, EFAULT for a
+*  pointer that does not lead to a whole string. */
+static int spawn_copy_vec(uint32_t uvec, const char **out, int *count,
+                          spawn_args *b, uint32_t *used)
+{
+	uint32_t uptr;
+	uint32_t room;
+	int len;
+	int n;
+
+	for (n = 0; ; n++)
+	{
+		if (copy_from_user(&uptr, uvec + (uint32_t)n * 4, 4) != 0)
+			return -TOS_EFAULT;
+		if (uptr == 0) break;
+		if (n >= TOS_ARGV_MAX) return -TOS_E2BIG;
+
+		room = TOS_ARG_MAX - *used;
+		len  = user_string_len(uptr, (int)room);
+		if (len < 0)
+		{
+			/* No terminator in the room that is left: too long if all of
+			*  that room can be read, a bad pointer if the string runs into
+			*  something that cannot. */
+			if (user_range_ok(uptr, 1, 0) && user_range_ok(uptr, room, 0))
+				return -TOS_E2BIG;
+			return -TOS_EFAULT;
+		}
+
+		if (copy_from_user(b->strings + *used, uptr, (uint32_t)len) != 0)
+			return -TOS_EFAULT;
+		b->strings[*used + (uint32_t)len] = '\0';
+
+		out[n] = b->strings + *used;
+		*used += (uint32_t)len + 1;
+	}
+
+	out[n] = 0;
+	*count = n;
+	return 0;
+}
+
+/* Why exec_spawn_vec() failed, as an errno. exec.c names the failures it
+*  can (exec_last_errno()); for the rest the file decides: not there is
+*  ENOENT, there but not loadable is ENOEXEC. */
+static int spawn_errno(const char *path)
+{
+	uint32_t size;
+	int e;
+
+	e = exec_last_errno();
+	if (e != 0) return -e;
+
+	if (fat_mounted() && fat_size(path, &size) == 0) return -TOS_ENOEXEC;
+	return -TOS_ENOENT;
+}
+
+/* spawnv(path, argv, envp, tos_spawn_opts *opts) -> pid
+*
+*  argv NULL, or empty, gives the program its own file name as argv[0];
+*  envp NULL gives it the default environment and an empty envp none at
+*  all. opts NULL inherits 0, 1 and 2. The child runs at normal priority,
+*  whatever the parent's, and it is running when the call returns. */
+int sys_spawnv(struct regs *r)
+{
+	unsigned long irq;
+	spawn_args *b;
+	tos_spawn_opts *opts;
+	const char *const *argv;
+	const char *const *envp;
+	uint32_t uargv;
+	uint32_t uenvp;
+	uint32_t uopts;
+	uint32_t used;
+	char *path;
+	proc *self;
+	int32_t fd;
+	int argc;
+	int envc;
+	int rc;
+	int pid;
+	int i;
+
+	uargv = (uint32_t)r->ecx;
+	uenvp = (uint32_t)r->edx;
+	uopts = (uint32_t)r->esi;
+
+	self = proc_self();
+	if (self == 0) return -TOS_ENOMEM;
+
+	rc = proc_path(self, 0, (uint32_t)r->ebx, &path);
+	if (rc != 0) return rc;
+
+	b = (spawn_args *)malloc(sizeof(spawn_args));
+	if (b == 0) return -TOS_ENOMEM;
+
+	used = 0;
+	argc = 0;
+	envc = 0;
+	rc   = 0;
+	opts = 0;
+
+	if (uargv != 0) rc = spawn_copy_vec(uargv, b->argv, &argc, b, &used);
+	if (rc == 0 && uenvp != 0)
+		rc = spawn_copy_vec(uenvp, b->envp, &envc, b, &used);
+
+	/* The options are checked here rather than left to proc_create():
+	*  a descriptor that is not open is cheaper to refuse before the image
+	*  is loaded than after. */
+	if (rc == 0 && uopts != 0)
+	{
+		if (copy_from_user(&b->opts, uopts, sizeof(b->opts)) != 0)
+			rc = -TOS_EFAULT;
+		else if (b->opts.flags != 0)
+			rc = -TOS_EINVAL;
+		else
+		{
+			opts = &b->opts;
+			/* fd_in, fd_out and fd_err are three consecutive fields. */
+			for (i = 0; i < 3; i++)
+			{
+				fd = (&opts->fd_in)[i];
+				if (fd >= 0 && proc_file(self, (int)fd) == 0) rc = -TOS_EBADF;
+			}
+		}
+	}
+
+	if (rc != 0)
+	{
+		free(b);
+		return rc;
+	}
+
+	argv = (argc > 0) ? (const char *const *)b->argv : 0;
+	envp = (uenvp != 0) ? (const char *const *)b->envp : 0;
+
+	pid = exec_spawn_vec(path, argv, argc, envp, envc, opts,
+	                     TASK_PRIORITY_NORMAL);
+	free(b);
+
+	if (pid < 0) return spawn_errno(path);
+
+	irq = sysproc_irq_save();
+	slots[pid].parent     = self->pid;
+	slots[pid].parent_gen = self->gen;
+	slots[pid].gen        = taskmgr_task_gen(pid);
+	slots[pid].pending    = 1;
+	slots[pid].kill_sig   = 0;
+
+	/* A record the caller never collected for an earlier child in the
+	*  same slot would now answer waitpid() for this one. On Unix the pid
+	*  could not have been reused while that record was there; here the
+	*  slot was, and the old answer goes. */
+	exitrec_drop(self, pid);
+	sysproc_irq_restore(irq);
+
+	/* As SYS_SPAWN does, for the reason it gives: legacy network handles
+	*  recorded against this pid belong to a task that died in the slot
+	*  before, and must not be inherited. The screen is left to its own
+	*  sweep, which notices a dead owner by itself -- the shell's own
+	*  program start does the same. */
+	sysnet_release_task(pid);
+
+	taskmgr_task_start(pid);
+	return pid;
+}
+
+/* ------------------------------------------------------------------ */
+/* The end of a child                                                  */
+/* ------------------------------------------------------------------ */
+
+/* The signal a Unix raises for exception number n. */
+static int sysproc_exception_signal(int n)
+{
+	switch (n)
+	{
+	case 0:  return TOS_SIGFPE;     /* Division By Zero             */
+	case 1:  return TOS_SIGTRAP;    /* Debug                        */
+	case 3:  return TOS_SIGTRAP;    /* Breakpoint                   */
+	case 6:  return TOS_SIGILL;     /* Invalid Opcode               */
+	case 7:  return TOS_SIGFPE;     /* No Coprocessor               */
+	case 9:  return TOS_SIGFPE;     /* Coprocessor Segment Overrun  */
+	case 16: return TOS_SIGFPE;     /* x87 Floating-Point Error     */
+	case 19: return TOS_SIGFPE;     /* SIMD Floating-Point          */
+	default: return TOS_SIGSEGV;    /* page faults, protection, ... */
+	}
+}
+
+/* The signal behind an abort, from the words the task manager kept. A
+*  reason nobody here knows -- the loader giving up, "taskmgr -k" -- is
+*  SIGKILL: the task was ended from outside and did not choose to be. */
+static int sysproc_abort_signal(const char *why)
+{
+	int i;
+
+	if (strcmp(why, SYSPROC_CTRL_C) == 0) return TOS_SIGINT;
+
+	for (i = 0; i < SYSPROC_EXCEPTIONS; i++)
+		if (strcmp(why, exception_messages[i]) == 0)
+			return sysproc_exception_signal(i);
+
+	return TOS_SIGKILL;
+}
+
+/* How the program behind p ended, as waitpid() reports it. */
+static int sysproc_status(proc *p)
+{
+	unsigned long irq;
+	int sig;
+
+	if (p->exit_wstatus >= 0) return p->exit_wstatus;
+
+	irq = sysproc_irq_save();
+	sig = (slots[p->pid].kill_sig > 0 && slots[p->pid].kill_gen == p->gen)
+	      ? slots[p->pid].kill_sig : 0;
+	sysproc_irq_restore(irq);
+	if (sig > 0) return TOS_W_SIGNALED(sig);
+
+	/* The words are the slot's current occupant's, so only if that is
+	*  still this program -- which it is, see taskmgr_task_error(). */
+	if (taskmgr_task_gen(p->pid) != p->gen)
+		return TOS_W_SIGNALED(TOS_SIGKILL);
+
+	return TOS_W_SIGNALED(sysproc_abort_signal(taskmgr_task_error(p->pid)));
+}
+
+/* proc.c, from proc_release(): the program behind p is ending. Tells its
+*  parent, if the parent is still there. */
 void sysproc_task_gone(proc *p)
 {
-	(void)p;
+	const void *chan;
+	unsigned long irq;
+	proc *parent;
+	int status;
+
+	status = sysproc_status(p);
+	chan   = 0;
+
+	irq = sysproc_irq_save();
+
+	if (slots[p->pid].gen == p->gen) slots[p->pid].pending = 0;
+	if (slots[p->pid].kill_gen == p->gen) slots[p->pid].kill_sig = 0;
+
+	parent = (p->parent >= 0) ? proc_of(p->parent) : 0;
+	if (parent != 0 && parent->gen == p->parent_gen)
+	{
+		exitrec_push(parent, p->pid, p->gen, status);
+		chan = &parent->exits;
+	}
+
+	sysproc_irq_restore(irq);
+
+	/* After the parent's proc may be gone again: a wake only compares
+	*  addresses. */
+	if (chan != 0) task_wake(chan);
 }
+
+/* Whether self has a child -- pid, or any for -1 -- that has not ended yet,
+*  or is ending and has not been recorded. Interrupts off. */
+static int sysproc_has_child(proc *self, int pid)
+{
+	sysproc_slot *s;
+	proc *c;
+	int first;
+	int last;
+	int i;
+
+	first = (pid >= 0) ? pid : 0;
+	last  = (pid >= 0) ? pid : MAX_TASKS - 1;
+
+	for (i = first; i <= last && i < MAX_TASKS; i++)
+	{
+		if (i == self->pid) continue;
+
+		/* Started by spawnv(), not recorded yet. */
+		s = &slots[i];
+		if (s->pending && s->parent == self->pid &&
+		    s->parent_gen == self->gen && s->gen == taskmgr_task_gen(i))
+			return 1;
+
+		/* Started some other way -- SYS_SPAWN from a program -- and still
+		*  running. */
+		c = proc_of(i);
+		if (c != 0 && c->parent == self->pid && c->parent_gen == self->gen)
+			return 1;
+	}
+	return 0;
+}
+
+/* waitpid(pid, int *status, options) -> pid, 0 with WNOHANG and nothing
+*  yet, -TOS_ECHILD when there is nothing to wait for.
+*
+*  pid > 0 waits for that child, -1 for any. There are no process groups,
+*  so 0 -- "any in my group" -- is any child, and a group below -1 has no
+*  members. */
+int sys_waitpid(struct regs *r)
+{
+	proc_exitrec rec;
+	unsigned long irq;
+	uint32_t ustatus;
+	proc *self;
+	int want;
+	int opts;
+
+	want    = (int)r->ebx;
+	ustatus = (uint32_t)r->ecx;
+	opts    = (int)r->edx;
+
+	if (opts & ~TOS_WNOHANG) return -TOS_EINVAL;
+	if (want < -1) return -TOS_ECHILD;
+	if (want == 0) want = -1;
+	if (want >= MAX_TASKS) return -TOS_ECHILD;
+
+	if (ustatus != 0 && !user_range_ok(ustatus, sizeof(int32_t), 1))
+		return -TOS_EFAULT;
+
+	self = proc_self();
+	if (self == 0) return -TOS_ECHILD;
+
+	for (;;)
+	{
+		irq = sysproc_irq_save();
+
+		if (exitrec_take(self, want, &rec))
+		{
+			sysproc_irq_restore(irq);
+			if (ustatus != 0)
+				copy_to_user(ustatus, &rec.status, sizeof(int32_t));
+			return rec.pid;
+		}
+
+		if (!sysproc_has_child(self, want))
+		{
+			sysproc_irq_restore(irq);
+			return -TOS_ECHILD;
+		}
+
+		if (opts & TOS_WNOHANG)
+		{
+			sysproc_irq_restore(irq);
+			return 0;
+		}
+
+		task_wait(&self->exits, SYSPROC_WAIT_MS);
+		sysproc_irq_restore(irq);
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* kill()                                                              */
+/* ------------------------------------------------------------------ */
+
+/* "Killed by signal N", for "ps" -- the words the task manager keeps. */
+static void sysproc_kill_words(char *out, int sig)
+{
+	char digits[4];
+	int n;
+
+	strcpy(out, "Killed by signal ");
+	n = 0;
+	do
+	{
+		digits[n++] = (char)('0' + sig % 10);
+		sig /= 10;
+	}
+	while (sig > 0 && n < 3);
+
+	out += strlen(out);
+	while (n > 0) *out++ = digits[--n];
+	*out = '\0';
+}
+
+/* kill(pid, sig). Ends a program with a signal -- any program with a proc,
+*  which is every ring 3 program; the shell and the kernel's own tasks have
+*  none and cannot be named. sig 0 only asks whether pid is there. pid 0
+*  and below would name process groups, which do not exist. */
+int sys_kill(struct regs *r)
+{
+	unsigned long irq;
+	char why[32];
+	proc *p;
+	int state;
+	int pid;
+	int sig;
+
+	pid = (int)r->ebx;
+	sig = (int)r->ecx;
+
+	if (sig < 0 || sig >= SYSPROC_NSIG) return -TOS_EINVAL;
+	if (pid <= 0) return -TOS_EINVAL;
+	if (pid >= MAX_TASKS) return -TOS_ESRCH;
+
+	/* Nothing is ever stopped, so nothing can be continued -- see the head
+	*  of this file. */
+	if (sig == SYSPROC_SIGSTOP || sig == SYSPROC_SIGTSTP ||
+	    sig == SYSPROC_SIGTTIN || sig == SYSPROC_SIGTTOU)
+		return -TOS_EINVAL;
+
+	sysproc_kill_words(why, sig);
+
+	irq = sysproc_irq_save();
+
+	p = proc_of(pid);
+	if (p == 0)
+	{
+		sysproc_irq_restore(irq);
+		return -TOS_ESRCH;
+	}
+
+	/* Ignored by default; and a program that has ended but not been
+	*  released yet is there to be asked about, but has nothing left to
+	*  end. */
+	state = taskmgr_task_state(pid);
+	if (sig == 0 || sig == SYSPROC_SIGCHLD || sig == SYSPROC_SIGURG ||
+	    sig == SYSPROC_SIGWINCH || sig == SYSPROC_SIGCONT ||
+	    state == TASK_STATE_EXITED || state == TASK_STATE_ABORTED ||
+	    state == TASK_STATE_NULL)
+	{
+		sysproc_irq_restore(irq);
+		return 0;
+	}
+
+	/* With interrupts still off, so that the task looked at above is the
+	*  one aborted -- the slot cannot change hands in between. The abort
+	*  only changes states, which is why the exception handler may call it
+	*  from an interrupt. */
+	slots[pid].kill_sig = sig;
+	slots[pid].kill_gen = p->gen;
+	taskmgr_task_abort(pid, sig, why);
+
+	sysproc_irq_restore(irq);
+
+	/* A program that killed itself has nothing to return to. Its time is
+	*  already taken (taskmgr_task_abort()), so the next tick switches away
+	*  for good. */
+	if (pid == taskmgr_get_currpid())
+	{
+		for (;;)
+			__asm__ __volatile__ ("sti; hlt");
+	}
+
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* getppid() and time                                                  */
+/* ------------------------------------------------------------------ */
 
 /* getppid() -- the parent while it still runs, else 0. A Unix would answer
 *  1, the process that adopts orphans; there is no such process here, and 0
 *  is what a program started by the kernel shell gets anyway. */
 int sys_getppid(struct regs *r)
 {
-	unsigned long flags;
+	unsigned long irq;
 	proc *p;
 	proc *parent;
 	int answer;
@@ -36,10 +644,10 @@ int sys_getppid(struct regs *r)
 	p = proc_self();
 	if (p == 0 || p->parent < 0) return 0;
 
-	__asm__ __volatile__ ("pushfl; popl %0; cli" : "=r" (flags) : : "memory");
+	irq = sysproc_irq_save();
 	parent = proc_of(p->parent);
 	answer = (parent != 0 && parent->gen == p->parent_gen) ? p->parent : 0;
-	__asm__ __volatile__ ("pushl %0; popfl" : : "r" (flags) : "memory", "cc");
+	sysproc_irq_restore(irq);
 
 	return answer;
 }
