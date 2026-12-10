@@ -7625,6 +7625,17 @@ static void net_dhcp_run(void)
 
 		if(state == DHCP_STATE_BOUND) break;
 
+		/* Stopped with Ctrl+C: the exchange is abandoned the way the
+		   deadline below abandons it, and an address a lease gave stays,
+		   as it does then. What happens next is the background task's
+		   (net_dhcp_task()), which takes this for a failure already
+		   reported. */
+		if(shell_interrupted())
+		{
+			dhcp_stop();
+			return;
+		}
+
 		elapsed = timer_get_ticks() - start;
 		if(elapsed < 0 || elapsed >= DHCP_WAIT) break;
 
@@ -7842,6 +7853,13 @@ static void net_dhcp_task(void)
 			gen = net_dhcp_shell_runs;
 			if(gen & 1) continue;
 			state = dhcp_state();
+
+			/* A run the shell stopped -- Ctrl+C, or its own deadline --
+			   leaves the client idle, not failed, and idle below means
+			   "nothing to do", which would end the renewals for good. To
+			   the schedule it is a failure like any other, and one the
+			   shell has already reported. */
+			if(state == DHCP_STATE_IDLE) state = DHCP_STATE_FAILED;
 		} else {
 			/* Due. Started under the lock with the shell's count tested in
 			   the same breath -- see net_dhcp_quiet() -- and not at all
