@@ -18,7 +18,10 @@ extern void random_init(void);
 extern void random_irq(uint32_t irq);
 
 /* Anything else worth mixing in -- a MAC address, a disk serial. Credits no
-*  entropy; it only makes two machines that booted identically differ. */
+*  entropy; it only makes two machines that booted identically differ.
+*  Nothing calls it yet: the network driver, which knows the MAC address, is
+*  the obvious first caller. Until then the pool holds only what
+*  random_init() and random_irq() put there. */
 extern void random_mix(const void *data, uint32_t len);
 
 /* 1 once the generator has seen enough to be trusted: RDRAND at boot, or 256

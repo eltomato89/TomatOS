@@ -771,37 +771,68 @@ static uint32_t user_stack_create(int slot, addrspace_t space)
 *  after the caller returned to whatever it was doing - and only if CR3 has
 *  moved on by then. At most one space can ever be parked, because only the
 *  single active space can reach this branch and its slot is cleared on the
-*  way out. */
+*  way out.
+*
+*  TAKING THE SPACE OUT OF THE SLOT IS ONE STEP WITH INTERRUPTS OFF, because
+*  this is not the only code that does it. The reaper task takes the space of
+*  every dead slot it finds, and the slot being recycled here is exactly such
+*  a slot when the reaper has not run yet. With the load and the clear as two
+*  separate steps, a tick between them let the reaper take the same space,
+*  destroy it, and hand the processor back to this function, which then
+*  destroyed it a second time: two frees of every page table and every frame
+*  of a dead program, some of which may already belong to somebody else by
+*  then. Whoever empties the slot owns the space; the other finds a zero and
+*  has nothing to do. The destruction itself stays outside, like the reaper's
+*  -- it walks the pmm and takes as long as the program was big, and nothing
+*  can find the space any more once the slot no longer names it. The parking
+*  is inside, so the reaper never sees a space that is in neither place. */
 static void task_space_release(int slot)
 {
 	addrspace_t space;
+	unsigned long flags;
 
+	__asm__ __volatile__ ("pushfl; popl %0; cli" : "=r" (flags) : : "memory");
 	space = task_space[slot];
-	if(space == 0) return;
-
 	task_space[slot] = 0;
-
-	if(space == vmm_current_space())
+	if(space != 0 && space == vmm_current_space())
 	{
 		pending_space = space;
-		return;
+		space = 0;
 	}
+	__asm__ __volatile__ ("pushl %0; popfl" : : "r" (flags) : "memory", "cc");
 
-	vmm_destroy_space(space);
+	if(space != 0)
+		vmm_destroy_space(space);
 }
 
 /* Destroys a parked space once the CPU has left it. Called from task context
 *  only, never from schedule(): vmm_destroy_space() walks back into the pmm,
 *  and the timer IRQ can hit in the middle of a frame allocation somewhere
 *  else - the scheduler must not touch the allocator the code it interrupted
-*  may be halfway through. */
+*  may be halfway through.
+*
+*  Called from two tasks, the reaper and whoever creates a task, so the
+*  parked space is taken out of pending_space with interrupts off, for the
+*  reason task_space_release() gives above: otherwise one of them could be
+*  preempted halfway through vmm_destroy_space(), before the clear, and the
+*  other would find the same space still parked and destroy it again. */
 static void reap_pending_space(void)
 {
-	if(pending_space == 0) return;
-	if(pending_space == vmm_current_space()) return;
+	addrspace_t space;
+	unsigned long flags;
 
-	vmm_destroy_space(pending_space);
-	pending_space = 0;
+	space = 0;
+
+	__asm__ __volatile__ ("pushfl; popl %0; cli" : "=r" (flags) : : "memory");
+	if(pending_space != 0 && pending_space != vmm_current_space())
+	{
+		space = pending_space;
+		pending_space = 0;
+	}
+	__asm__ __volatile__ ("pushl %0; popfl" : : "r" (flags) : "memory", "cc");
+
+	if(space != 0)
+		vmm_destroy_space(space);
 }
 
 /* --- The reaper -----------------------------------------------------------
@@ -1555,8 +1586,21 @@ static int task_is_dead(int slot)
 	       state == TASK_STATE_NULL;
 }
 
-static void occupy_slot(int slot, const char *name, int prio)
+/* space is the new occupant's address space, 0 for a ring 0 task. It is
+*  stored here rather than by the caller, and with interrupts off together
+*  with the state, because of what the reaper looks for: a slot that is
+*  EXITED or ABORTED and still names a space. Until the line below, this slot
+*  IS dead -- find_free_slot() chose it for that -- and a new space stored
+*  into it any earlier is exactly what the reaper destroys if a tick lets it
+*  run in between: the brand-new space of a program that has not started
+*  yet, which would then start in page tables already handed back. Published
+*  together with SUSPENDED, the reaper sees either the dead slot with no
+*  space (task_space_release() emptied it) or a live slot with one, and
+*  never a slot that is both dead and set up. */
+static void occupy_slot(int slot, const char *name, int prio, addrspace_t space)
 {
+	unsigned long flags;
+
 	//The previous occupant may have been killed while it was blocked, in which
 	//case it never got to clear its own wait entry on the way out of
 	//task_wait(). Nothing reads those entries for a slot that is not BLOCKED,
@@ -1573,7 +1617,11 @@ static void occupy_slot(int slot, const char *name, int prio)
 	tasks[slot].pid = slot;
 	copy_bounded(tasks[slot].name, name, sizeof(tasks[slot].name));
 	tasks[slot].priority = prio;
+
+	__asm__ __volatile__ ("pushfl; popl %0; cli" : "=r" (flags) : : "memory");
+	task_space[slot] = space;
 	tasks[slot].state = TASK_STATE_SUSPENDED;
+	__asm__ __volatile__ ("pushl %0; popfl" : : "r" (flags) : "memory", "cc");
 
 	/* THE REST OF THE SLOT, which used to be left as the previous occupant
 	*  had it. Neither leftover was dangerous and both were wrong in the same
@@ -1658,7 +1706,7 @@ int taskmgr_add_task( void* tfunct, const char *name, int prio)
 		return -1;
 	}
 
-	occupy_slot(i, name, prio);
+	occupy_slot(i, name, prio, 0);
 
 	//The stack is recorded before the context is built on it, so that
 	//kernel_stack_top() is right the first time the scheduler asks - which
@@ -1738,10 +1786,11 @@ int taskmgr_add_user_task( void* tfunct, const char *name, int prio)
 		return -1;
 	}
 
-	task_space[i] = space;
 	task_kstacks[i] = kstack;
 
-	occupy_slot(i, name, prio);
+	//The space goes in with the state change, not here: see occupy_slot()
+	//for what the reaper did to a space stored into a slot still marked dead.
+	occupy_slot(i, name, prio, space);
 
 	task_states[i] = init_user_task(kstack, tfunct, user_esp);
 
