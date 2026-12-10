@@ -562,7 +562,11 @@ static void test_net(void)
 	EXPECT(select(2, 0, &wr, 0, &tv) == 1 && FD_ISSET(1, &wr));
 }
 
-/* Starts the hello module through PATH search and waits for it. */
+/* Starts the hello module through PATH search and waits for it. hello
+*  always ends with exit(42) (HELLO_EXIT_STATUS in user/hello), so that a
+*  status that made it through is told apart from a zero nobody set. */
+#define HELLO_STATUS  42
+
 static void test_spawn(void)
 {
 	char *argv[] = { "hello", 0 };
@@ -578,7 +582,7 @@ static void test_spawn(void)
 		return;
 	}
 	EXPECT(waitpid(pid, &status, 0) == pid);
-	EXPECT(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	EXPECT(WIFEXITED(status) && WEXITSTATUS(status) == HELLO_STATUS);
 }
 
 int main(void)
