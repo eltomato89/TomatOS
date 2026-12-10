@@ -235,6 +235,7 @@ typedef struct kwin
 	int            orphaned;  /* told TOS_EV_DESKTOP_GONE, not yet BACK  */
 
 	char           title[TOS_WIN_TITLE_MAX];
+	uint32_t       flags;     /* TOS_WIN_F_*, passed on to the desktop   */
 
 	uint32_t       ev_head;   /* next to be read                         */
 	uint32_t       ev_tail;   /* next to be written                      */
@@ -1063,7 +1064,8 @@ static int win_create(struct regs *r)
 	if (copy_from_user(&req, (uint32_t)r->ebx, sizeof(req)) != 0)
 		return -TOS_EFAULT;
 	if (!user_range_ok(uinfo, sizeof(info), 1)) return -TOS_EFAULT;
-	if (req.flags != 0 || !size_ok(req.w, req.h)) return -TOS_EINVAL;
+	if ((req.flags & ~(uint32_t)TOS_WIN_F_ALL) != 0 || !size_ok(req.w, req.h))
+		return -TOS_EINVAL;
 
 	p = proc_self();
 	if (p == 0) return -TOS_EINVAL;
@@ -1077,6 +1079,7 @@ static int win_create(struct regs *r)
 	*  for its owner -- us -- so the title needs no protection. */
 	req.title[TOS_WIN_TITLE_MAX - 1] = '\0';
 	title_clean(w->title, req.title);
+	w->flags = req.flags;
 
 	b = kbuf_new(req.w, req.h);
 	if (b == 0)
@@ -1506,6 +1509,7 @@ int sys_wm_poll(struct regs *r)
 		n.w      = w->w;
 		n.h      = w->h;
 		if (n.what & TOS_WM_DAMAGE) n.damage = w->damage;
+		n.flags  = w->flags;
 		memcpy(n.title, w->title, TOS_WIN_TITLE_MAX);
 
 		if (n.what & TOS_WM_NEW)    w->announced = 1;

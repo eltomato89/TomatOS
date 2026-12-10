@@ -68,6 +68,11 @@ extern int sys_sock_setopt(struct regs *r);
 extern int sys_sock_name(struct regs *r);
 extern int sys_resolve4(struct regs *r);
 
+/* syskinfo.c */
+extern int sys_kinfo(struct regs *r);
+extern int sys_kctl(struct regs *r);
+extern int sys_icmp_echo(struct regs *r);
+
 /* syswin.c */
 extern int sys_win_create(struct regs *r);
 extern int sys_win_ctl(struct regs *r);

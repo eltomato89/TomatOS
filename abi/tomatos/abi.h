@@ -104,7 +104,10 @@
 #define TOS_SYS_GETRANDOM     73   /* getrandom(buf, len) -> bytes, at most TOS_RANDOM_MAX */
 #define TOS_SYS_SYSINFO       74   /* sysinfo(tos_sysinfo *, size) -> bytes     */
 #define TOS_SYS_FSINFO        75   /* fsinfo(tos_fsinfo *)                      */
-/* 76 .. 79 reserved */
+#define TOS_SYS_KINFO         76   /* kinfo(kind, index, void *buf, len) -> bytes */
+#define TOS_SYS_KCTL          77   /* kctl(op, const void *arg, len)            */
+#define TOS_SYS_ICMP_ECHO     78   /* icmp_echo(tos_icmp_echo *) -- one ping    */
+/* 79 reserved */
 
 /* Sockets */
 #define TOS_SYS_SOCKET        80   /* socket(domain, type, protocol) -> fd      */
@@ -509,9 +512,19 @@ typedef struct
 {
 	uint32_t w;
 	uint32_t h;
-	uint32_t flags;        /* none defined yet; must be 0                 */
+	uint32_t flags;        /* TOS_WIN_F_*; any other bit is EINVAL        */
 	char     title[TOS_WIN_TITLE_MAX];
 } tos_win_create;
+
+/* How a window would like to be drawn. Wishes, not orders: the kernel only
+*  passes them on to the desktop (tos_wm_notice.flags), which may ignore
+*  any of them. */
+#define TOS_WIN_F_DARK       0x01  /* dark chrome, for a dark window          */
+#define TOS_WIN_F_ZOOM       0x02  /* offer the zoom button: the window can
+                                     follow a resize to any size            */
+#define TOS_WIN_F_NO_TITLE   0x04  /* no title text in the bar, the buttons
+                                     only                                    */
+#define TOS_WIN_F_ALL        0x07
 
 /* Where the buffer is, in the caller's own address space. */
 typedef struct
@@ -570,7 +583,8 @@ typedef struct
 	uint32_t w;
 	uint32_t h;
 	tos_rect damage;       /* the union of the damage, window-relative    */
-	uint32_t reserved[3];
+	uint32_t flags;        /* TOS_WIN_F_*, as the program created it      */
+	uint32_t reserved[2];
 	char     title[TOS_WIN_TITLE_MAX];
 } tos_wm_notice;
 
@@ -690,5 +704,310 @@ typedef struct
 	char     kernel_version[16];
 	char     kernel_build[16];
 } tos_sysinfo;
+
+/* ===========================================================================
+*  What the kernel knows, one record at a time -- kinfo()
+*
+*  kinfo(kind, index, buf, len) copies record number index of the list
+*  kind names into buf and returns its size. A list is walked from index 0
+*  until the call answers -TOS_ENOENT; a kind that has a single record
+*  (MEM, DHCP, MOUSE, FB, SYSTEM) answers index 0 only. Like sysinfo(),
+*  a record grows only at its end and the kernel copies at most len bytes,
+*  so a program built against a shorter record still gets the fields it
+*  knows. Every record is at most TOS_KINFO_MAX bytes.
+*
+*  The lists are what the kernel shell used to print itself ("ps", "df",
+*  "lspci", "ifconfig" ...); since v0.9 those are programs and this is how
+*  they ask. A list read across several calls is not a snapshot: a task
+*  may end between two of them, and the walk then simply sees one less.
+*  =========================================================================== */
+
+#define TOS_KINFO_MAX        256
+
+#define TOS_KI_TASK           1    /* tos_ki_task, one per task              */
+#define TOS_KI_MEM            2    /* tos_ki_mem                             */
+#define TOS_KI_BLOCK          3    /* tos_ki_block, one per block device     */
+#define TOS_KI_PCI            4    /* tos_ki_pci, one per PCI function       */
+#define TOS_KI_USB_HC         5    /* tos_ki_usb_hc, one per controller      */
+#define TOS_KI_USB_DEV        6    /* tos_ki_usb_dev, one per device         */
+#define TOS_KI_NETIF          7    /* tos_ki_netif, one per interface        */
+#define TOS_KI_NETSTAT        8    /* tos_ki_netstat                         */
+#define TOS_KI_ARP            9    /* tos_ki_arp, one per cache entry        */
+#define TOS_KI_TCP           10    /* tos_ki_tcp, one per connection         */
+#define TOS_KI_DNS           11    /* tos_ki_dns, one per cached name        */
+#define TOS_KI_DHCP          12    /* tos_ki_dhcp                            */
+#define TOS_KI_MOUSE         13    /* tos_ki_mouse                           */
+#define TOS_KI_FB            14    /* tos_ki_fb                              */
+#define TOS_KI_SYSTEM        15    /* tos_ki_system                          */
+
+/* Task states, as tasks.c keeps them. */
+#define TOS_KI_TASK_READY     1
+#define TOS_KI_TASK_RUNNING   2
+#define TOS_KI_TASK_BLOCKED   3
+#define TOS_KI_TASK_SUSPENDED 4
+#define TOS_KI_TASK_ZOMBIE    5
+
+#define TOS_KI_TASK_USER     0x01  /* runs in ring 3 with a space of its own */
+
+typedef struct
+{
+	int32_t  pid;
+	int32_t  ppid;         /* 0 for a task the kernel started             */
+	uint32_t state;        /* TOS_KI_TASK_*                               */
+	uint32_t priority;
+	uint32_t flags;        /* TOS_KI_TASK_USER                            */
+	uint32_t cpu_ms;       /* time on the CPU since it started            */
+	uint32_t mem_kib;      /* frames its address space holds              */
+	uint32_t reserved;
+	char     name[32];
+} tos_ki_task;             /* 64 bytes */
+
+typedef struct
+{
+	uint32_t total_kib;    /* what the pmm manages                        */
+	uint32_t free_kib;
+	uint32_t kernel_kib;   /* the kernel image, .bss included             */
+	uint32_t heap_total;   /* the kernel heap, in bytes                   */
+	uint32_t heap_used;
+	uint32_t ramdisk_kib;  /* the boot RAM disk as loaded, 0 if released  */
+	uint32_t overlay_kib;  /* frames its writes beyond the image took     */
+	uint32_t reserved;
+} tos_ki_mem;              /* 32 bytes */
+
+#define TOS_KI_BLK_MOUNTED   0x01  /* the volume on it is the mounted one    */
+#define TOS_KI_BLK_REMOVABLE 0x02
+#define TOS_KI_BLK_RAM       0x04  /* lost at reboot                         */
+#define TOS_KI_BLK_READONLY  0x08
+
+typedef struct
+{
+	uint32_t dev;          /* the block device number                     */
+	uint32_t sectors;      /* of 512 bytes                                */
+	uint32_t flags;        /* TOS_KI_BLK_*                                */
+	uint32_t reserved;
+	char     name[8];      /* "hd0", "usb0", "ram0"                       */
+	char     model[48];    /* what the device calls itself                */
+} tos_ki_block;            /* 72 bytes */
+
+typedef struct
+{
+	uint8_t  bus;
+	uint8_t  dev;
+	uint8_t  func;
+	uint8_t  irq;          /* the interrupt line, 0xFF if none            */
+	uint16_t vendor;
+	uint16_t device;
+	uint8_t  class_code;
+	uint8_t  subclass;
+	uint8_t  prog_if;
+	uint8_t  revision;
+	uint32_t bar[6];
+	uint32_t reserved;
+} tos_ki_pci;              /* 40 bytes */
+
+#define TOS_KI_USB_UHCI      1
+#define TOS_KI_USB_OHCI      2
+#define TOS_KI_USB_EHCI      3
+#define TOS_KI_USB_XHCI      4
+
+typedef struct
+{
+	uint32_t type;         /* TOS_KI_USB_*                                */
+	uint32_t driven;       /* 1 if the kernel drives it                   */
+	uint32_t ports;
+	uint32_t base;         /* the I/O port or the MMIO address            */
+	uint8_t  bus;          /* where it sits on PCI                        */
+	uint8_t  dev;
+	uint8_t  func;
+	uint8_t  reserved;
+} tos_ki_usb_hc;           /* 20 bytes */
+
+typedef struct
+{
+	uint32_t hc;           /* index into the TOS_KI_USB_HC list            */
+	uint32_t port;
+	uint32_t address;
+	uint16_t vendor;
+	uint16_t product;
+	uint8_t  class_code;   /* of the interface that is driven             */
+	uint8_t  subclass;
+	uint8_t  protocol;
+	uint8_t  speed;        /* 0 full, 1 low, 2 high, 3 super              */
+	char     driver[16];   /* "hid-kbd", "hid-mouse", "msc", "" if none   */
+	char     name[32];     /* the product string, if it has one           */
+} tos_ki_usb_dev;          /* 64 bytes */
+
+#define TOS_KI_NET_DHCP      1
+#define TOS_KI_NET_STATIC    2
+#define TOS_KI_NET_OFF       3
+
+typedef struct
+{
+	char     name[8];      /* "eth0"                                      */
+	char     card[16];     /* the driver, "rtl8139"                       */
+	uint8_t  mac[6];
+	uint16_t flags;        /* TOS_NET_*, as in tos_sysinfo                */
+	uint32_t ip;           /* host byte order, 0 if none                  */
+	uint32_t mask;
+	uint32_t gateway;
+	uint32_t dns;
+	uint32_t config;       /* TOS_KI_NET_*                                */
+	uint32_t mtu;
+	uint32_t rx_packets;
+	uint32_t tx_packets;
+	uint32_t rx_bytes;
+	uint32_t tx_bytes;
+	uint32_t rx_dropped;
+	uint32_t reserved;
+} tos_ki_netif;            /* 80 bytes */
+
+typedef struct
+{
+	uint32_t ip_in;
+	uint32_t ip_out;
+	uint32_t ip_dropped;
+	uint32_t icmp_in;
+	uint32_t icmp_out;
+	uint32_t udp_in;
+	uint32_t udp_out;
+	uint32_t tcp_in;
+	uint32_t tcp_out;
+	uint32_t tcp_resets;
+	uint32_t arp_in;
+	uint32_t arp_out;
+	uint32_t reserved[4];
+} tos_ki_netstat;          /* 64 bytes */
+
+typedef struct
+{
+	uint32_t ip;           /* host byte order                             */
+	uint8_t  mac[6];
+	uint16_t flags;        /* 1 = complete, 0 = still being asked for     */
+	uint32_t age_ms;
+} tos_ki_arp;              /* 16 bytes */
+
+typedef struct
+{
+	uint32_t local_ip;     /* host byte order                             */
+	uint32_t remote_ip;
+	uint16_t local_port;
+	uint16_t remote_port;
+	uint32_t state;        /* the RFC 793 state, 1 CLOSED .. 11 TIME_WAIT */
+	int32_t  pid;          /* the owner, 0 for the kernel                 */
+	uint32_t rx_queued;    /* bytes received and not yet read             */
+	uint32_t tx_queued;    /* bytes written and not yet acknowledged      */
+	uint32_t reserved;
+} tos_ki_tcp;              /* 32 bytes */
+
+typedef struct
+{
+	uint32_t addr;         /* host byte order                             */
+	uint32_t ttl_s;        /* seconds it is still good for                */
+	char     name[64];
+} tos_ki_dns;              /* 72 bytes */
+
+#define TOS_KI_DHCP_OFF      0     /* not asked, or not configured by DHCP   */
+#define TOS_KI_DHCP_ASKING   1
+#define TOS_KI_DHCP_BOUND    2
+#define TOS_KI_DHCP_FAILED   3
+
+typedef struct
+{
+	uint32_t state;        /* TOS_KI_DHCP_*                               */
+	uint32_t server;       /* host byte order                             */
+	uint32_t ip;
+	uint32_t lease_s;
+	uint32_t remaining_s;
+	uint32_t reserved[3];
+} tos_ki_dhcp;             /* 32 bytes */
+
+#define TOS_KI_MOUSE_PS2     0x01
+#define TOS_KI_MOUSE_USB     0x02
+
+typedef struct
+{
+	int32_t  x;
+	int32_t  y;
+	uint32_t buttons;      /* bit 0 left, 1 right, 2 middle               */
+	uint32_t sources;      /* TOS_KI_MOUSE_* that have reported           */
+	uint32_t events;       /* since boot                                  */
+	uint32_t wheel;        /* 1 if a wheel was found                      */
+	uint32_t reserved[2];
+} tos_ki_mouse;            /* 32 bytes */
+
+typedef struct
+{
+	uint32_t w;            /* 0 when the machine runs in text mode        */
+	uint32_t h;
+	uint32_t pitch;
+	uint32_t bpp;
+	uint32_t phys;
+	int32_t  owner;        /* the pid that has it mapped, 0 if none       */
+	uint32_t reserved[2];
+} tos_ki_fb;               /* 32 bytes */
+
+typedef struct
+{
+	char     hostname[32];
+	char     timezone[64]; /* a POSIX TZ string                           */
+	char     keyboard[8];  /* "de", "us"                                  */
+	char     language[8];  /* "en", "de"                                  */
+	char     version[16];
+	char     build[16];
+	char     config[32];   /* the file the settings came from, "" if none */
+	uint32_t reserved[4];
+} tos_ki_system;           /* 192 bytes */
+
+/* ===========================================================================
+*  Changing what the kernel does -- kctl()
+*
+*  kctl(op, arg, len): arg points at len bytes whose meaning op decides --
+*  a string for the names (not necessarily terminated within len), a
+*  tos_kc_net for NET_SET, nothing for the rest. Settings changed here hold
+*  until the next boot; writing them into /ETC/SYSTEM.CFG is the job of the
+*  program that asks (sysconf -w).
+*  =========================================================================== */
+
+#define TOS_KC_REBOOT         1    /* no argument; does not return           */
+#define TOS_KC_DHCP           2    /* ask for a lease again, in the background */
+#define TOS_KC_DNS_FLUSH      3    /* forget every cached name               */
+#define TOS_KC_NET_SET        4    /* tos_kc_net                             */
+#define TOS_KC_HOSTNAME      16    /* the name                               */
+#define TOS_KC_TIMEZONE      17    /* a POSIX TZ string                      */
+#define TOS_KC_KEYMAP        18    /* "de", "us"                             */
+#define TOS_KC_LANGUAGE      19    /* "en", "de"                             */
+#define TOS_KC_CONFIG_RELOAD 20    /* read /ETC/SYSTEM.CFG again             */
+
+typedef struct
+{
+	uint32_t config;       /* TOS_KI_NET_*                                */
+	uint32_t ip;           /* host byte order; STATIC only                */
+	uint32_t mask;
+	uint32_t gateway;
+	uint32_t dns;          /* 0 keeps the one there is                    */
+	uint32_t reserved[3];
+} tos_kc_net;              /* 32 bytes */
+
+/* ===========================================================================
+*  One ping -- icmp_echo()
+*
+*  Sends an echo request to addr and waits up to timeout_ms for the answer.
+*  0 with rtt_us, ttl and from filled in; -TOS_ETIMEDOUT when none came,
+*  -TOS_EHOSTUNREACH when the address could not be resolved on the link,
+*  -TOS_EINTR when the caller was interrupted while waiting.
+*  =========================================================================== */
+
+typedef struct
+{
+	uint32_t addr;         /* host byte order                             */
+	uint16_t id;
+	uint16_t seq;
+	uint32_t timeout_ms;   /* at most 10000                               */
+	uint32_t size;         /* payload bytes, at most 1024                 */
+	uint32_t rtt_us;       /* out                                         */
+	uint32_t ttl;          /* out                                         */
+	uint32_t from;         /* out: who answered                           */
+	uint32_t reserved;
+} tos_icmp_echo;           /* 32 bytes */
 
 #endif /* TOMATOS_ABI_H */

@@ -2102,6 +2102,11 @@ static syscall_fn syscall_table[SYSCALL_MAX] =
 	[TOS_SYS_SYSINFO]       = carry_sysinfo,
 	[TOS_SYS_FSINFO]        = carry_fsinfo,
 
+	/* what the kernel knows, and changing it: syskinfo.c */
+	[TOS_SYS_KINFO]         = sys_kinfo,
+	[TOS_SYS_KCTL]          = sys_kctl,
+	[TOS_SYS_ICMP_ECHO]     = sys_icmp_echo,
+
 	/* sockets: syssock.c */
 	[TOS_SYS_SOCKET]        = sys_socket,
 	[TOS_SYS_CONNECT]       = sys_sock_connect,

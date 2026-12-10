@@ -262,6 +262,21 @@ static __inline__ int tos_sysinfo_get(tos_sysinfo *out, uint32_t size)
 static __inline__ int tos_fsinfo_get(tos_fsinfo *out)
 { return tos_syscall1(TOS_SYS_FSINFO, TOS_P(out)); }
 
+/* Record index of the list kind (TOS_KI_*) into buf; its size, or
+*  -TOS_ENOENT past the end of the list. -TOS_ENOSYS on a kernel that does
+*  not know the kind yet. */
+static __inline__ int tos_kinfo(uint32_t kind, uint32_t index, void *buf,
+                                uint32_t len)
+{ return tos_syscall4(TOS_SYS_KINFO, (int)kind, (int)index, TOS_P(buf), (int)len); }
+
+/* A TOS_KC_* change; arg is len bytes, or 0 and 0. */
+static __inline__ int tos_kctl(uint32_t op, const void *arg, uint32_t len)
+{ return tos_syscall3(TOS_SYS_KCTL, (int)op, TOS_P(arg), (int)len); }
+
+/* One ping; see tos_icmp_echo in abi.h. */
+static __inline__ int tos_icmp_echo_once(tos_icmp_echo *echo)
+{ return tos_syscall1(TOS_SYS_ICMP_ECHO, TOS_P(echo)); }
+
 static __inline__ int tos_fb_map(tos_fbinfo *out)
 { return tos_syscall1(TOS_SYS_FB_MAP, TOS_P(out)); }
 
