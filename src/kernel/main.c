@@ -130,11 +130,13 @@ extern char usertext_end[];
 *  those pages hold ring 3 code and nothing else. The kernel's own text keeps
 *  its supervisor-only mapping.
 *
-*  Chosen 8 MiB below the top of the address space: far above the direct
-*  mapping of RAM (which would have to reach a gigabyte to get here), far
-*  below nothing, and clear of everything the kernel maps. user_text_map()
-*  verifies the range really is free before it uses it. */
-#define USER_TEXT_VIRT   0xFF800000u
+*  The last 64 KiB of the address space, which vmm.c keeps out of its device
+*  window for exactly this (MMIO_RESERVED_TOP). It was 0xFF800000 once,
+*  inside that window, and "clear of everything the kernel maps" stayed true
+*  until a full HD framebuffer and the network card's registers grew across
+*  it. user_text_map() still verifies the range really is free before it
+*  uses it. */
+#define USER_TEXT_VIRT   MMIO_RESERVED_TOP
 
 /* Upper bound on the size of .usertext, in pages. Two small routines live
 *  there today; the limit exists so a section that unexpectedly grows is
