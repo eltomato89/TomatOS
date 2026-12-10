@@ -252,7 +252,9 @@ TERMINAL_COMMANDS = [
 # involved. A test that needed example.com would fail whenever a runner's
 # network did, and say nothing about TomatOS when it did.
 #
-# What each step proves:
+# What each step proves -- dhcp and fputest are typed from here, the fetch
+# steps from tools/smoke_steps/net.py, which takes the ports off the
+# servers:
 #
 #   dhcp          the lease asked for again by hand, on top of the one the
 #                 DHCP task took at boot: the shell's exchange and the
@@ -385,6 +387,7 @@ class TestServers(object):
         self.servers = []
         self.note = None
         self.tls_port = None
+        self.page_last = PAGE_LAST
 
         silent = _SilentServer()
         self._start(silent)
@@ -424,23 +427,13 @@ class TestServers(object):
         self.servers.append(server)
 
     def commands(self):
-        """The steps above, with the ports filled in."""
-        steps = [
+        """The steps that stay in this script. The fetch steps against
+        these servers are in tools/smoke_steps/net.py, which reads the
+        ports and PAGE_LAST off this object."""
+        return [
             ("dhcp", ["Bound in"]),
-            ("fetch http://10.0.2.2:%d/chunked" % self.http_port,
-             ["HTTP/1.1 200 OK", PAGE_LAST, "(chunked)"]),
+            ("fputest", ["fputest: OK (", "fputest: OK child"]),
         ]
-        if self.tls_port is not None:
-            steps += [
-                ("fetch -k https://10.0.2.2:%d/page" % self.tls_port,
-                 ["TLS 1.2", "HTTP/1.1 200 OK", PAGE_LAST]),
-                ("fetch https://10.0.2.2:%d/page" % self.tls_port,
-                 ["not signed by any authority"]),
-                ("fetch -k http://10.0.2.2:%d/redir" % self.http_port,
-                 ["302 -- following it to https://", PAGE_LAST, "1 redirect"]),
-            ]
-        steps.append(("fputest", ["fputest: OK (", "fputest: OK child"]))
-        return steps
 
     def close(self):
         for server in self.servers:

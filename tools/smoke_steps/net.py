@@ -1,7 +1,14 @@
-"""Smoke steps for fetch beyond the page on the screen (v0.8).
+"""Smoke steps for fetch (v0.8).
 
-The four fetch steps in smoke-test.py check what fetch shows. These check
-the two things it does besides, both of which moved onto newlib's calls:
+The first four check what fetch shows: a chunked page over HTTP, a page
+over TLS without checking the certificate (-k), the same page with the
+check -- which has to fail, since the test's certificate is signed by
+nobody the built-in roots know -- and a redirect from HTTP to HTTPS. They
+lived in smoke-test.py until v0.9 moved them here, next to the rest, so
+that the TLS changes of v0.9 touch this file only.
+
+The others check the two things fetch does besides, both of which moved
+onto newlib's calls:
 
   -o FILE      the body written to a file -- open() with O_EXCL, write(),
                close() -- under a long name in the root directory; then the
@@ -31,9 +38,24 @@ PAGE_BYTES = 3732
 
 
 def console(servers):
+    last = servers.page_last
+    steps = [
+        ("fetch http://10.0.2.2:%d/chunked" % servers.http_port,
+         ["HTTP/1.1 200 OK", last, "(chunked)"]),
+    ]
+    if servers.tls_port is not None:
+        steps += [
+            ("fetch -k https://10.0.2.2:%d/page" % servers.tls_port,
+             ["TLS 1.2", "HTTP/1.1 200 OK", last]),
+            ("fetch https://10.0.2.2:%d/page" % servers.tls_port,
+             ["not signed by any authority"]),
+            ("fetch -k http://10.0.2.2:%d/redir" % servers.http_port,
+             ["302 -- following it to https://", last, "1 redirect"]),
+        ]
+
     command = "fetch -o /%s http://10.0.2.2:%d/page" % (SAVED_NAME,
                                                         servers.http_port)
-    return [
+    return steps + [
         (command, ["HTTP/1.1 200 OK",
                    "%d bytes saved to /%s" % (PAGE_BYTES, SAVED_NAME)]),
         (command, ["/%s is already there (%d bytes)" % (SAVED_NAME,
