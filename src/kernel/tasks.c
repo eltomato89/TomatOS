@@ -931,6 +931,39 @@ static void reap_pending_space(void)
 *  stack, and those go when the slot is recycled, as before. */
 #define REAPER_BACKSTOP_MS	1000
 
+/* How many walks over some task's space are under way (kinfo's memory
+*  column, taskmgr_task_space_frames() below). The walk runs with
+*  interrupts on, so it can be preempted -- and the space it reads must
+*  not be given back meanwhile. While any walk is under way the reaper
+*  leaves every space alone and takes it on its next pass; the backstop
+*  makes sure there is one. One counter rather than one per slot: walks
+*  are short and rare, and a pass skipped costs nothing but a second. */
+static volatile int space_walkers;
+
+uint32_t taskmgr_task_space_frames(int pid, uint32_t below_phys)
+{
+	addrspace_t space;
+	unsigned long flags;
+	uint32_t frames = 0;
+
+	if(pid < 0 || pid > MAX_TASKS-1) return 0;
+
+	__asm__ __volatile__ ("pushfl; popl %0; cli" : "=r" (flags) : : "memory");
+	space = task_space[pid];
+	if(space != 0)
+		space_walkers++;
+	__asm__ __volatile__ ("pushl %0; popfl" : : "r" (flags) : "memory", "cc");
+
+	if(space == 0)
+		return 0;
+	frames = vmm_space_frames(space, below_phys);
+
+	__asm__ __volatile__ ("pushfl; popl %0; cli" : "=r" (flags) : : "memory");
+	space_walkers--;
+	__asm__ __volatile__ ("pushl %0; popfl" : : "r" (flags) : "memory", "cc");
+	return frames;
+}
+
 static void reap_dead_spaces(void)
 {
 	addrspace_t space;
@@ -944,7 +977,8 @@ static void reap_dead_spaces(void)
 
 		__asm__ __volatile__ ("pushfl; popl %0; cli" : "=r" (flags) : : "memory");
 		state = tasks[slot].state;
-		if((state == TASK_STATE_EXITED || state == TASK_STATE_ABORTED) &&
+		if(space_walkers == 0 &&
+		   (state == TASK_STATE_EXITED || state == TASK_STATE_ABORTED) &&
 		   task_space[slot] != 0 && slot != current_task &&
 		   task_space[slot] != vmm_current_space())
 		{

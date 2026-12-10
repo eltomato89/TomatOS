@@ -140,7 +140,6 @@ static void ki_text(char *dst, int size, const char *src)
 *  list comes out by pid. */
 static int ki_task(uint32_t index, tos_ki_task *t)
 {
-	addrspace_t space;
 	proc *p;
 	uint32_t n;
 	int slot;
@@ -176,9 +175,7 @@ static int ki_task(uint32_t index, tos_ki_task *t)
 	*  RAM and is not memory it holds. A kernel task has no space and
 	*  lives on the kernel heap, which kinfo(MEM) reports as a whole. */
 	if (taskmgr_task_is_user(slot)) t->flags |= TOS_KI_TASK_USER;
-	space = taskmgr_task_space(slot);
-	if (space != 0)
-		t->mem_kib = vmm_space_frames(space, DIRECT_MAP_LIMIT) * 4;
+	t->mem_kib = taskmgr_task_space_frames(slot, DIRECT_MAP_LIMIT) * 4;
 	ki_text(t->name, (int)sizeof(t->name), taskmgr_task_name(slot));
 	return (int)sizeof(*t);
 }

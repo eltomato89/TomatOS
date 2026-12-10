@@ -122,22 +122,37 @@ void rd_init(multiboot_info *mbi)
 	    mbi->mods_addr > DIRECT_MAP_LIMIT)
 		return;
 
+	/* pmm_init() locked every module. The one that is the RAM disk stays
+	*  locked until rd_release(); any other -- a module from a GRUB entry
+	*  written for an older kernel, a second -initrd file -- is nothing
+	*  the kernel reads any more, and is given straight back. */
 	mods = (multiboot_module *)P2V(mbi->mods_addr);
+	rd_bytes = 0;
 	for (i = 0; i < mbi->mods_count; i++)
 	{
-		if (!rd_is_named(mods[i].cmdline)) continue;
 		if (mods[i].mod_end <= mods[i].mod_start) continue;
-		if (mods[i].mod_end > DIRECT_MAP_LIMIT) continue;
-
-		rd_phys  = mods[i].mod_start;
-		rd_bytes = mods[i].mod_end - mods[i].mod_start;
-		break;
+		if (mods[i].mod_end > DIRECT_MAP_LIMIT)
+		{
+			if (rd_is_named(mods[i].cmdline))
+				printf("Boot RAM disk: ignored, the loader put it above %i MiB, "
+				       "outside the kernel's reach\n",
+				       (int)((DIRECT_MAP_LIMIT >> 20) + 1));
+			continue;
+		}
+		if (rd_bytes == 0 && rd_is_named(mods[i].cmdline))
+		{
+			rd_phys  = mods[i].mod_start;
+			rd_bytes = mods[i].mod_end - mods[i].mod_start;
+			continue;
+		}
+		pmm_release(mods[i].mod_start, mods[i].mod_end - mods[i].mod_start);
 	}
-	if (i == mbi->mods_count) return;
+	if (rd_bytes == 0) return;
 
 	if (rd_bytes < RD_SECTOR)
 	{
 		printf("Boot RAM disk: %i bytes, too short to hold a volume\n", (int)rd_bytes);
+		pmm_release(rd_phys, rd_bytes);
 		return;
 	}
 
@@ -153,6 +168,7 @@ void rd_init(multiboot_info *mbi)
 	    rd_rsvd == 0 || rd_total <= rd_rsvd)
 	{
 		printf("Boot RAM disk: ignored, its sector 0 is not a FAT boot sector\n");
+		pmm_release(rd_phys, rd_bytes);
 		return;
 	}
 

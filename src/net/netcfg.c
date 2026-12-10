@@ -384,8 +384,9 @@ int netcfg_set(uint32_t config, uint32_t ip, uint32_t mask, uint32_t gateway,
 	{
 	case TOS_KI_NET_STATIC:
 		if (ip == 0 || !netcfg_mask_ok(mask)) return -TOS_EINVAL;
-		netcfg_apply(ip, mask, gateway, 0);
-		if (dns != 0) dns_set_server(dns);
+		/* dns 0 keeps the server in use, as the ABI says -- the hand-set
+		*  one, or the lease's, which would otherwise go with the lease. */
+		netcfg_apply(ip, mask, gateway, dns != 0 ? dns : dns_server());
 		break;
 
 	case TOS_KI_NET_OFF:
@@ -450,6 +451,16 @@ void netcfg_boot(void)
 	{
 	case CONFIG_NET_STATIC:
 		config_net_static(&ip, &mask, &gateway, &dns);
+		/* A missing netmask line leaves 0, which would put every
+		*  address on the link and never use the gateway; 255.0.255.0
+		*  answers "on my subnet" with nonsense. Either way the file is
+		*  not followed, and DHCP is asked as for no network line. */
+		if (mask == 0 || !netcfg_mask_ok(mask))
+		{
+			printf("Network: /ETC/SYSTEM.CFG has no usable netmask -- asking DHCP instead\n");
+			netcfg_cfg = TOS_KI_NET_DHCP;
+			break;
+		}
 		netcfg_apply(ip, mask, gateway, dns);
 		printf("Network: static, as /ETC/SYSTEM.CFG says\n");
 		break;

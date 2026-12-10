@@ -270,6 +270,12 @@ extern int taskmgr_add_user_task(void *tfunct, const char *name, int prio);
 *  into it, but never destroy it. */
 extern addrspace_t taskmgr_task_space(int pid);
 
+/* The frames a task's space maps below below_phys, counted safely against
+*  the reaper: the space is not given back while the count runs. 0 for a
+*  task without a space. What kinfo's memory column uses -- never walk
+*  taskmgr_task_space()'s result from another task directly. */
+extern uint32_t taskmgr_task_space_frames(int pid, uint32_t below_phys);
+
 /* Sets the entry point of a task that has not started yet, i.e. writes eip in
 *  its saved context. Returns 0 on success, a negative value if the pid is
 *  invalid, the task has no saved context, it is not suspended (so it may

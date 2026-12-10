@@ -240,6 +240,25 @@ static void region_note(uint32_t base, uint32_t len)
 *  mbi->mmap_addr is a PHYSICAL address from the bootloader; walking the
 *  entries means reading them, so the cursor runs through P2V(). The
 *  addresses inside the entries stay physical - they describe frames. */
+/* pmm_release() hands back only what the memory map calls RAM. The map
+*  stays readable for good -- pmm_init() locks it -- so it is kept, and
+*  pass 2 of the walk frees the part of each available entry that lies
+*  inside [rel_lo, rel_hi). Without a map (PMM_SRC_MEM or a guess) there is
+*  nothing finer to go by than the range itself. */
+static multiboot_info *pmm_map_mbi;
+static uint32_t rel_lo, rel_hi;
+
+static void release_clipped(uint32_t addr, uint32_t len)
+{
+	uint32_t lo = addr;
+	uint32_t hi = addr + len;
+
+	if (hi < lo) hi = 0xFFFFFFFFUL;          /* an entry up to 4 GiB */
+	if (lo < rel_lo) lo = rel_lo;
+	if (hi > rel_hi) hi = rel_hi;
+	if (hi > lo) region_mark_free(lo, hi - lo);
+}
+
 static void pmm_walk_mmap(multiboot_info *mbi, int pass)
 {
 	multiboot_mmap_entry *ent;
@@ -275,8 +294,9 @@ static void pmm_walk_mmap(multiboot_info *mbi, int pass)
 		if (ent->type == MULTIBOOT_MEMORY_AVAILABLE &&
 		    ent->addr_high == 0 && ent->len_high == 0)
 		{
-			if (pass == 0) region_note(ent->addr_low, ent->len_low);
-			else           region_mark_free(ent->addr_low, ent->len_low);
+			if (pass == 0)      region_note(ent->addr_low, ent->len_low);
+			else if (pass == 1) region_mark_free(ent->addr_low, ent->len_low);
+			else                release_clipped(ent->addr_low, ent->len_low);
 		}
 
 		/* The classic pitfall: do NOT advance by sizeof(). */
@@ -405,6 +425,7 @@ void pmm_init(multiboot_info *mbi)
 	pmm_used = pmm_frames;
 
 	/* Then release the regions that are actually available. */
+	pmm_map_mbi = (src == PMM_SRC_MMAP) ? mbi : 0;
 	if (src == PMM_SRC_MMAP)     pmm_walk_mmap(mbi, 1);
 	else if (src == PMM_SRC_MEM) pmm_walk_meminfo(mbi, 1);
 	else                         region_mark_free(PMM_LOW_LIMIT, 0x00F00000UL);
@@ -659,7 +680,16 @@ void pmm_release(uint32_t phys, uint32_t len)
 	if (pmm_frames == 0 || len == 0) return;
 
 	flags = pmm_lock();
-	region_mark_free(phys, len);
+	if (pmm_map_mbi != 0)
+	{
+		/* Only the frames the map called available: the copy may have
+		*  been put over a hole the firmware reserves. */
+		rel_lo = phys;
+		rel_hi = (phys + len < phys) ? 0xFFFFFFFFUL : phys + len;
+		pmm_walk_mmap(pmm_map_mbi, 2);
+	}
+	else
+		region_mark_free(phys, len);
 	if (((phys >> 12) >> 5) < pmm_hint) pmm_hint = (phys >> 12) >> 5;
 	pmm_unlock(flags);
 }

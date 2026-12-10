@@ -284,3 +284,25 @@ _Static_assert(offsetof(struct sockaddr, sa_family) == offsetof(tos_sockaddr_in,
 _Static_assert(sizeof(((struct dirent *)0)->d_name) >= TOS_NAME_MAX + 1, "d_name");
 _Static_assert(PATH_MAX >= TOS_PATH_MAX, "PATH_MAX");
 _Static_assert(sizeof(time_t) == sizeof(((tos_timespec *)0)->sec), "time_t");
+
+/* The kinfo and kctl records are fixed in size: a program built against
+*  one kernel reads another's, and the sizes in abi.h's comments are what
+*  a reader of that file sizes things by. Checked here so that a field
+*  added without a word fails the build instead of the comment. */
+_Static_assert(sizeof(tos_ki_task) == 64, "tos_ki_task");
+_Static_assert(sizeof(tos_ki_mem) == 32, "tos_ki_mem");
+_Static_assert(sizeof(tos_ki_block) == 72, "tos_ki_block");
+_Static_assert(sizeof(tos_ki_pci) == 40, "tos_ki_pci");
+_Static_assert(sizeof(tos_ki_usb_hc) == 20, "tos_ki_usb_hc");
+_Static_assert(sizeof(tos_ki_usb_dev) == 68, "tos_ki_usb_dev");
+_Static_assert(sizeof(tos_ki_netif) == 80, "tos_ki_netif");
+_Static_assert(sizeof(tos_ki_netstat) == 64, "tos_ki_netstat");
+_Static_assert(sizeof(tos_ki_arp) == 16, "tos_ki_arp");
+_Static_assert(sizeof(tos_ki_tcp) == 32, "tos_ki_tcp");
+_Static_assert(sizeof(tos_ki_dns) == 72, "tos_ki_dns");
+_Static_assert(sizeof(tos_ki_dhcp) == 32, "tos_ki_dhcp");
+_Static_assert(sizeof(tos_ki_mouse) == 32, "tos_ki_mouse");
+_Static_assert(sizeof(tos_ki_fb) == 32, "tos_ki_fb");
+_Static_assert(sizeof(tos_ki_system) == 192, "tos_ki_system");
+_Static_assert(sizeof(tos_kc_net) == 32, "tos_kc_net");
+_Static_assert(sizeof(tos_icmp_echo) == 32, "tos_icmp_echo");

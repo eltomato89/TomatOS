@@ -835,7 +835,7 @@ typedef struct
 	uint8_t  speed;        /* 0 full, 1 low, 2 high, 3 super              */
 	char     driver[16];   /* "hid-kbd", "hid-mouse", "msc", "" if none   */
 	char     name[32];     /* the product string, if it has one           */
-} tos_ki_usb_dev;          /* 64 bytes */
+} tos_ki_usb_dev;          /* 68 bytes */
 
 #define TOS_KI_NET_DHCP      1
 #define TOS_KI_NET_STATIC    2

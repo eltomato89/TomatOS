@@ -357,13 +357,20 @@ const char *tz_spec(void)
 	return tz_text;
 }
 
-/* The built-in default until somebody sets one: the zone is right from the
-*  first clock read of the boot, before config_load() ran. */
-static const tz_rule *tz_rule_now(void)
+/* The rule in force, copied: the built-in default until somebody sets one,
+*  so the zone is right from the first clock read of the boot, before
+*  config_load() ran. A copy taken with interrupts off, because tz_set()
+*  replaces the rule whole and a reader preempted halfway through the
+*  global would mix the old zone's summer time with the new one's offset. */
+static void tz_rule_now(tz_rule *out)
 {
+	unsigned long flags;
+
 	if(!tz_ready)
 		tz_set(TZ_DEFAULT);
-	return &tz_now;
+	flags = tz_irq_save();
+	*out = tz_now;
+	tz_irq_restore(flags);
 }
 
 /* --- Applying -------------------------------------------------------------- */
@@ -407,10 +414,13 @@ static int64_t tz_when_local(const tz_when *w, long y)
 
 long tz_offset(int64_t utc, int *is_dst)
 {
-	const tz_rule *r = tz_rule_now();
+	tz_rule rule;
+	const tz_rule *r = &rule;
 	int64_t start, end;
 	unsigned int y, m, d;
 	int dst;
+
+	tz_rule_now(&rule);
 
 	if(is_dst != 0) *is_dst = 0;
 	if(!r->has_dst) return r->std_east;
@@ -437,9 +447,12 @@ long tz_offset(int64_t utc, int *is_dst)
 
 int64_t tz_local_to_utc(int64_t local)
 {
-	const tz_rule *r = tz_rule_now();
+	tz_rule rule;
+	const tz_rule *r = &rule;
 	int64_t as_std, as_dst;
 	int dst;
+
+	tz_rule_now(&rule);
 
 	as_std = local - r->std_east;
 	if(!r->has_dst) return as_std;
