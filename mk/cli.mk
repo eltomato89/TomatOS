@@ -13,3 +13,4 @@
 # explains it where the code is).
 USER_FLAVOR_hello   := newlib
 USER_FLAVOR_ls      := newlib
+USER_FLAVOR_cat     := newlib
