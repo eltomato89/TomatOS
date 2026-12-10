@@ -64,7 +64,20 @@ SECTIONS
 {
     . = 0x00400000;
 
+    /* The input sections of one kind are listed in the order GNU ld's own
+    *  default script lists them, and that order is the only reason there
+    *  is more than one line here. Code GCC knows to be cold, startup-only
+    *  or hot goes into groups of its own, and .text.sorted.* -- sections a
+    *  compiler or a profile asked to have placed in a fixed order -- is
+    *  SORTed by name as they ask. The legacy programs are compiled without
+    *  -ffunction-sections and have none of these, so for them all of this
+    *  collapses into the single *(.text) it was before. */
     .text : {
+        *(.text.unlikely .text.*_unlikely .text.unlikely.*)
+        *(.text.exit .text.exit.*)
+        *(.text.startup .text.startup.*)
+        *(.text.hot .text.hot.*)
+        *(SORT(.text.sorted.*))
         *(.text .text.*)
     } :load
 
@@ -72,14 +85,80 @@ SECTIONS
         *(.rodata .rodata.*)
     } :load
 
+    /* The constructor and destructor tables. newlib's __libc_init_array(),
+    *  called by crt0 before main(), walks the first two from __*_start to
+    *  __*_end and calls every pointer in them; __libc_fini_array() walks
+    *  the third backwards at exit(). C code puts functions here with
+    *  __attribute__((constructor)), and C++ static constructors live here
+    *  too. KEEP, because nothing REFERS to an entry -- the table is read
+    *  by address -- so --gc-sections would otherwise throw every one of
+    *  them away as unused and the program would start without them, with
+    *  nothing to say so. The numbered .init_array.NNNNN sections carry a
+    *  priority and go first, in priority order.
+    *
+    *  PROVIDE_HIDDEN, because newlib declares these symbols weak and a
+    *  legacy program, which has no crt0 and no newlib, does not refer to
+    *  them at all; they are defined only for whoever asks. */
+    .preinit_array : {
+        PROVIDE_HIDDEN(__preinit_array_start = .);
+        KEEP(*(.preinit_array))
+        PROVIDE_HIDDEN(__preinit_array_end = .);
+    } :load
+
+    .init_array : {
+        PROVIDE_HIDDEN(__init_array_start = .);
+        KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*)))
+        KEEP(*(.init_array))
+        PROVIDE_HIDDEN(__init_array_end = .);
+    } :load
+
+    .fini_array : {
+        PROVIDE_HIDDEN(__fini_array_start = .);
+        KEEP(*(SORT_BY_INIT_PRIORITY(.fini_array.*)))
+        KEEP(*(.fini_array))
+        PROVIDE_HIDDEN(__fini_array_end = .);
+    } :load
+
     .data : {
         *(.data .data.*)
     } :load
 
+    /* Thread-local storage is collected only so that it can be refused.
+    *  A __thread variable is addressed through %gs, the thread pointer,
+    *  and a TomatOS program has no %gs segment and no TLS block for the
+    *  loader to copy a template into -- the first access would fault, or
+    *  worse, read somebody else's memory through a stale selector. newlib
+    *  is built single threaded (tools/build-newlib.sh) and has none, so the
+    *  only way here is a program's own __thread, and that should be an
+    *  error at link time rather than a mystery at run time. */
+    .tdata : {
+        *(.tdata .tdata.*)
+    } :load
+
+    .tbss : {
+        *(.tbss .tbss.*)
+    } :load
+
+    ASSERT(SIZEOF(.tdata) == 0 && SIZEOF(.tbss) == 0,
+           "user.ld: thread-local (__thread) data is not supported -- there is no %gs for a program")
+
+    /* COMMON is what an uninitialised global in a file compiled with
+    *  -fcommon becomes (GCC 10 and later default to -fno-common, older
+    *  code and some libraries still produce it); it is .bss by another
+    *  name and belongs with it. */
     .bss : {
         *(.bss .bss.*)
         *(COMMON)
     } :load
+
+    /* The end of the image, under the three names code has used for it.
+    *  newlib's malloc does not need them -- its _sbrk() asks the kernel
+    *  where the break is -- but ported code that does "extern char end[]"
+    *  to find the heap expects one of them to exist. The kernel's break
+    *  starts on the first page above this address. */
+    _end = .;
+    PROVIDE(end = .);
+    PROVIDE(__end__ = .);
 
     /* Nothing here reads its own unwind tables or build notes, and a
     *  .note.* section would otherwise drag a segment along. */
