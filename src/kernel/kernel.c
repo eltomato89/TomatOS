@@ -11,6 +11,7 @@
 #include <string.h>
 #include <hardware.h>
 #include <cpu.h>
+#include <random.h>
 #include <mm.h>
 #include <syscall.h>
 #include <vmm.h>
@@ -1161,6 +1162,11 @@ int kernel(uint32_t magic, multiboot_info *mbi_phys)
 	*  managers because nothing here needs them, and before the first task
 	*  because the clean FPU state every task starts from is captured here. */
 	cpu_init();
+
+	/* The random generator's first seed: RDRAND where there is one, the
+	*  time stamp counter and the clock. Interrupt timing tops it up from
+	*  the first tick on (random.c). */
+	random_init();
 	/* Set up memory management. The size now comes from the bootloader's
 	*  memory map - no more destructive test writes across the address
 	*  space.

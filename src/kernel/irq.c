@@ -7,6 +7,7 @@
 */
 
 #include <system.h>
+#include <random.h>
 
 extern void irq0();
 extern void irq1();
@@ -94,6 +95,10 @@ struct regs* irq_handler(struct regs *r)
     {
         handler(r);
     }
+
+    /* Every hardware interrupt's arrival time is a little noise for the
+    *  random generator (random.c). A RDTSC and a few word operations. */
+    random_irq((uint32_t)(r->int_no - 32));
 
     /* If the IDT entry that was invoked was greater than 40
     *  (meaning IRQ8 - 15), then we need to send an EOI to

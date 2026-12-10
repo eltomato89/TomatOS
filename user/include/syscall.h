@@ -56,6 +56,8 @@
 #define SYS_INPUT   26       /* input(sys_input_event *out, timeout_ms)     */
 #define SYS_TIME    27       /* time(sys_datetime *out)                     */
 #define SYS_SYSINFO 28       /* sysinfo(sys_sysinfo *out, size) -> bytes    */
+#define SYS_GETRANDOM 29     /* getrandom(buf, len) -> bytes                */
+#define SYS_RANDOM_MAX 256   /* most bytes one getrandom call returns       */
 
 /* --- Error returns -- mirror of src/include/syscall.h ------------------- */
 #define SYS_ENOSYS   (-1)    /* no such call number                         */
@@ -524,6 +526,16 @@ static __inline__ int sys_time(sys_datetime *out)
 static __inline__ int sys_info(sys_sysinfo *out)
 {
 	return syscall2(SYS_SYSINFO, (int)out, (int)sizeof(*out));
+}
+
+/* --- Random numbers ------------------------------------------------------
+*
+*  Bytes nobody can predict, from the kernel's ChaCha20 generator -- for keys,
+*  nonces, anything a guess would break. At most SYS_RANDOM_MAX bytes per
+*  call; returns how many were written, or a negative SYS_E* code. */
+static __inline__ int sys_getrandom(void *buf, int len)
+{
+	return syscall2(SYS_GETRANDOM, (int)buf, len);
 }
 
 #endif
