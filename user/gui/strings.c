@@ -64,6 +64,7 @@ static const char *const str_en[STR_COUNT] =
 	/* STR_MI_HELP          */ "TomatOS Help",
 	/* STR_MI_KEYBOARD      */ "Keyboard Layout",
 	/* STR_MI_GERMAN        */ "German",
+	/* STR_MI_NEW_DEMO      */ "New Demo Window",
 
 	/* STR_NET              */ "Network",
 	/* STR_NET_CARD         */ "Card: %s",
@@ -188,6 +189,7 @@ static const char *const str_de[STR_COUNT] =
 	/* STR_MI_HELP          */ "TomatOS-Hilfe",
 	/* STR_MI_KEYBOARD      */ "Tastaturbelegung",
 	/* STR_MI_GERMAN        */ "Deutsch",
+	/* STR_MI_NEW_DEMO      */ "Neues Demo-Fenster",
 
 	/* STR_NET              */ "Netzwerk",
 	/* STR_NET_CARD         */ "Karte: %s",

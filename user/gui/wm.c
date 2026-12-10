@@ -10,6 +10,16 @@
 *  handful of statics in its own file instead of a structure per window
 *  that something would have to allocate.
 *
+*  AND ONE PER CLIENT SLOT. Since v0.8 other programs have windows too, and
+*  the same arrays hold them past the apps (APP_COUNT .. APP_MAX - 1, see
+*  ui.h). To everything in this file they are windows like any other --
+*  placed, raised, dragged, minimised the same way -- with three
+*  differences, each of them a question of who decides: what is inside is
+*  the program's picture, which clients.c copies in; what happens inside
+*  (presses, drags, keys) is handed to the program rather than to an app's
+*  functions; and the close button ASKS the program (wm_ask_close()), which
+*  closes its window itself or does not.
+*
 *  FOCUS is the frontmost visible window, unless the desktop was clicked
 *  last, which gives the menu bar to the desktop the way clicking the
 *  desktop on a Mac gives it to the Finder. Everything that depends on
@@ -34,8 +44,8 @@
 #define WIN_MARGIN     6         /* zoomed windows keep this much air      */
 #define CASCADE       26
 
-static gui_win win[APP_COUNT];
-static int     zord[APP_COUNT];  /* bottom to top                          */
+static gui_win win[APP_MAX];
+static int     zord[APP_MAX];    /* bottom to top                          */
 static int     nz;
 static int     desk_focus;
 
@@ -168,7 +178,7 @@ void wm_init(void)
 
 int wm_is_open(int a)
 {
-	return a >= 0 && a < APP_COUNT && win[a].open;
+	return a >= 0 && a < APP_MAX && win[a].open;
 }
 
 int wm_is_minimized(int a)
@@ -244,7 +254,12 @@ void wm_focus_desktop(void)
 *  screen they still land inside it. A window that would sit exactly where
 *  another one already is steps down and right, so that two are never
 *  mistaken for one. After that a window opens where it was closed, the
-*  way a Mac remembers it. */
+*  way a Mac remembers it.
+*
+*  A program's window has no home of its own: it opens a little above the
+*  middle, and the cascade below keeps a second one from hiding the first.
+*  Its slot forgets the place when the window closes -- the next program
+*  in that slot is somebody else. */
 static const short home[APP_COUNT][2] =
 {
 	{ 280, 260 },   /* APP_FILES    */
@@ -256,7 +271,10 @@ static const short home[APP_COUNT][2] =
 	{ 380, 420 },   /* APP_TERM     */
 };
 
-static int placed[APP_COUNT];
+#define CLIENT_HOME_X  500
+#define CLIENT_HOME_Y  380
+
+static int placed[APP_MAX];
 
 static void place(int a)
 {
@@ -264,6 +282,8 @@ static void place(int a)
 	gfx_rect area;
 	int w = d->body_w;
 	int h = d->body_h + d->bar_h;
+	int hx = IS_CLIENT(a) ? CLIENT_HOME_X : home[a][0];
+	int hy = IS_CLIENT(a) ? CLIENT_HOME_Y : home[a][1];
 	int moved = 1;
 	int tries;
 	int i;
@@ -284,8 +304,8 @@ static void place(int a)
 
 	win[a].r.w = w;
 	win[a].r.h = h;
-	win[a].r.x = area.x + (area.w - w) * home[a][0] / 1000;
-	win[a].r.y = area.y + (area.h - h) * home[a][1] / 1000;
+	win[a].r.x = area.x + (area.w - w) * hx / 1000;
+	win[a].r.y = area.y + (area.h - h) * hy / 1000;
 
 	for(tries = 0; moved && tries < 8; tries++)
 	{
@@ -337,7 +357,7 @@ void wm_open(int a)
 {
 	int before = wm_focused();
 
-	if(a < 0 || a >= APP_COUNT)
+	if(a < 0 || a >= APP_MAX)
 		return;
 
 	if(!win[a].open)
@@ -353,6 +373,7 @@ void wm_open(int a)
 	else if(win[a].minimized)
 	{
 		win[a].minimized = 0;
+		clients_shown(a, 1);
 	}
 
 	wm_raise(a);
@@ -367,6 +388,8 @@ void wm_close(int a)
 		return;
 	wm_damage(a);
 	win[a].open = 0;
+	if(IS_CLIENT(a))
+		placed[a] = 0;
 	z_remove(a);
 	if(drag_app == a)
 		drag_app = -1;
@@ -378,12 +401,25 @@ void wm_close(int a)
 	dock_damage();
 }
 
+/* The close button, Close Window and Quit: an app's window just closes, a
+*  program's is asked to (TOS_EV_CLOSE_REQ). The program may have unsaved
+*  work, or may simply not be listening -- in which case the window stays,
+*  and the place to end the program is the shell that started it. */
+void wm_ask_close(int a)
+{
+	if(IS_CLIENT(a))
+		clients_close_req(a);
+	else
+		wm_close(a);
+}
+
 void wm_minimize(int a)
 {
 	if(!wm_is_open(a) || win[a].minimized)
 		return;
 	wm_damage(a);
 	win[a].minimized = 1;
+	clients_shown(a, 0);
 	if(hover_app == a)
 		hover_app = -1;
 	wm_damage(wm_focused());
@@ -437,6 +473,7 @@ void wm_front_all(void)
 		if(win[zord[i]].minimized)
 		{
 			win[zord[i]].minimized = 0;
+			clients_shown(zord[i], 1);
 			wm_damage(zord[i]);
 		}
 	desk_focus = 0;
@@ -505,7 +542,9 @@ int wm_press(int x, int y, int clicks)
 
 	wm_body(a, &body);
 	body_app = a;
-	if(d->press)
+	if(IS_CLIENT(a))
+		clients_mouse(a, TOS_EV_MOUSE_DOWN, x - body.x, y - body.y, 1);
+	else if(d->press)
 		d->press(x - body.x, y - body.y, clicks);
 	return 1;
 }
@@ -553,7 +592,13 @@ void wm_motion(int x, int y, int buttons)
 		}
 	}
 
-	if(body_app >= 0 && (buttons & 1) && app_get(body_app)->drag)
+	if(body_app >= 0 && (buttons & 1) && IS_CLIENT(body_app))
+	{
+		wm_body(body_app, &body);
+		clients_mouse(body_app, TOS_EV_MOUSE_MOVE, x - body.x, y - body.y,
+		              buttons);
+	}
+	else if(body_app >= 0 && (buttons & 1) && app_get(body_app)->drag)
 	{
 		wm_body(body_app, &body);
 		app_get(body_app)->drag(x - body.x, y - body.y);
@@ -587,7 +632,7 @@ void wm_release(int x, int y)
 		if(light_at(a, x, y) == which)
 		{
 			if(which == 0)
-				wm_close(a);
+				wm_ask_close(a);
 			else if(which == 1)
 				wm_minimize(a);
 			else
@@ -599,7 +644,12 @@ void wm_release(int x, int y)
 	{
 		a = body_app;
 		body_app = -1;
-		if(win[a].open && app_get(a)->release)
+		if(win[a].open && IS_CLIENT(a))
+		{
+			wm_body(a, &body);
+			clients_mouse(a, TOS_EV_MOUSE_UP, x - body.x, y - body.y, 0);
+		}
+		else if(win[a].open && app_get(a)->release)
 		{
 			wm_body(a, &body);
 			app_get(a)->release(x - body.x, y - body.y);
@@ -611,6 +661,8 @@ int wm_key(int key)
 {
 	int a = wm_focused();
 
+	if(IS_CLIENT(a))
+		return clients_key(a, key);
 	if(a >= 0 && app_get(a)->key)
 		return app_get(a)->key(key);
 	return 0;
@@ -736,12 +788,12 @@ static void paint_window(gfx_surface *c, int a, int active)
 		}
 		else if(!(d->flags & APPF_NO_TITLE))
 		{
-			tw = gfx_font_width(&font_ui_bold, S(d->title));
+			tw = gfx_font_width(&font_ui_bold, app_title(a));
 			gfx_font_text_fit(c, &font_ui_bold,
 			                  bar.x + clampi((bar.w - tw) / 2,
 			                                 LIGHT_X0 + 3 * LIGHT_PITCH + 8,
 			                                 bar.w),
-			                  bar.y + bar.h / 2 + 5, S(d->title),
+			                  bar.y + bar.h / 2 + 5, app_title(a),
 			                  bar.w - (LIGHT_X0 + 3 * LIGHT_PITCH + 16),
 			                  dark ? (active ? COL_DARK_TXT_ON : COL_DARK_TXT_OFF)
 			                       : (active ? COL_TITLE_TXT_ON : COL_TITLE_TXT_OFF));
@@ -749,11 +801,15 @@ static void paint_window(gfx_surface *c, int a, int active)
 	}
 
 	wm_body(a, &body);
-	if(d->paint && clip_hits(c, body.x, body.y, body.w, body.h))
+	if((d->paint || IS_CLIENT(a)) &&
+	   clip_hits(c, body.x, body.y, body.w, body.h))
 	{
 		gfx_clip_get(c, &saved);
 		gfx_clip_intersect(c, body.x, body.y, body.w, body.h);
-		d->paint(c, &body, active);
+		if(IS_CLIENT(a))
+			clients_paint(a, c, &body, active);
+		else
+			d->paint(c, &body, active);
 		gfx_clip_set(c, saved.x, saved.y, saved.w, saved.h);
 	}
 

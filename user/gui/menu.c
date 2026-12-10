@@ -68,11 +68,11 @@ static int app_in_front(void)
 	return wm_focused();
 }
 
-static const char *app_name(void)
+static const char *front_name(void)
 {
 	int a = app_in_front();
 
-	return (a >= 0) ? S(app_get(a)->name) : S(STR_DESKTOP);
+	return (a >= 0) ? app_name(a) : S(STR_DESKTOP);
 }
 
 static const char *title_text(int t)
@@ -103,7 +103,7 @@ void menu_layout(void)
 	x += bar_w[MENU_TOMATO] + BAR_GAP;
 
 	bar_x[MENU_APP] = x;
-	bar_w[MENU_APP] = gfx_font_width(&font_ui_bold, app_name()) + 2 * BAR_PAD;
+	bar_w[MENU_APP] = gfx_font_width(&font_ui_bold, front_name()) + 2 * BAR_PAD;
 	x += bar_w[MENU_APP] + BAR_GAP;
 
 	for(t = MENU_FILE; t <= MENU_HELP; t++)
@@ -155,7 +155,7 @@ void menu_paint_bar(gfx_surface *c)
 
 	gfx_draw_mask(c, bar_x[MENU_TOMATO] + 11, 4, &mask_tomato, ink, 255);
 	gfx_font_text(c, &font_ui_bold, bar_x[MENU_APP] + BAR_PAD, base,
-	              app_name(), ink);
+	              front_name(), ink);
 	for(t = MENU_FILE; t <= MENU_HELP; t++)
 		gfx_font_text(c, &font_ui, bar_x[t] + BAR_PAD, base,
 		              title_text(t), ink);
@@ -261,12 +261,18 @@ static void build(int t)
 				add(S(STR_MI_ABOUT_TOMATOS), ACT_ABOUT, 0, 0);
 				break;
 			}
-			add_fmt(STR_MI_ABOUT_APP, app_name(), ACT_ABOUT, 0);
-			sep();
-			add_fmt(STR_MI_QUIT_APP, app_name(), ACT_QUIT_APP, 0);
+			/* A program's window: the desktop knows nothing to say
+			*  about it, only how to ask it to close. */
+			if(!IS_CLIENT(f))
+			{
+				add_fmt(STR_MI_ABOUT_APP, front_name(), ACT_ABOUT, 0);
+				sep();
+			}
+			add_fmt(STR_MI_QUIT_APP, front_name(), ACT_QUIT_APP, 0);
 			break;
 
 		case MENU_FILE:
+			add(S(STR_MI_NEW_DEMO), ACT_NEW_DEMO, 0, 0);
 			add(S(STR_MI_OPEN_DISK), ACT_OPEN_DISK, 0, 0);
 			sep();
 			add(S(STR_MI_CLOSE), ACT_CLOSE, 0, none);
@@ -293,7 +299,7 @@ static void build(int t)
 			for(i = 0; i < wm_count(); i++)
 			{
 				a = wm_at_z(i);
-				add(S(app_get(a)->title), ACT_RAISE, a,
+				add(app_title(a), ACT_RAISE, a,
 				    (a == f) ? MI_CHECK : 0);
 			}
 			break;

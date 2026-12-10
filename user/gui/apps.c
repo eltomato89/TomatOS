@@ -1,6 +1,7 @@
 /* TomatOS - gui: the apps, as the window manager sees them
 *  Desc: One descriptor per app -- name, icon, size, and the functions its
-*        file provides. The apps themselves are app_*.c.
+*        file provides. The apps themselves are app_*.c; the windows of
+*        other programs have descriptors of their own in clients.c.
 */
 #include "ui.h"
 
@@ -91,7 +92,26 @@ static const app_desc app_table[APP_COUNT] =
 
 const app_desc *app_get(int app)
 {
+	if(IS_CLIENT(app))
+		return clients_desc(app);
 	if(app < 0 || app >= APP_COUNT)
 		app = APP_ABOUT;
 	return &app_table[app];
+}
+
+const char *app_title(int app)
+{
+	if(IS_CLIENT(app))
+		return clients_title(app);
+	return S(app_get(app)->title);
+}
+
+/* A client has no name but its title: the kernel says which program owns
+*  the window (a pid) but not what it is called, and the title is what the
+*  program chose to be known by. */
+const char *app_name(int app)
+{
+	if(IS_CLIENT(app))
+		return clients_title(app);
+	return S(app_get(app)->name);
 }

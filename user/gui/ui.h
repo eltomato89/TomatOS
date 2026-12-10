@@ -11,6 +11,7 @@
 *      dock.c      the dock
 *      wm.c        the windows: chrome, order, focus, dragging, the buttons
 *      app_*.c     what is inside each window
+*      clients.c   windows of other programs, which the kernel hands over
 *      strings.c   every word the desktop shows, in English and German
 *
 *  Nothing in here allocates. Every structure is a file scope static in the
@@ -23,6 +24,7 @@
 
 #include "syscall.h"
 #include "lib.h"
+#include <tomatos/abi.h>
 #include "gfxlib.h"
 #include "gfxfonts.h"
 #include "assets.h"
@@ -147,6 +149,7 @@ enum
 	STR_MI_HELP,
 	STR_MI_KEYBOARD,
 	STR_MI_GERMAN,
+	STR_MI_NEW_DEMO,
 
 	STR_NET,
 	STR_NET_CARD,
@@ -260,6 +263,17 @@ enum
 	APP_COUNT
 };
 
+/* Windows of OTHER programs (clients.c) are windows like the apps' and are
+*  named the same way, by an index into wm.c's arrays: the built-in apps
+*  first, then APP_CLIENTS slots for programs, APP_COUNT .. APP_MAX - 1. A
+*  slot is taken when the kernel announces a window and given back when it
+*  closes. Eight is what a person can tell apart in the Window menu; the
+*  kernel would take more (SYSWIN_MAX), and a ninth program's window simply
+*  is not shown until a slot is free. */
+#define APP_CLIENTS    8
+#define APP_MAX        (APP_COUNT + APP_CLIENTS)
+#define IS_CLIENT(a)   ((a) >= APP_COUNT && (a) < APP_MAX)
+
 #define APPF_ZOOM      0x01    /* the green button works                    */
 #define APPF_DARK      0x02    /* dark window: the Calculator               */
 #define APPF_NO_TITLE  0x04    /* no title text in the bar                  */
@@ -288,7 +302,17 @@ typedef struct
 	void (*tick)(int now_ms);
 } app_desc;
 
+/* The descriptor of an app or of a client slot; an index outside both is
+*  answered with APP_ABOUT's. A client's has no functions in it -- wm.c
+*  hands what happens to a client window to clients.c instead -- and no
+*  string ids, so the words for it come from these two: */
 extern const app_desc *app_get(int app);
+
+/* What the title bar and the Window menu say, and what the menu bar says
+*  for the app in front: the string table's words for an app, the
+*  program's own title for a client. */
+extern const char *app_title(int app);
+extern const char *app_name(int app);
 
 typedef struct
 {
@@ -303,9 +327,32 @@ typedef struct
 *  Terminal's window, if it has one. Called on every turn of the main loop. */
 extern void term_pump(void);
 
+/* clients.c: the windows of other programs.
+*
+*  clients_pump() asks the kernel what changed -- windows new, drawn into,
+*  retitled, resized, closed -- and brings the screen up to date; on every
+*  turn of the main loop, next to term_pump(). clients_frame_done() tells
+*  every program whose drawing is now on the screen so (TOS_EV_FRAME); the
+*  loop calls it once nothing is left to flush. The rest are wm.c's and
+*  gui.c's way of handing a client window what happens to it. */
+extern void clients_pump(void);
+extern void clients_frame_done(void);
+extern const app_desc *clients_desc(int app);
+extern const char *clients_title(int app);
+extern void clients_paint(int app, gfx_surface *c, const gfx_rect *body,
+                          int active);
+extern void clients_mouse(int app, int type, int x, int y, int buttons);
+extern void clients_hover(int x, int y, int buttons);
+extern int  clients_key(int app, int key);
+extern void clients_close_req(int app);
+extern void clients_focus(int before, int after);
+extern void clients_shown(int app, int shown);
+extern void clients_new_demo(void);
+
 extern void wm_init(void);
 extern void wm_open(int app);          /* open, restore, raise, focus       */
 extern void wm_close(int app);
+extern void wm_ask_close(int app);     /* the close button: clients decide */
 extern void wm_minimize(int app);
 extern void wm_zoom(int app);
 extern void wm_raise(int app);
@@ -407,7 +454,8 @@ enum
 	ACT_FRONT,
 	ACT_RAISE,           /* arg: app */
 	ACT_OPEN,            /* arg: app */
-	ACT_HELP
+	ACT_HELP,
+	ACT_NEW_DEMO         /* start /BIN/WDEMO.ELF                    */
 };
 
 extern void gui_action(int action, int arg);

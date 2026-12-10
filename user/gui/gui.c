@@ -311,6 +311,7 @@ static void check_focus(void)
 
 	if(f == gui_last_focus)
 		return;
+	clients_focus(gui_last_focus, f);
 	gui_last_focus = f;
 	menu_layout();
 	damage(0, 0, scr_w, MENUBAR_H);
@@ -339,7 +340,7 @@ void gui_action(int action, int arg)
 		case ACT_QUIT_APP:
 		case ACT_CLOSE:
 			if(f >= 0)
-				wm_close(f);
+				wm_ask_close(f);
 			break;
 		case ACT_OPEN_DISK:
 			files_show("/");
@@ -356,12 +357,20 @@ void gui_action(int action, int arg)
 			wm_front_all();
 			break;
 		case ACT_RAISE:
+			/* From the Window menu, which lists programs' windows too --
+			*  but only open ones: a client slot is not something to open. */
+			if((arg >= 0 && arg < APP_COUNT) || wm_is_open(arg))
+				wm_open(arg);
+			break;
 		case ACT_OPEN:
 			if(arg >= 0 && arg < APP_COUNT)
 				wm_open(arg);
 			break;
 		case ACT_HELP:
 			wm_open(APP_HELP);
+			break;
+		case ACT_NEW_DEMO:
+			clients_new_demo();
 			break;
 		default:
 			break;
@@ -455,6 +464,8 @@ static void on_event(const sys_input_event *ev)
 			menu_motion(ptr_x, ptr_y);
 		dock_motion(ptr_x, ptr_y);
 		wm_motion(ptr_x, ptr_y, ptr_buttons);
+		if(!menu_is_open())
+			clients_hover(ptr_x, ptr_y, ptr_buttons);
 	}
 	check_focus();
 }
@@ -629,8 +640,13 @@ int main(int argc, char **argv)
 		if(rc == 1)
 			on_event(&ev);
 
-		/* Every turn rather than every tick: see term_pump(). */
+		/* Every turn rather than every tick: see term_pump(). The other
+		*  programs' windows likewise -- sys_input() comes back early when
+		*  one of them has news (syswin.c wakes it), so their pictures are
+		*  as prompt as the pointer. */
 		term_pump();
+		clients_pump();
+		check_focus();
 
 		now = sys_uptime();
 		if(now - next_tick >= 0)
@@ -648,6 +664,11 @@ int main(int argc, char **argv)
 			gui_frame();
 			last_flush = now;
 		}
+
+		/* Nothing left unflushed: whatever programs drew is on the screen
+		*  now, so they may draw the next picture. */
+		if(gfx_damage_count() == 0)
+			clients_frame_done();
 	}
 
 	gfx_close();
