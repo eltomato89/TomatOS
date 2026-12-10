@@ -285,6 +285,11 @@ extern char usertext_end[];
 *  framebuffer: the desktop. See run_autostart(). */
 #define AUTOSTART_PROGRAM "gui"
 
+/* What the shell prints before each command. Given to scan() as well,
+*  which prints it again when the screen comes back to the console with a
+*  line half typed in the desktop's Terminal (scan_prompt() in kb.c). */
+#define SHELL_PROMPT "@TomatOS> "
+
 /* --- graphics ----------------------------------------------------------- */
 
 /* Palette layout of the demo picture.
@@ -1033,12 +1038,14 @@ void main()
 	taskmgr_task_start(statusbar_pid);
 	//taskmgr_task_start(taskmgr_add_task( task, "Test Task", TASK_PRIORITY_LOW ));
 
-	/* Straight into the desktop when there is a screen for it. Returns when
-	   the desktop does, and the prompt below follows as usual. */
+	/* Straight into the desktop when there is a screen for it. Returns as
+	   soon as the desktop has the screen, and the prompt below is then the
+	   one its Terminal shows. */
+	scan_prompt(SHELL_PROMPT);
 	run_autostart(AUTOSTART_PROGRAM);
 
 	do{
-		printf("\n@TomatOS> ");
+		printf("\n%s", SHELL_PROMPT);
 
 		scan(cmd);
 		shell_command_starts();
@@ -7023,8 +7030,8 @@ static int shell_screen_taken(const char *word)
 {
 	if(syscall_fb_owner() < 0) return 0;
 
-	printf("%s: the desktop has the screen. Escape or \"Console\" in its\n", word);
-	printf("  menu gives it back to the console; run it there.\n");
+	printf("%s: the desktop has the screen. Escape, or \"Return to Console\"\n", word);
+	printf("  in its tomato menu, gives it back; run it there.\n");
 	return 1;
 }
 
