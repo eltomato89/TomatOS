@@ -893,16 +893,15 @@ int readline(char *buf, size_t size)
 
 		/* Everything else below space is a control key this has no meaning
 		*  for -- tab, escape, and the Ctrl+A..Z codes 1..26 the keyboard
-		*  delivers (src/drivers/input/kb.c, kb_char()). Ctrl+C among them:
-		*  the kernel's scan() abandons the line on it, but this returns to
-		*  programs that may well act on an empty line, so here it is
-		*  dropped like the rest, and a program that wants it as a signal
-		*  reads the keys itself. Dropping them keeps the buffer printable
-		*  and the echo honest. Ctrl+H and Ctrl+J arrive as the same bytes as
-		*  Backspace and Enter and are handled above as those. Bytes from
-		*  0x80 up are kept: those are the CP437 umlauts the German keymap
-		*  emits, and they are ordinary characters as far as this is
-		*  concerned. */
+		*  delivers (src/drivers/input/kb.c, kb_char()). Not Ctrl+C: that
+		*  never reaches a program -- SYS_GETCH and SYS_PEEKCH hand it to
+		*  the shell, which stops the program that is running (see
+		*  sys_getch() in src/kernel/syscall.c). Dropping them keeps the
+		*  buffer printable and the echo honest. Ctrl+H and Ctrl+J arrive as
+		*  the same bytes as Backspace and Enter and are handled above as
+		*  those. Bytes from 0x80 up are kept: those are the CP437 umlauts
+		*  the German keymap emits, and they are ordinary characters as far
+		*  as this is concerned. */
 		if(c < 0x20) continue;
 
 		/* Full. The line is not truncated silently and not accepted early:

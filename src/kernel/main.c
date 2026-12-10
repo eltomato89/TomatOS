@@ -3713,9 +3713,10 @@ static void run_program(const char *word, char *cmd)
 	/* The task comes back suspended, which is what let "exec" print the
 	   address space before anything ran. Nothing needs printing here: the
 	   program's own output is the answer to the command, and a shell that
-	   announces every start would bury it. A Ctrl+C typed at the prompt
-	   is the prompt's business and must not stop this program the moment
-	   it starts, so any that is still pending is forgotten first. */
+	   announces every start would bury it. A Ctrl+C a program noted
+	   before this one (SYS_GETCH, SYS_PEEKCH) was for that program and is
+	   forgotten here. One still waiting as a key was typed after Enter,
+	   for this run, and stops it as soon as run_wait() looks. */
 	console_interrupt_clear();
 	taskmgr_task_start(pid);
 
@@ -3742,8 +3743,8 @@ static void run_program(const char *word, char *cmd)
 *  Then it is exactly the command typed by hand, through the same path, so it
 *  is treated the same way: once it has the screen it runs beside the shell
 *  (run_wait()), and the prompt that follows is the one its Terminal window
-*  shows. The keyboard slot is cleared first so that a key
-*  pressed during the boot does not arrive in the desktop as its first event.
+*  shows. Both keyboard slots are emptied first so that a key pressed
+*  during the boot does not arrive in the desktop as its first event.
 *  The announcement goes to the console, which the serial port mirrors: it is
 *  the last line anybody sees in a text-only boot log before the desktop's own
 *  "gui: desktop up". */
@@ -3768,6 +3769,7 @@ static void run_autostart(const char *word)
 	printf("Starting the desktop -- its Terminal is this shell, and Escape\n");
 	printf("returns to the console.\n");
 	kb_flush();
+	getchn();
 
 	/* run_program() wants the whole line in a buffer of the caller's, the
 	   way scan() leaves it; for a bare program name that is the name. */
