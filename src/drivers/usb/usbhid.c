@@ -51,6 +51,7 @@
 #include <string.h>
 #include <usb.h>
 #include <mouse.h>
+#include <keymap.h>
 
 /* --- The class protocol -------------------------------------------------- */
 
@@ -214,149 +215,17 @@
 /* Room for the one line usbhid_describe() hands the shell. */
 #define USBHID_TEXT 56
 
-/* --- The German layout --------------------------------------------------- */
-
-/* USAGE IDS ARE NOT SCANCODES, and this is the part of the file that has to be
-*  right or the keyboard is worse than useless.
+/* --- The layout -----------------------------------------------------------
 *
-*  kb.c's two tables are indexed by PS/2 set 1 scancodes and hold a German
-*  layout in CP437 -- CP437 because that is what the VGA text mode renders, so
-*  an umlaut is one byte like 0x81 and not any of the several things 'ü' could
-*  mean elsewhere. A USB keyboard reports something else entirely: HID usage
-*  IDs, which are numbered along the rows of a US keyboard and carry no layout
-*  at all. Usage 0x1C is "the key where a US keyboard has Y", and on a German
-*  keyboard that key is Z.
+*  A USB keyboard reports HID usage IDs, which name a key by its place on a
+*  US keyboard and carry no layout at all. keymap_usage() turns one into the
+*  PS/2 scancode of the same key, and from there keymap_char() decides the
+*  character exactly as it does for the PS/2 keyboard: the same layout, the
+*  same order of AltGr, Ctrl and Shift, so the two keyboards cannot disagree
+*  about a key or a chord. Left Alt and Caps Lock change nothing, as there.
 *
-*  So this is a second table for the same layout in a different alphabet, and
-*  the requirement on it is not that it be a good German layout but that it be
-*  THE SAME ONE: every usage ID that names a key kb.c has a character for must
-*  produce that exact character, in both shift states. That correspondence is
-*  pure data and is testable on the host without any hardware -- extract these
-*  four arrays and kb.c's two, walk the usage-to-scancode map, compare. It was.
-*
-*  What is NOT in these two tables, and why:
-*
-*    - AltGr and Ctrl. Both are decided by kb_char() in kb.c, which this
-*      driver hands the key's entries from the two tables below, its usage
-*      ID, and which modifier bits were set -- the very function the PS/2
-*      handler hands the same things in scancode terms. AltGr in particular is
-*      a table of its own there, ten rows that each name the key by scancode
-*      AND by usage, so it exists once and cannot drift from this file. The
-*      order of the decisions (AltGr, then Ctrl, then shift) lives there too,
-*      so the two keyboards cannot disagree about a chord either.
-*    - Caps Lock is ignored, because kb.c neither tracks it nor lights it.
-*    - Left Alt does not change the character, because it does not in kb.c.
-*
-*  And where the content is an odd choice, made for parity:
-*
-*    - Shift+ß is 'ß' and not '?', and shift+´ is '`'. Both are what kb.c's
-*      table says, right or wrong; this file's job is to match it, not to
-*      correct it. Fixing them means fixing kbdde_b[] and this table together.
-*    - The keypad is where the correspondence needs a second look. Its '*',
-*      '-' and '+' have unprefixed scancodes and match. Its digits are 0 in
-*      kb.c (the scancodes are the ones the arrow keys share) and are 0 here.
-*      Its Enter and its '/' are E0-prefixed, and kb.c recognises exactly
-*      those two E0 keys and gives them '\n' and '/', which is what usages
-*      0x58 and 0x54 give here. Until kb.c learned the prefix it dropped the
-*      E0 byte and typed '-' for keypad '/', and 0x54 was 0 here rather than a
-*      '/' only one of the two keyboards could type.
-*
-*  Everything from usage 0x68 upwards -- F13 and above, the international and
-*  media keys, and the modifiers at 0xE0..0xE7 -- is off the end of the table
-*  and reads as no character. The modifiers never appear in a key slot anyway;
-*  they arrive in the modifier byte, which is the other thing that separates
-*  this from a scancode stream: shift is not a key that produces a character,
-*  it is a bit that changes what the other keys produce. */
-
-#define USBHID_USAGE_MAX 0x68
-
-/* Unshifted. CP437 code points, matching kbdde_s[] key for key. */
-static const unsigned char usbhid_de_plain[USBHID_USAGE_MAX] =
-{
-    /* 0x00 */ 0,    0,    0,    0,      /* reserved, and the three errors  */
-    /* 0x04 */ 'a',  'b',  'c',  'd',
-    /* 0x08 */ 'e',  'f',  'g',  'h',
-    /* 0x0C */ 'i',  'j',  'k',  'l',
-    /* 0x10 */ 'm',  'n',  'o',  'p',
-    /* 0x14 */ 'q',  'r',  's',  't',
-    /* 0x18 */ 'u',  'v',  'w',  'x',
-    /* 0x1C */ 'z',  'y',                /* QWERTZ: the two that swap       */
-    /* 0x1E */ '1',  '2',
-    /* 0x20 */ '3',  '4',  '5',  '6',
-    /* 0x24 */ '7',  '8',  '9',  '0',
-    /* 0x28 */ '\n', 27,   '\b', '\t',   /* Enter, Escape, Backspace, Tab   */
-    /* 0x2C */ ' ',
-    /* 0x2D */ 0xE1,                     /* ss -- CP437 sharp s             */
-    /* 0x2E */ 0x27,                     /* the acute key; CP437 has no     */
-                                         /* acute accent, so kb.c uses '\'' */
-    /* 0x2F */ 0x81,                     /* ue                              */
-    /* 0x30 */ '+',
-    /* 0x31 */ '#',
-    /* 0x32 */ '#',                      /* non-US '#', same key on a       */
-                                         /* German keyboard                 */
-    /* 0x33 */ 0x94,                     /* oe                              */
-    /* 0x34 */ 0x84,                     /* ae                              */
-    /* 0x35 */ '^',
-    /* 0x36 */ ',',  '.',  '-',
-    /* 0x39 */ 0,                         /* Caps Lock                      */
-    /* 0x3A */ 0, 0, 0, 0, 0, 0,          /* F1..F6                         */
-    /* 0x40 */ 0, 0, 0, 0, 0, 0,          /* F7..F12                        */
-    /* 0x46 */ 0, 0, 0,                   /* PrintScreen, ScrollLock, Pause */
-    /* 0x49 */ 0, 0, 0,                   /* Insert, Home, PageUp           */
-    /* 0x4C */ 0, 0, 0,                   /* Delete, End, PageDown          */
-    /* 0x4F */ 0, 0, 0, 0,                /* Right, Left, Down, Up          */
-    /* 0x53 */ 0,                         /* Num Lock                       */
-    /* 0x54 */ '/',                       /* keypad '/' -- see the note     */
-    /* 0x55 */ '*',  '-',  '+',           /* keypad, as kb.c has them       */
-    /* 0x58 */ '\n',                      /* keypad Enter                   */
-    /* 0x59 */ 0, 0, 0, 0, 0, 0, 0, 0, 0, /* keypad 1..9, 0 in kb.c         */
-    /* 0x62 */ 0, 0,                      /* keypad 0 and '.'               */
-    /* 0x64 */ '<',                       /* the 102nd key, scancode 0x56   */
-    /* 0x65 */ 0, 0, 0                    /* Application, Power, keypad '=' */
-};
-
-/* With either shift held. CP437 again, matching kbdde_b[]. */
-static const unsigned char usbhid_de_shift[USBHID_USAGE_MAX] =
-{
-    /* 0x00 */ 0,    0,    0,    0,
-    /* 0x04 */ 'A',  'B',  'C',  'D',
-    /* 0x08 */ 'E',  'F',  'G',  'H',
-    /* 0x0C */ 'I',  'J',  'K',  'L',
-    /* 0x10 */ 'M',  'N',  'O',  'P',
-    /* 0x14 */ 'Q',  'R',  'S',  'T',
-    /* 0x18 */ 'U',  'V',  'W',  'X',
-    /* 0x1C */ 'Z',  'Y',
-    /* 0x1E */ '!',  '"',
-    /* 0x20 */ 0x15, '$',  '%',  '&',    /* 0x15 is CP437 section sign      */
-    /* 0x24 */ '/',  '(',  ')',  '=',
-    /* 0x28 */ '\n', 27,   '\b', '\t',
-    /* 0x2C */ ' ',
-    /* 0x2D */ 0xE1,                     /* kb.c gives ss here too          */
-    /* 0x2E */ '`',
-    /* 0x2F */ 0x9A,                     /* UE                              */
-    /* 0x30 */ '*',
-    /* 0x31 */ 0x27,                     /* '\'' -- shift of the '#' key    */
-    /* 0x32 */ 0x27,
-    /* 0x33 */ 0x99,                     /* OE                              */
-    /* 0x34 */ 0x8E,                     /* AE                              */
-    /* 0x35 */ 0xF8,                     /* degree sign                     */
-    /* 0x36 */ ';',  ':',  '_',
-    /* 0x39 */ 0,
-    /* 0x3A */ 0, 0, 0, 0, 0, 0,
-    /* 0x40 */ 0, 0, 0, 0, 0, 0,
-    /* 0x46 */ 0, 0, 0,
-    /* 0x49 */ 0, 0, 0,
-    /* 0x4C */ 0, 0, 0,
-    /* 0x4F */ 0, 0, 0, 0,
-    /* 0x53 */ 0,
-    /* 0x54 */ '/',
-    /* 0x55 */ '*',  '-',  '+',
-    /* 0x58 */ '\n',
-    /* 0x59 */ 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    /* 0x62 */ 0, 0,
-    /* 0x64 */ '>',
-    /* 0x65 */ 0, 0, 0
-};
+*  The modifiers are not keys here: they arrive in the report's modifier
+*  byte, a bit each, and only ever reach keymap_char() as its flags. */
 
 /* --- State --------------------------------------------------------------- */
 
@@ -483,16 +352,18 @@ static int usbhid_put_uint(char *out, int at, int max, unsigned int value)
 *  exactly what kb_inject() ignores, so the caller does not have to special
 *  case it.
 *
-*  The modifier byte is turned into kb_char()'s flags and the decision is
-*  made there, for the reasons given above the tables. */
+*  The usage becomes a scancode and the modifier byte keymap_char()'s flags,
+*  and the decision is made there -- see "The layout" above. */
 static unsigned char usbhid_char(uint8_t usage, uint8_t modifiers)
 {
+    unsigned int code;
     int flags;
 
-    if(usage >= USBHID_USAGE_MAX)
+    code = keymap_usage(usage);
+    if(code == 0)
         return 0;
 
-    flags = KB_USAGE;
+    flags = 0;
     if((modifiers & HID_MOD_SHIFT) != 0)
         flags |= KB_SHIFT;
     if((modifiers & HID_MOD_CTRL) != 0)
@@ -500,7 +371,7 @@ static unsigned char usbhid_char(uint8_t usage, uint8_t modifiers)
     if((modifiers & HID_MOD_ALTGR) != 0)
         flags |= KB_ALTGR;
 
-    return kb_char(flags, usage, usbhid_de_plain[usage], usbhid_de_shift[usage]);
+    return keymap_char(flags, code);
 }
 
 /* Whether a usage ID appears in the six key slots of a report. This is the

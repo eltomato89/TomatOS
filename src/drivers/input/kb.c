@@ -10,196 +10,12 @@
 #include <syscall.h>
 #include <string.h>
 #include <stdio.h>
+#include <keymap.h>
 
-/* German keyboard layout, unshifted. The array is indexed by scancode, so no
-*  entry may ever be moved.
-*  The character values are CP437 code points, because the VGA text mode
-*  renders CP437 and not Latin-1 - with the former Latin-1 values, typed
-*  umlauts showed up as completely different characters. */
-unsigned char kbdde_s[128] =
-{
-    0,  27, '1', '2', '3', '4', '5', '6', '7', '8',	/* 9 */
-  '9', '0', 0xE1 /* ß */, 0x27 /* ´ key (CP437 has no acute accent) */, '\b',	/* Backspace */
-  '\t',			/* Tab */
-  'q', 'w', 'e', 'r',	/* 19 */
-  't', 'z', 'u', 'i', 'o', 'p', 0x81 /* ü */, '+', '\n',		/* Enter key */
-    0,			/* 29   - Control */
-  'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', 0x94 /* ö */,	/* 39 */
- 0x84/* ä */, '^',   0,		/* Left shift */
- '#', 'y', 'x', 'c', 'v', 'b', 'n',			/* 49 */
-  'm', ',', '.', '-',   0,					/* Right shift */
-  '*',
-    0,	/* Alt */
-  ' ',	/* Space bar */
-    0,	/* Caps lock */
-    0,	/* 59 - F1 key ... > */
-    0,   0,   0,   0,   0,   0,   0,   0,
-    0,	/* < ... F10 */
-    0,	/* 69 - Num lock*/
-    0,	/* Scroll Lock */
-    0,	/* Home key */
-    0,	/* Up Arrow */
-    0,	/* Page Up */
-  '-',
-    0,	/* Left Arrow */
-    0,
-    0,	/* Right Arrow */
-  '+',
-    0,	/* 79 - End key*/
-    0,	/* Down Arrow */
-    0,	/* Page Down */
-    0,	/* Insert Key */
-    0,	/* Delete Key */
-    0,   0,
-  '<',	/* 86 - the 102nd key, between left shift and Y */
-    0,	/* F11 Key */
-    0,	/* F12 Key */
-    0,	/* All other keys are undefined */
-};
-/* Same layout with shift held down; CP437 code points as above, so this table
-*  yields the uppercase umlauts. */
-unsigned char kbdde_b[128] =
-{
-    0,  27, '!', '\"', 0x15 /* § */, '$', '%', '&', '/', '(',	/* 9 */
-  ')', '=', 0xE1 /* ß */, '`', '\b',	/* Backspace */
-  '\t',			/* Tab */
-  'Q', 'W', 'E', 'R',	/* 19 */
-  'T', 'Z', 'U', 'I', 'O', 'P', 0x9A /* Ü */, '*', '\n',		/* Enter key */
-    0,			/* 29   - Control */
-  'A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', 0x99 /* Ö */,	/* 39 */
- 0x8E/* Ä */, 0xF8 /* ° */,   0,		/* Left shift */
- 0x27, 'Y', 'X', 'C', 'V', 'B', 'N',			/* 49 */
-  'M', ';', ':', '_',   0,					/* Right shift */
-  '*',
-    0,	/* Alt */
-  ' ',	/* Space bar */
-    0,	/* Caps lock */
-    0,	/* 59 - F1 key ... > */
-    0,   0,   0,   0,   0,   0,   0,   0,
-    0,	/* < ... F10 */
-    0,	/* 69 - Num lock*/
-    0,	/* Scroll Lock */
-    0,	/* Home key */
-    0,	/* Up Arrow */
-    0,	/* Page Up */
-  '-',
-    0,	/* Left Arrow */
-    0,
-    0,	/* Right Arrow */
-  '+',
-    0,	/* 79 - End key*/
-    0,	/* Down Arrow */
-    0,	/* Page Down */
-    0,	/* Insert Key */
-    0,	/* Delete Key */
-    0,   0,
-  '>',	/* 86 - the 102nd key */
-    0,	/* F11 Key */
-    0,	/* F12 Key */
-    0,	/* All other keys are undefined */
-};
-
-/* AltGr, the third layer of the German layout.
-*
-*  ONE TABLE FOR BOTH KEYBOARDS, and that is why it is not a third array of
-*  128 like the two above. The plain and shifted layers exist twice -- here,
-*  indexed by PS/2 scancode, and again in src/drivers/usb/usbhid.c, indexed by
-*  HID usage ID -- because each is a dense array in one keyboard's alphabet,
-*  and keeping the two copies in step is the long comment over there. The
-*  AltGr layer is ten keys out of a hundred; two more dense arrays would be
-*  mostly zeroes and one more pair to keep in step by hand. So each row here
-*  names its key in BOTH alphabets, the scancode and the usage of the same key
-*  side by side where a mismatch shows, and both drivers read this one table
-*  through kb_char(). There is no mirror, so there is nothing that can drift.
-*
-*  The characters are CP437 like everything else the keyboard delivers. The
-*  set is what a German key cap has printed on its lower right, minus the two
-*  that CP437 cannot spell: the euro sign (AltGr+E) and the superscript three
-*  (AltGr+3) -- 0xFD is a superscript two, but there is no three to go with it.
-*  Every key that is not in this table delivers nothing under AltGr. */
-typedef struct
-{
-	unsigned char scancode;   /* PS/2 set 1 make code, never E0-prefixed */
-	unsigned char usage;      /* USB HID keyboard page                   */
-	unsigned char ch;         /* CP437                                   */
-} kb_altgr_key;
-
-static const kb_altgr_key kb_altgr_keys[] =
-{
-	{ 0x10, 0x14, '@'  },     /* Q                                       */
-	{ 0x03, 0x1F, 0xFD },     /* 2, superscript two                      */
-	{ 0x08, 0x24, '{'  },     /* 7                                       */
-	{ 0x09, 0x25, '['  },     /* 8                                       */
-	{ 0x0A, 0x26, ']'  },     /* 9                                       */
-	{ 0x0B, 0x27, '}'  },     /* 0                                       */
-	{ 0x0C, 0x2D, '\\' },     /* sharp s                                 */
-	{ 0x1B, 0x30, '~'  },     /* +                                       */
-	{ 0x56, 0x64, '|'  },     /* the 102nd key, < and >                  */
-	{ 0x32, 0x10, 0xE6 }      /* M, micro sign                           */
-};
-
-#define KB_ALTGR_KEYS (sizeof(kb_altgr_keys) / sizeof(kb_altgr_keys[0]))
-
-/* The character one key press produces, for both keyboards.
-*
-*  Each driver looks the key up in its own two tables and hands both answers
-*  in, with the modifiers it saw and the key's code in its own alphabet
-*  (KB_USAGE in flags says which); this decides between them. It is one
-*  function rather than a rule each driver follows, because the ORDER of the
-*  decisions below is exactly what two copies get subtly different, and a
-*  Ctrl+AltGr+Q that depends on which bus the keyboard is on is the asymmetry
-*  usbhid.c's layout notes exist to prevent.
-*
-*  The order, and why:
-*
-*    - AltGr first. Under AltGr a key is its row in kb_altgr_keys[] or nothing
-*      at all, with Shift ignored (the German layout puts nothing CP437 has on
-*      Shift+AltGr) and Ctrl ignored as well. The second is a decision, not a
-*      tie broken at random: Windows builds AltGr out of Ctrl+Alt, and a
-*      virtual machine on a Windows host or a remote desktop may hand the
-*      guest a left Ctrl along with every AltGr. Letting Ctrl win would turn
-*      AltGr+Q into Ctrl+Q there and make '@' untypable.
-*    - Then Ctrl, which turns A..Z into the control codes 1..26 -- Ctrl+C is 3
-*      -- with or without Shift, and every other key into nothing. The letter
-*      comes from the UNSHIFTED layer, so it is the one on the key cap and
-*      QWERTZ is respected: Ctrl+Z is 26 on the key that says Z. Three of the
-*      codes are keys of their own as well: Ctrl+H is 8, Ctrl+I is 9 and
-*      Ctrl+J is 10, the bytes Backspace, Tab and Enter deliver, and nothing
-*      after this point can tell them apart. That is how a Unix terminal has
-*      always done it, and it is accepted here for the same reason: the slot
-*      holds a byte, not an event.
-*    - Then Shift, then neither: the two layers there always were.
-*
-*  Left Alt is not a modifier here at all and has no flag. A key pressed with
-*  it delivers what it delivers without it, as it always has. */
-unsigned char kb_char(int flags, unsigned char code,
-                      unsigned char plain, unsigned char shifted)
-{
-	unsigned int i;
-
-	if(flags & KB_ALTGR)
-	{
-		for(i = 0; i < KB_ALTGR_KEYS; i++)
-		{
-			if(code == ((flags & KB_USAGE) ? kb_altgr_keys[i].usage
-			                               : kb_altgr_keys[i].scancode))
-				return kb_altgr_keys[i].ch;
-		}
-		return 0;
-	}
-
-	if(flags & KB_CTRL)
-	{
-		if(plain >= 'a' && plain <= 'z')
-			return (unsigned char)(plain - 'a' + 1);
-		return 0;
-	}
-
-	if(flags & KB_SHIFT)
-		return shifted;
-
-	return plain;
-}
+/* Which character a key makes -- the layouts, and the order in which
+*  AltGr, Ctrl and Shift are decided -- is keymap.c's, for this keyboard and
+*  the USB one alike. This file only follows the scancode stream and the
+*  modifiers held down. */
 
 
 volatile unsigned char last_key;
@@ -213,7 +29,7 @@ volatile unsigned char special_key = EOS;
 *  was still on it. With Ctrl and AltGr now meaning something that would have
 *  become three flags with the same flaw. A bit per key is what a USB keyboard
 *  reports anyway -- its modifier byte has left and right apart -- and the two
-*  keyboards should not disagree about a two-handed chord. kb_char() only asks
+*  keyboards should not disagree about a two-handed chord. keymap_char() only asks
 *  "any shift", "any ctrl", "AltGr". */
 #define KB_HELD_LSHIFT 0x01
 #define KB_HELD_RSHIFT 0x02
@@ -310,10 +126,10 @@ static void kb_irq_restore(unsigned long flags)
 *
 *    - E0 1D / E0 9D, right Ctrl, and E0 38 / E0 B8, AltGr, press and release.
 *      Left Ctrl (1D / 9D) is tracked the same way. Left Alt (38) is not:
-*      kb_char() has no use for it.
+*      keymap_char() has no use for it.
 *    - E0 1C, keypad Enter, which is '\n', and E0 35, keypad '/', which is '/'.
-*      The USB table in usbhid.c gives the same two keys the same two
-*      characters.
+*      A USB keyboard's keypad Enter and '/' become the same two E0 codes
+*      (keymap_usage()), so they type the same.
 *
 *  Everything else after an E0 delivers nothing, as the arrows, Home, Insert,
 *  the Windows keys and the rest always did. That includes E0 2A and E0 AA
@@ -339,8 +155,6 @@ void keyboard_handler(struct regs *r)
     unsigned char scancode;
     unsigned char code;
     unsigned char bit;
-    unsigned char plain;
-    unsigned char shifted;
     unsigned char ch;
     int extended;
     int flags;
@@ -397,26 +211,8 @@ void keyboard_handler(struct regs *r)
     if(scancode & 0x80)
         return;
 
-    if(extended)
-    {
-        /* Neither 0x1C nor 0x35 has a row in kb_altgr_keys[], so passing the
-        *  bare code on below cannot pick up an AltGr character meant for an
-        *  unprefixed key. Any other E0 code could -- E0 10 is a media key,
-        *  10 is Q -- which is why they stop here. */
-        if(code == 0x1C)
-            plain = '\n';
-        else if(code == 0x35)
-            plain = '/';
-        else
-            return;
-        shifted = plain;
-    }
-    else
-    {
-        plain = kbdde_s[code];
-        shifted = kbdde_b[code];
-    }
-
+    /* Of the E0 keys, keypad Enter and keypad '/' make characters; every
+    *  other one makes none, which keymap_char() knows. */
     flags = 0;
     if(kb_held & (KB_HELD_LSHIFT | KB_HELD_RSHIFT))
         flags |= KB_SHIFT;
@@ -425,7 +221,7 @@ void keyboard_handler(struct regs *r)
     if(kb_held & KB_HELD_ALTGR)
         flags |= KB_ALTGR;
 
-    ch = kb_char(flags, code, plain, shifted);
+    ch = keymap_char(flags, extended ? (KEYMAP_E0 | code) : code);
 
     /* Only a real character goes into the slot. A key with none -- a
     *  function key, an arrow, Ctrl+1 -- used to be stored as well, as the 0
@@ -865,10 +661,10 @@ void console_set_isig(int on)
 
 /* The control codes, and the one that does something.
 *
-*  Since kb_char() turns Ctrl+A..Z into the bytes 1..26, the keyboard can now
-*  hand this every control code there is. Backspace (8) and Enter (10) are
-*  handled, and as kb_char() says, Ctrl+H and Ctrl+J are the same bytes and so
-*  do the same. Every other one is dropped by the "ky >= 32" test below, which
+*  Since keymap_char() turns Ctrl+A..Z into the bytes 1..26, the keyboard
+*  can now hand this every control code there is. Backspace (8) and Enter
+*  (10) are handled, and as keymap.c says, Ctrl+H and Ctrl+J are the same
+*  bytes and so do the same. Every other one is dropped by the "ky >= 32" test below, which
 *  was already there for Tab and Escape and is what keeps Ctrl+A and friends
 *  out of the line now: inserting them would put bytes into the command that
 *  the screen does not show.
