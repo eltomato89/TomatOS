@@ -582,6 +582,7 @@ extern char usertext_end[];
 *  failures have to be negative rather than falsy. */
 #define NET_PING_UNRESOLVED (-1)
 #define NET_PING_LOST       (-2)
+#define NET_PING_STOPPED    (-3)   /* Ctrl+C, see shell_interrupted()     */
 
 /* --- dhcp ----------------------------------------------------------------
 *
@@ -925,6 +926,8 @@ static void net_show_arp(void);
 static unsigned long net_irq_save(void);
 static void net_irq_restore(unsigned long flags);
 static void net_wait_turn(uint32_t seen, int timeout_ms);
+static void shell_command_starts(void);
+static int  shell_screen_taken(const char *word);
 static int  net_ping_once(uint32_t dst, uint16_t sequence, uint32_t *from);
 static void net_ping(uint32_t dst, const char *name);
 
@@ -1038,6 +1041,7 @@ void main()
 		printf("\n@TomatOS> ");
 
 		scan(cmd);
+		shell_command_starts();
 
 		/* prmv() returns a pointer to a static buffer -- the first word is
 		   therefore saved away before prmv() is called again anywhere else
@@ -1052,7 +1056,10 @@ void main()
 		else if(strcmp(word, "ps") == 0) processes(cmd);
 		else if(strcmp(word, "exec") == 0) execute(cmd);
 		else if(strcmp(word, "df") == 0) diskfree(cmd);
-		else if(strcmp(word, "gfx") == 0) graphics(cmd);
+		else if(strcmp(word, "gfx") == 0)
+		{
+			if(!shell_screen_taken(word)) graphics(cmd);
+		}
 		else if(strcmp(word, "lspci") == 0) listpci(cmd);
 		else if(strcmp(word, "lsusb") == 0) listusb(cmd);
 		else if(strcmp(word, "ifconfig") == 0) netconfig(cmd);
@@ -1061,7 +1068,10 @@ void main()
 		else if(strcmp(word, "ping") == 0) pinghost(cmd);
 		else if(strcmp(word, "nslookup") == 0) nslookup(cmd);
 		else if(strcmp(word, "netstat") == 0) netstat(cmd);
-		else if(strcmp(word, "mouse") == 0) mousepointer(cmd);
+		else if(strcmp(word, "mouse") == 0)
+		{
+			if(!shell_screen_taken(word)) mousepointer(cmd);
+		}
 		else if(strcmp(word, "reboot") == 0) reboot();
 		else if(strcmp(word, "help") == 0) help();
 		else if(strcmp(word, "start") == 0) taskmgr_task_start(taskmgr_add_task( task, "Test Task", TASK_PRIORITY_LOW ));
@@ -3402,24 +3412,24 @@ static const char *run_arguments(char *cmd)
 *  forever, because then one bad file on the disk takes the machine away for
 *  good, and it does not kill the program, because a shell that decides half
 *  a minute of work is too much is worse than a prompt in the wrong place.
-*  There is no key to interrupt with either, and that is the same kind of
-*  choice: getch() and SYS_GETCH share one single key slot in kb.c, so a shell
-*  polling the keyboard while a program runs would take every keystroke away
-*  from the program it is waiting for.
 *
-*  EXCEPT WHILE THE PROGRAM HOLDS THE SCREEN. Giving up after RUN_WAIT_MS used
-*  to cost a program that outlived it nothing but a prompt in the wrong place.
-*  For one that has taken the framebuffer it cost the keyboard: the prompt
-*  comes back invisibly, behind the picture, and from then on the shell's
-*  getch() wins every keystroke from the one key slot -- so the desktop kept
-*  its mouse and lost Escape, the one key that gives the screen back. Half a
-*  minute is a long time for a command and no time at all for a desktop, which
-*  is meant to be the thing the machine is doing. So the deadline restarts
-*  whenever the waited-for task is the framebuffer's owner, and only begins to
-*  run once it has let go: a desktop is waited for for as long as it is up,
-*  while a program that gives the screen back and carries on is waited for
-*  exactly as long as any other. The exit test still comes first, so a dead
-*  owner the reclaim task has not yet got round to does not hold the shell. */
+*  CTRL+C STOPS IT. The key is looked for without being taken from the
+*  program: console_interrupted() takes a Ctrl+C only when it is the next key
+*  the console has, so whatever the user typed before it is still the
+*  program's to read -- and a program that reads the Ctrl+C itself has it
+*  turned into a note for this loop on the way (SYS_GETCH, SYS_PEEKCH). The
+*  program is aborted exactly as "taskmgr -k" would; the reaper gives back
+*  its memory, its connections and, if it had it, the screen.
+*
+*  A PROGRAM THAT TAKES THE SCREEN RUNS BESIDE THE SHELL. The desktop is the
+*  one that does, and it is meant to be what the machine is doing, not a
+*  command the shell waits out: once it has the framebuffer this returns,
+*  the prompt comes back, and the shell goes on reading -- from the desktop's
+*  Terminal window, which is what kb.c hands it while somebody else has the
+*  screen. When the desktop ends and the screen comes back, getch() hands
+*  the shell a Ctrl+R and the prompt is drawn again on the console. The exit
+*  test still comes first, so a dead owner the reaper has not yet got round
+*  to is not mistaken for a living one. */
 static void run_wait(int pid, const char *name)
 {
 	int start;
@@ -3460,10 +3470,21 @@ static void run_wait(int pid, const char *name)
 			return;
 		}
 
-		/* Holding the screen: the deadline has not started yet. See the
+		/* Holding the screen: it runs beside the shell from now on. See the
 		   last paragraph above. */
 		if(syscall_fb_owner() == pid)
-			start = timer_get_ticks();
+		{
+			net_irq_restore(flags);
+			return;
+		}
+
+		if(console_interrupted())
+		{
+			net_irq_restore(flags);
+			taskmgr_task_abort(pid, 0, "Interrupted with Ctrl+C");
+			printf("^C\n");
+			return;
+		}
 
 		elapsed = timer_get_ticks() - start;
 		if(elapsed >= RUN_WAIT_MS || elapsed < 0)
@@ -3620,7 +3641,10 @@ static void run_program(const char *word, char *cmd)
 	/* The task comes back suspended, which is what let "exec" print the
 	   address space before anything ran. Nothing needs printing here: the
 	   program's own output is the answer to the command, and a shell that
-	   announces every start would bury it. */
+	   announces every start would bury it. A Ctrl+C typed at the prompt
+	   is the prompt's business and must not stop this program the moment
+	   it starts, so any that is still pending is forgotten first. */
+	console_interrupt_clear();
 	taskmgr_task_start(pid);
 
 	run_wait(pid, word);
@@ -3644,9 +3668,9 @@ static void run_program(const char *word, char *cmd)
 *  the ones run_program() would look in, asked the same way.
 *
 *  Then it is exactly the command typed by hand, through the same path, so it
-*  is waited for the same way -- for as long as it holds the screen, see
-*  run_wait() -- and when it hands the screen back the loop below prints the
-*  prompt as it always has. The keyboard slot is cleared first so that a key
+*  is treated the same way: once it has the screen it runs beside the shell
+*  (run_wait()), and the prompt that follows is the one its Terminal window
+*  shows. The keyboard slot is cleared first so that a key
 *  pressed during the boot does not arrive in the desktop as its first event.
 *  The announcement goes to the console, which the serial port mirrors: it is
 *  the last line anybody sees in a text-only boot log before the desktop's own
@@ -3669,7 +3693,8 @@ static void run_autostart(const char *word)
 	if(!found)
 		return;
 
-	printf("Starting the desktop -- Escape returns to the console.\n");
+	printf("Starting the desktop -- its Terminal is this shell, and Escape\n");
+	printf("returns to the console.\n");
 	kb_flush();
 
 	/* run_program() wants the whole line in a buffer of the caller's, the
@@ -6970,6 +6995,45 @@ static void net_irq_restore(unsigned long flags)
 *  NO TASK TO BLOCK means task_wait() reports a timeout at once and the loop
 *  would spin, so that case keeps the sleep. It should not happen -- the shell
 *  is a task -- and one comparison makes sure of it. */
+/* Ctrl+C for the shell's own commands that take a while -- ping, dhcp,
+*  nslookup and ping by name. Each of them waits in a loop of its own, and
+*  each asks this once per turn; the first Ctrl+C prints ^C and from then on
+*  every caller is told to stop, so a command that waits in two places (ping
+*  by name resolves first, then pings) unwinds through both without asking
+*  the keyboard again. The flag belongs to one command: the shell clears it
+*  before it runs the next (shell_command_starts()). */
+static int shell_stopped;
+
+static int shell_interrupted(void)
+{
+	if(shell_stopped) return 1;
+	if(!console_interrupted()) return 0;
+
+	shell_stopped = 1;
+	printf("^C\n");
+	return 1;
+}
+
+/* Two built-ins use the screen and the mouse directly: "gfx" draws on the
+*  framebuffer and reads keys, "mouse" empties the mouse queue to show what
+*  arrives. Typed into the desktop's Terminal, the first would paint over
+*  the desktop and the second would steal its pointer. So while a program
+*  has the screen they say so and do nothing. */
+static int shell_screen_taken(const char *word)
+{
+	if(syscall_fb_owner() < 0) return 0;
+
+	printf("%s: the desktop has the screen. Escape or \"Console\" in its\n", word);
+	printf("  menu gives it back to the console; run it there.\n");
+	return 1;
+}
+
+static void shell_command_starts(void)
+{
+	shell_stopped = 0;
+	console_interrupt_clear();
+}
+
 static void net_wait_turn(uint32_t seen, int timeout_ms)
 {
 	unsigned long flags;
@@ -7061,6 +7125,8 @@ static int net_ping_once(uint32_t dst, uint16_t sequence, uint32_t *from)
 	*  actually costs something. */
 	for(tries = 0; rc != 0 && tries < NET_ARP_TRIES; tries++)
 	{
+		if(shell_interrupted()) return NET_PING_STOPPED;
+
 		if(tries == 0)
 		{
 			printf("resolving ");
@@ -7120,6 +7186,8 @@ static int net_ping_once(uint32_t dst, uint16_t sequence, uint32_t *from)
 		elapsed = timer_get_ticks() - start;
 		if(elapsed < 0 || elapsed >= NET_PING_WAIT) break;
 
+		if(shell_interrupted()) return NET_PING_STOPPED;
+
 		/* Never past the deadline: the last wait of a run that is about to
 		*  give up is however much of the second is left, not a whole
 		*  interval more. */
@@ -7150,6 +7218,7 @@ static void net_ping(uint32_t dst, const char *name)
 	int slowest;
 	int total;
 	int start;
+	int sent;
 	int rtt;
 	int i;
 
@@ -7162,9 +7231,13 @@ static void net_ping(uint32_t dst, const char *name)
 	fastest = 0;
 	slowest = 0;
 	total = 0;
+	sent = 0;
 	start = timer_get_ticks();
 
-	for(i = 0; i < NET_PING_COUNT; i++)
+	/* Ctrl+C ends the run where it is and still prints the statistics of
+	   what was sent, as every ping does: they are why one stops it. A
+	   request interrupted before its answer is not counted as sent. */
+	for(i = 0; i < NET_PING_COUNT && !shell_interrupted(); i++)
 	{
 		sequence = net_next_sequence;
 		net_next_sequence++;
@@ -7175,6 +7248,8 @@ static void net_ping(uint32_t dst, const char *name)
 		printf("  seq %i: ", (int)sequence);
 
 		rtt = net_ping_once(dst, sequence, &from);
+		if(rtt == NET_PING_STOPPED) break;
+		sent++;
 
 		if(rtt == NET_PING_UNRESOLVED)
 		{
@@ -7209,8 +7284,8 @@ static void net_ping(uint32_t dst, const char *name)
 	printf(" ping statistics ---\n");
 
 	printf("  %i sent, %i received, %i%% loss, %i ms total\n",
-	       NET_PING_COUNT, received,
-	       ((NET_PING_COUNT - received) * 100) / NET_PING_COUNT,
+	       sent, received,
+	       sent > 0 ? ((sent - received) * 100) / sent : 0,
 	       timer_get_ticks() - start);
 
 	if(received > 0)
@@ -7635,6 +7710,15 @@ static int net_dns_resolve(const char *what, const char *name,
 		}
 
 		if(state == DNS_STATE_DONE || state == DNS_STATE_FAILED) break;
+
+		/* Stopped with Ctrl+C: the query is given up the way a timeout
+		   gives it up below, without the explanation -- the user knows
+		   why it stopped. */
+		if(shell_interrupted())
+		{
+			dns_lookup_abandon();
+			return 0;
+		}
 
 		elapsed = timer_get_ticks() - start;
 		if(elapsed < 0 || elapsed >= DNS_WAIT) break;
