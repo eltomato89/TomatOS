@@ -9310,6 +9310,7 @@ void help(void)
 	printf("\t          mouse -b W H sets the field it may move in\n");
 	printf("\treboot    Restart the computer\n");
 	printf("\texit      Exit the shell\n");
+	printf("\tCtrl+C    Stops what is running; at the prompt, drops the line\n");
 
 	printf("\n");
 	help_programs();
