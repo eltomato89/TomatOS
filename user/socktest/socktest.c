@@ -15,6 +15,9 @@
 *    - the same, with the page left unread until the server has closed and
 *      every other connection slot is taken: the slot is still the
 *      socket's, ENOBUFS for the one too many, and the page reads whole
+*    - a connection the server resets: POLLERR and SO_ERROR ECONNRESET,
+*      both once, then the end of the stream from recv() and EPIPE from
+*      send()
 *    - the closed port: ECONNREFUSED from a blocking connect, and from a
 *      non-blocking one POLLOUT with POLLERR and SO_ERROR ECONNREFUSED --
 *      or ECONNREFUSED from connect() again, once, after which the next
@@ -42,6 +45,9 @@
 /* What the smoke test's server sends for /page: 120 numbered lines. */
 #define PAGE_LAST    "line 120 of the smoke test page"
 #define REQUEST      "GET /page HTTP/1.0\r\n\r\n"
+
+/* What the server answers with a reset instead of a page. */
+#define RESET_REQUEST "GET /reset HTTP/1.0\r\n\r\n"
 
 #define WAIT_MS      10000
 
@@ -348,6 +354,48 @@ static void test_held(int port)
 	printf("socktest: held: %d bytes, %d more connections\n", total, opened);
 }
 
+/* A connection the server ends with a reset rather than an answer.
+*  poll() says POLLERR and SO_ERROR says why; after that the reset has been
+*  told, so POLLERR is gone, recv() reports the end of the stream and
+*  send() EPIPE, as on Linux. */
+static void test_reset(int port)
+{
+	tos_sockaddr_in sa;
+	int revents;
+	int fd;
+	int rc;
+	int n;
+
+	host_addr(&sa, port);
+
+	fd = tos_socket(TOS_AF_INET, TOS_SOCK_STREAM, 0);
+	check(fd >= 0, "socket() for the reset", fd);
+	if (fd < 0) return;
+
+	rc = tos_connect(fd, &sa, sizeof(sa));
+	check(rc == 0, "connect() for the reset", rc);
+	n = tos_send(fd, RESET_REQUEST, (uint32_t)strlen(RESET_REQUEST), 0);
+	check(n == (int)strlen(RESET_REQUEST), "send() of the request to reset",
+	      n);
+
+	revents = wait_for(fd, TOS_POLLIN);
+	check(revents & TOS_POLLERR, "poll() says POLLERR after the reset",
+	      revents);
+	rc = so_error(fd);
+	check(rc == TOS_ECONNRESET, "SO_ERROR says ECONNRESET", rc);
+
+	revents = wait_for(fd, TOS_POLLIN);
+	check((revents & TOS_POLLHUP) && !(revents & TOS_POLLERR),
+	      "POLLERR is gone once SO_ERROR told it", revents);
+
+	n = tos_recv(fd, page, 16, 0);
+	check(n == 0, "recv() after the reset was told", n);
+	n = tos_send(fd, "x", 1, 0);
+	check(n == -TOS_EPIPE, "send() after the reset was told", n);
+
+	tos_close(fd);
+}
+
 static void test_refused(int port)
 {
 	tos_sockaddr_in sa;
@@ -475,6 +523,7 @@ int main(int argc, char **argv)
 	test_nonblocking(http_port);
 	test_blocking(http_port);
 	test_held(http_port);
+	test_reset(http_port);
 	test_refused(closed_port);
 
 	if (failures != 0)

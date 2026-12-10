@@ -62,6 +62,7 @@ import re
 import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -272,6 +273,8 @@ TERMINAL_COMMANDS = [
 #                 all -- a client that accepted everything would pass every
 #                 other step.
 #   /redir        a 302 from the plain server to the TLS one, followed.
+#   /reset        no answer, a reset instead of one -- for socktest, which
+#                 checks that POLLERR and SO_ERROR agree about it (proc.py).
 #   fputest       two copies of a program filling every XMM and x87 register
 #                 across task switches; both must report OK.
 #
@@ -285,7 +288,8 @@ PAGE_LAST = "line %d of the smoke test page" % PAGE_LINES
 
 
 class _PageHandler(http.server.BaseHTTPRequestHandler):
-    """The test page, whole or chunked, and a redirect to the TLS server."""
+    """The test page, whole or chunked, a redirect to the TLS server, and
+    a connection ended with a reset."""
 
     protocol_version = "HTTP/1.1"
     tls_port = None
@@ -323,6 +327,16 @@ class _PageHandler(http.server.BaseHTTPRequestHandler):
         elif self.path == "/redir" and self.tls_port is not None:
             self._plain(302, b"moved\n", [("Location", "https://10.0.2.2:%d/page"
                                                       % self.tls_port)])
+        elif self.path == "/reset":
+            # SO_LINGER with a time of 0 makes close() send RST instead of
+            # FIN. The descriptor is taken away from the handler first:
+            # socketserver ends every connection with shutdown(SHUT_WR),
+            # which would send a FIN before the reset could go.
+            gone = socket.socket(fileno=self.connection.detach())
+            gone.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                            struct.pack("ii", 1, 0))
+            gone.close()
+            self.close_connection = True
         else:
             self._plain(404, b"not here\n")
 
