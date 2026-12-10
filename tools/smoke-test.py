@@ -388,6 +388,9 @@ class TestServers(object):
         self.note = None
         self.tls_port = None
         self.page_last = PAGE_LAST
+        # The HTTPS server's certificate (PEM), for a step that wants the
+        # guest to trust it -- None when openssl could not make one.
+        self.cert_path = None
 
         silent = _SilentServer()
         self._start(silent)
@@ -414,6 +417,7 @@ class TestServers(object):
                          "https steps are skipped" % why)
             return
 
+        self.cert_path = cert
         secure = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
         secure.socket = context.wrap_socket(secure.socket, server_side=True)
         self._start(secure)
