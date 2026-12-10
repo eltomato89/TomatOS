@@ -108,10 +108,20 @@ extern char text_end[];
 *  base with a bump pointer and are never reclaimed - there is no
 *  vmm_unmap_mmio(). Hardware windows are claimed once during bring-up and kept
 *  for the lifetime of the system, so a free list would be bookkeeping for a
-*  case that does not occur. 16 MiB is room for five framebuffers of the
-*  1024x768x32 size (768 pages, 3 MiB) the console asks for. */
+*  case that does not occur. 16 MiB less 64 KiB is room for a 1920x1080x32
+*  framebuffer (2025 pages, 7.9 MiB) and every device window this kernel
+*  drives, with half of it to spare.
+*
+*  THE TOP 64 KiB ARE NOT HANDED OUT. main.c maps the code of its ring 3
+*  demo there (MMIO_RESERVED_TOP in vmm.h), because that code has to be in
+*  the shared kernel half to be fetchable by a task's first instruction. It
+*  used to sit at 0xFF800000, in the middle of this window, chosen when the
+*  console asked for 3 MiB; the 7.9 MiB of a full HD framebuffer plus the
+*  e1000's registers grew across it and "user" stopped working. A fixed
+*  carve-out at the top, below which the bump pointer stops, cannot be grown
+*  into. */
 /* MMIO_WINDOW_BASE is in vmm.h, next to the limit derived from it. */
-#define MMIO_WINDOW_PAGES  4096u                                    /* 16 MiB */
+#define MMIO_WINDOW_PAGES  ((MMIO_RESERVED_TOP - MMIO_WINDOW_BASE) >> 12)  /* 4080 */
 #define MMIO_DIR_FIRST     (MMIO_WINDOW_BASE >> 22)                 /* 1020 */
 
 /* Where the direct mapping now stops. Physical memory from here up has no

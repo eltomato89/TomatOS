@@ -47,6 +47,12 @@
 *  against. */
 #define MMIO_WINDOW_BASE     0xFF000000u
 
+/* The last 64 KiB of the address space, inside the window's page tables but
+*  never handed out by vmm_map_mmio(): the shell maps the code of its ring 3
+*  demo here (USER_TEXT_VIRT in main.c), and a device window growing into it
+*  is what once broke "user". */
+#define MMIO_RESERVED_TOP    0xFFFF0000u
+
 /* Highest physical address the direct mapping can reach.
 *
 *  THIS USED TO SAY 0x3FFFFFFF, and the 16 MiB it was wrong by is the MMIO
