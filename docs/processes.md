@@ -189,20 +189,25 @@ newlib builds on them.
 
 ## The environment and the stack a program starts with
 
-The default environment is `EXEC_DEFAULT_ENV` in `src/kernel/exec.c`:
+The default environment comes from `config_default_env()` in
+`src/kernel/config.c`; with the shipped settings it is:
 
 ```
 PATH=/BIN
 HOME=/
 TZ=CET-1CEST,M3.5.0,M10.5.0/3
 TERM=tomatos
+LANG=en
 ```
 
-`TZ` is the rule the kernel's own clock follows, so `localtime()` in a
-program and the desktop's clock agree. Programs started from the Terminal
-get this environment. newlib's `crt0` (`user/lib/crt/crt0.c`) falls back
-to the same four when `envp` is empty, so `getenv("TZ")` answers the same
-in every program, however it was started.
+`TZ` and `LANG` are `timezone` and `language` from `/ETC/SYSTEM.CFG`
+([configuration.md](configuration.md)). `TZ` is the rule the kernel's own
+clock follows, so `localtime()` in a program and the desktop's clock agree.
+Programs started from the Terminal get this environment. newlib's `crt0`
+(`user/lib/crt/crt0.c`) falls back to `PATH`, `HOME` and `TERM` when `envp`
+is empty, and fills in a missing `TZ` or `LANG` from kinfo(`TOS_KI_SYSTEM`),
+so `getenv("TZ")` answers the same in every program, however it was
+started.
 
 The kernel puts `argc`, `argv` and `envp` on the program's stack the way a
 C function receives them: a fake return address, `argc`, the `argv`

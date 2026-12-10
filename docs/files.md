@@ -308,13 +308,13 @@ socket `S_IFSOCK | 0777`, a window `S_IFCHR | 0600`.
 ### Timestamps and time zones
 
 FAT stores local time with no zone. The kernel stamps files with its own
-local time, Central European Time with EU summer time, which is a pair of
-constants in `src/kernel/timer.c` (`TIMEZONE_STD_MINUTES`,
-`TIMEZONE_DST_MINUTES`). `stat()` converts the stamp back to UTC seconds
-with the same rule. The hour that happens twice in October is read as
-standard time.
+local time, in the zone `timezone` in `/ETC/SYSTEM.CFG` names -- Central
+European Time with EU summer time unless it says otherwise
+([configuration.md](configuration.md), `src/kernel/tz.c`). `stat()`
+converts the stamp back to UTC seconds with the same rule. The hour that
+happens twice in October is read as standard time.
 
-Every program gets `TZ=CET-1CEST,M3.5.0,M10.5.0/3` by default (see
+Every program gets the same zone in `TZ` by default (see
 [processes.md](processes.md)), so `localtime(&st.st_mtime)` shows the time
 the desktop's clock showed when the file was written. A program that sets a
 different `TZ` changes only how it prints times, not how files are stamped.
