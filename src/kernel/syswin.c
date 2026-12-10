@@ -94,6 +94,25 @@
 *
 *  The poll() channel of a window, &w->ev, is stable for the same reason.
 *
+*  Interrupts off keep other tasks from seeing half a change. They do not
+*  keep the CALLING task from being stopped, and a kill from outside --
+*  kill(), Ctrl+C, "taskmgr -k" -- used to stop it wherever it was. Every
+*  teardown here takes a buffer or a mapping out of its window first and
+*  wipes and frees it afterwards, with interrupts on; a task stopped in
+*  between left up to 8 MiB of frames that nothing named any more, charged
+*  to syswin_bytes for good. So every stretch that holds a buffer, a
+*  reference or a charge only in its locals is marked with
+*  task_nokill_begin()/_end() (system.h), and a kill that comes meanwhile
+*  is carried out at the end of it: kbuf_put(), kwin_client_gone() and
+*  kwin_drop_maps_of() for their own length -- they also run from close()
+*  and from the release of a program that has ended -- and the calls that
+*  build, swap or drop buffers (win_create(), TOS_WIN_RESIZE, wm_map(),
+*  wm_unmap()) for the whole call. None of them waits for anything, so a
+*  kill is late by the time it takes to wipe or map one buffer. The order
+*  the builders keep -- the slot first, the buffer hung in before it is
+*  filled -- still counts for the one thing that stops a task at once: a
+*  fault.
+*
 *  ------------------------------------------------------------------------
 *  The desktop
 *  ------------------------------------------------------------------------
@@ -262,9 +281,9 @@ static int task_ended(int pid, uint32_t gen)
 /* A buffer for w x h pixels, with no frames yet: charged against the cap,
 *  one reference, 0 when the cap or the heap says no. The frames come from
 *  kbuf_fill(), separately, so that a buffer can be hung into its window
-*  BEFORE the slow part -- a program killed while its frames are being
-*  zeroed then leaves a buffer its cleanup can find, rather than a few
-*  megabytes nobody knows about. */
+*  BEFORE the slow part -- a program stopped while its frames are being
+*  zeroed (a fault; a kill waits, see the header) then leaves a buffer its
+*  cleanup can find, rather than a few megabytes nobody knows about. */
 static kbuf *kbuf_new(uint32_t w, uint32_t h)
 {
 	unsigned long irq;
@@ -360,7 +379,12 @@ static void kbuf_ref(kbuf *b)
 /* Drops a reference; the last one gives the frames back. They are wiped on
 *  the way, for the reason vmm_destroy_space() wipes a program's own frames:
 *  what was in a window -- a password being typed, a page of mail -- should
-*  not lie in free memory until somebody reuses it. */
+*  not lie in free memory until somebody reuses it.
+*
+*  Once the count is 0 the frames are named by nothing but this call's
+*  locals, and the wipe takes a while, so a kill waits for the end of it
+*  (see the header). Callers that took b out of a window are in a stretch
+*  of their own already, from before they took it; this one nests. */
 static void kbuf_put(kbuf *b)
 {
 	unsigned long irq;
@@ -369,25 +393,30 @@ static void kbuf_put(kbuf *b)
 
 	if (b == 0) return;
 
+	task_nokill_begin();
+
 	irq = irq_save();
 	b->refs--;
 	last = (b->refs == 0);
 	irq_restore(irq);
 
-	if (!last) return;
-
-	for (i = 0; i < b->pages; i++)
+	if (last)
 	{
-		memset(P2V(b->frames[i]), 0, PAGE_SIZE);
-		pmm_free_frame((void *)b->frames[i]);
+		for (i = 0; i < b->pages; i++)
+		{
+			memset(P2V(b->frames[i]), 0, PAGE_SIZE);
+			pmm_free_frame((void *)b->frames[i]);
+		}
+
+		irq = irq_save();
+		syswin_bytes -= b->wanted * PAGE_SIZE;
+		irq_restore(irq);
+
+		free(b->frames);
+		free(b);
 	}
 
-	irq = irq_save();
-	syswin_bytes -= b->wanted * PAGE_SIZE;
-	irq_restore(irq);
-
-	free(b->frames);
-	free(b);
+	task_nokill_end();
 }
 
 /* ------------------------------------------------------------------ */
@@ -489,7 +518,9 @@ static int kmap_how(const kmap *m)
 }
 
 /* Takes down a mapping that kmap_how() allowed and the caller has already
-*  taken out of its window, with interrupts on. */
+*  taken out of its window, with interrupts on. The caller is inside a
+*  task_nokill_begin() stretch that began before it took m out: from then
+*  until here m's reference is in nothing but the caller's locals. */
 static void kmap_undo(kmap *m, int how)
 {
 	unsigned long irq;
@@ -687,7 +718,11 @@ static int desk_present(void)
 /* The program has let go of the window: closed its last descriptor, or
 *  ended. The window closes -- the desktop hears TOS_WM_CLOSED if it knew
 *  of it -- and the program's buffer and mapping go, as far as kmap_how()
-*  allows from here. A window still being created goes the same way. */
+*  allows from here. A window still being created goes the same way.
+*
+*  One stretch a kill waits for, from before the buffers leave the window
+*  to after the slot may be free: in between they are in b, nb, c and n
+*  and nowhere else. */
 static void kwin_client_gone(kwin *w, uint32_t id)
 {
 	unsigned long irq;
@@ -703,11 +738,14 @@ static void kwin_client_gone(kwin *w, uint32_t id)
 	n.buf = 0;
 	wake = 0;
 
+	task_nokill_begin();
+
 	irq = irq_save();
 
 	if (w->id != id || w->state == KWIN_FREE)
 	{
 		irq_restore(irq);
+		task_nokill_end();
 		return;
 	}
 
@@ -759,12 +797,16 @@ static void kwin_client_gone(kwin *w, uint32_t id)
 	kmap_undo(&n, nh);
 
 	kwin_try_free(w, id);
+
+	task_nokill_end();
 }
 
 /* Every mapping of the window that lives in pid's space, taken down as far
 *  as kmap_how() allows: for a task that is ending, or -- desk_only -- just
 *  the desktop's mapping, for a desktop that is stepping down. That one may
-*  be a program with windows of its own, which it is still drawing into. */
+*  be a program with windows of its own, which it is still drawing into.
+*  A kill waits from before the mappings leave the window to the end, as
+*  in kwin_client_gone(). */
 static void kwin_drop_maps_of(kwin *w, uint32_t id, int pid, int desk_only)
 {
 	unsigned long irq;
@@ -776,6 +818,8 @@ static void kwin_drop_maps_of(kwin *w, uint32_t id, int pid, int desk_only)
 	src[0] = &w->dmap;
 	src[1] = &w->cmap;
 	src[2] = &w->next_map;
+
+	task_nokill_begin();
 
 	irq = irq_save();
 	for (i = 0; i < 3; i++)
@@ -799,6 +843,8 @@ static void kwin_drop_maps_of(kwin *w, uint32_t id, int pid, int desk_only)
 		kmap_undo(&m[i], how[i]);
 
 	kwin_try_free(w, id);
+
+	task_nokill_end();
 }
 
 /* The calling program's window, if fd is one. */
@@ -988,14 +1034,15 @@ static void info_fill(tos_win_info *info, const kmap *m, uint32_t id)
 *  Builds the window in the order that keeps it findable at every step: the
 *  slot first (KWIN_CREATING, owned by the caller), then the buffer hung
 *  into it, then its frames, then the mapping recorded and filled, and the
-*  descriptor last. A program killed anywhere in between leaves a window
-*  syswin_task_gone() finds and takes apart, rather than megabytes of
-*  frames nobody can name.
+*  descriptor last. A program stopped anywhere in between -- by a fault;
+*  a kill waits for the end of the call, see sys_win_create() -- leaves a
+*  window syswin_task_gone() finds and takes apart, rather than megabytes
+*  of frames nobody can name.
 *
 *  The descriptor is close-on-exec: the buffer is mapped into THIS
 *  program's space, and a child that inherited the descriptor would get the
 *  events of a window it cannot draw into. */
-int sys_win_create(struct regs *r)
+static int win_create(struct regs *r)
 {
 	tos_win_create req;
 	tos_win_info info;
@@ -1117,6 +1164,20 @@ fail:
 	return rc;
 }
 
+/* win_create() as one stretch a kill waits for (see the header): it holds
+*  a charge on syswin_bytes before the buffer is hung in, a reference
+*  before the mapping is, and a kfile before the descriptor is installed --
+*  each in a local for a moment, which is a moment too many. */
+int sys_win_create(struct regs *r)
+{
+	int rc;
+
+	task_nokill_begin();
+	rc = win_create(r);
+	task_nokill_end();
+	return rc;
+}
+
 /* TOS_WIN_DAMAGE: the rectangle, clipped to the buffer, joins what the
 *  desktop has not yet been told. */
 static int win_damage(kwin *w, uint32_t uarg)
@@ -1211,7 +1272,11 @@ static int win_title(kwin *w, uint32_t uarg)
 *  -- which it has to anyway, at a new size.
 *
 *  Only the program that made the window may: the buffer is mapped into
-*  the caller's space, and that has to be the space the old one leaves. */
+*  the caller's space, and that has to be the space the old one leaves.
+*
+*  sys_win_ctl() runs it as one stretch a kill waits for: the new buffer
+*  is charged before it is hung in, and the old one is out of the window
+*  and in om and ob until the last line. */
 static int win_resize(kwin *w, uint32_t uarg)
 {
 	tos_win_info info;
@@ -1328,7 +1393,11 @@ int sys_win_ctl(struct regs *r)
 	{
 	case TOS_WIN_DAMAGE: return win_damage(w, arg);
 	case TOS_WIN_TITLE:  return win_title(w, arg);
-	case TOS_WIN_RESIZE: return win_resize(w, arg);
+	case TOS_WIN_RESIZE:
+		task_nokill_begin();
+		rc = win_resize(w, arg);
+		task_nokill_end();
+		return rc;
 	}
 	return -TOS_EINVAL;
 }
@@ -1457,7 +1526,7 @@ int sys_wm_poll(struct regs *r)
 *  desktop's own window region. One mapping per window: a second is
 *  -TOS_EBUSY until wm_unmap() -- which is also how a resize is followed,
 *  unmap and map again. */
-int sys_wm_map(struct regs *r)
+static int wm_map(struct regs *r)
 {
 	tos_wm_map out;
 	unsigned long irq;
@@ -1497,7 +1566,7 @@ int sys_wm_map(struct regs *r)
 		return rc;
 	}
 
-	/* Hung in before it is filled, so a desktop killed half way leaves a
+	/* Hung in before it is filled, so a desktop stopped half way leaves a
 	*  mapping its cleanup knows of. The window may have closed meanwhile;
 	*  the mapping is still taken, and the desktop hears TOS_WM_CLOSED and
 	*  unmaps it like any other. */
@@ -1538,8 +1607,22 @@ int sys_wm_map(struct regs *r)
 	return 0;
 }
 
-/* wm_unmap(id) */
-int sys_wm_unmap(struct regs *r)
+/* wm_map() as one stretch a kill waits for (see the header): the
+*  reference it takes is in b alone until the mapping is hung in, and a
+*  mapping that fails comes back out of the window into m. */
+int sys_wm_map(struct regs *r)
+{
+	int rc;
+
+	task_nokill_begin();
+	rc = wm_map(r);
+	task_nokill_end();
+	return rc;
+}
+
+/* wm_unmap(id). sys_wm_unmap() runs it as one stretch a kill waits for:
+*  the mapping is out of the window and in m until it is taken down. */
+static int wm_unmap(struct regs *r)
 {
 	unsigned long irq;
 	uint32_t id;
@@ -1575,6 +1658,16 @@ int sys_wm_unmap(struct regs *r)
 	kmap_undo(&m, how);
 	kwin_try_free(w, id);
 	return 0;
+}
+
+int sys_wm_unmap(struct regs *r)
+{
+	int rc;
+
+	task_nokill_begin();
+	rc = wm_unmap(r);
+	task_nokill_end();
+	return rc;
 }
 
 /* wm_post(id, const tos_win_event *): an event for the window's program.
