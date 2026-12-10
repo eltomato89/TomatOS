@@ -60,6 +60,8 @@
 #define SYS_BRK     30       /* brk(addr) -> the break, or SYS_ENOMEM       */
 #define SYS_NETOPT  31       /* netopt(option, value) -> previous value     */
 #define SYS_NETSTATE 32      /* netstate(handle, sys_connstate *out)         */
+#define SYS_CONREAD 33       /* conread(&pos, buf, len) -> bytes            */
+#define SYS_CONWRITE 34      /* conwrite(keys, len) -> keys taken           */
 
 #define SYS_NETOPT_NOWAIT 1  /* 1 = network calls answer SYS_EAGAIN         */
 #define SYS_RANDOM_MAX 256   /* most bytes one getrandom call returns       */
@@ -486,6 +488,36 @@ static __inline__ int sys_netopt(int option, int value)
 static __inline__ int sys_netstate(int handle, sys_connstate *out)
 {
 	return syscall2(SYS_NETSTATE, handle, (int)out);
+}
+
+/* --- The console, for a terminal --------------------------------------
+*
+*  What the kernel's console printed, as a stream of bytes, and a way to
+*  type into it: the two ends of a terminal. The desktop's Terminal window is
+*  built on them.
+*
+*  sys_conread() copies what was printed from *pos on, at most len bytes, and
+*  moves *pos past them; it never waits, and 0 means nothing new. Start with
+*  *pos = 0 to get the oldest bytes the kernel still keeps (32 KiB). If *pos
+*  moved by more than the count returned, bytes in between were lost. The
+*  bytes are text in CP437, with \n for "start of the next line", \r, \b,
+*  \t, and two escape sequences: ESC [ fg ; bg m for a colour (ANSI numbers,
+*  30-37 and 90-97 for the text, 40-47 and 100-107 for the background) and
+*  ESC [ 2 J ESC [ H for a cleared screen.
+*
+*  sys_conwrite() types keys into the console, as the keyboard would: Ctrl+C
+*  is 3 and stops what the shell is running. Only the program that has the
+*  screen may type (SYS_EBUSY otherwise), and while it has the screen this is
+*  the console's only keyboard. Answers how many keys were taken; at most 64
+*  per call. */
+static __inline__ int sys_conread(unsigned long *pos, void *buf, int len)
+{
+	return syscall3(SYS_CONREAD, (int)pos, (int)buf, len);
+}
+
+static __inline__ int sys_conwrite(const void *keys, int len)
+{
+	return syscall2(SYS_CONWRITE, (int)keys, len);
 }
 
 /* --- Writing files -----------------------------------------------------

@@ -1170,6 +1170,11 @@ static void sysfb_drop(void)
 		sysfb_unmap_pages(space, bytes);
 
 	fbcon_resume();
+
+	/* The console's keyboard is the physical one again. A shell waiting
+	*  for the Terminal's keys looks again now rather than at its next
+	*  timeout, and redraws its prompt on the screen that just came back. */
+	console_wake();
 }
 
 /* Gives the screen back if the task holding it has ended. The screen's version
@@ -1603,11 +1608,26 @@ static int sys_uptime(struct regs *r)
 *  one key wakes both; the one that loses re-tests, finds nothing and blocks
 *  again. That is the same single key slot the two shared before, with the same
 *  consequence and no new one. */
+/* Ctrl+C never reaches a program as a key. It is the console's request to
+*  stop the program, and the shell, waiting for the program to end, is the
+*  one that acts on it (kb.c, "The console's own keyboard"): a program that
+*  happens to read the key would otherwise swallow it and could not be
+*  stopped while it waits for a line. So the key is noted for the shell and
+*  the read goes on as if it had not come. The Ctrl+R the console hands a
+*  reader when the screen comes back is the shell's business too. */
 static int sys_getch(struct regs *r)
 {
+	unsigned char c;
+
 	(void)r;
 
-	return (int)getch();
+	for(;;)
+	{
+		c = getch();
+		if(c == CON_KEY_INTR) { console_interrupt_note(); continue; }
+		if(c == CON_KEY_REDRAW) continue;
+		return (int)c;
+	}
 }
 
 /* peekch() -- the key that is waiting, or 0 when none is.
@@ -1625,8 +1645,14 @@ static int sys_getch(struct regs *r)
 *  not something introduced here. */
 static int sys_peekch(struct regs *r)
 {
+	unsigned char c;
+
 	(void)r;
-	return (int)getchn();
+
+	/* A Ctrl+C is the shell's, as in sys_getch() above. */
+	c = getchn();
+	if(c == CON_KEY_INTR) { console_interrupt_note(); return 0; }
+	return (int)c;
 }
 
 /* cls() -- clears the screen. No arguments, nothing to validate; scrn.c takes
@@ -3772,6 +3798,106 @@ static int sys_brk(struct regs *r)
 
 
 /* ------------------------------------------------------------------ */
+/* The console for a Terminal window                                   */
+/* ------------------------------------------------------------------ */
+
+/* SYS_CONREAD and SYS_CONWRITE are the two ends of the console a terminal
+*  emulator needs: what the console printed, as a stream of bytes, and keys
+*  to type into it. They exist for the desktop's Terminal window, which shows
+*  the shell while the desktop has the screen; scrn.c ("The console as a
+*  stream") and kb.c ("The console's own keyboard") explain the two halves.
+*
+*  SYS_CONREAD(pos, buf, len) copies what was printed from *pos on and moves
+*  *pos past it. The position is the reader's: the kernel keeps none, so any
+*  number of readers can follow the console, a reader that crashes leaves
+*  nothing behind, and one that starts at 0 gets the oldest bytes still
+*  kept. A position that was overwritten meanwhile also starts at the oldest
+*  byte, and the reader can tell, because *pos then moved by more than the
+*  count returned. Never waits: 0 means nothing new.
+*
+*  SYS_CONWRITE(keys, len) types keys into the console. Only the program that
+*  has the screen may: it is the one the user is typing into, and while it
+*  has the screen the console's keyboard is the queue this fills. Any other
+*  program gets SYS_EBUSY -- typing commands into the shell behind the user's
+*  back is not something a program should be able to do quietly. Answers how
+*  many keys fitted; the rest can be offered again. */
+#define SYS_CON_READ_MAX   4096
+#define SYS_CON_CHUNK       256
+#define SYS_CON_WRITE_MAX    64
+
+static int sys_conread(struct regs *r)
+{
+	unsigned char chunk[SYS_CON_CHUNK];
+	unsigned long pos;
+	unsigned long want;
+	uint32_t posp;
+	uint32_t out;
+	int len;
+	int total;
+	int n;
+
+	posp = (uint32_t)r->ebx;
+	out  = (uint32_t)r->ecx;
+	len  = (int)r->edx;
+
+	if(len < 0) return SYS_EINVAL;
+	if(len > SYS_CON_READ_MAX) len = SYS_CON_READ_MAX;
+	if(!user_range_ok(posp, sizeof(pos), 1)) return SYS_EFAULT;
+	if(!user_range_ok(out, (uint32_t)len, 1)) return SYS_EFAULT;
+
+	pos = *(const unsigned long *)posp;
+	total = 0;
+
+	while(total < len)
+	{
+		n = len - total;
+		if(n > SYS_CON_CHUNK) n = SYS_CON_CHUNK;
+
+		/* Each chunk is asked for from where the last one ended. If the
+		*  stream moved past that meanwhile, the bytes would not join up:
+		*  stop there, and the next call starts over at the oldest byte. */
+		want = pos;
+		n = console_stream_read(&pos, chunk, n);
+		if(total > 0 && pos - (unsigned long)n != want)
+		{
+			pos = want;
+			break;
+		}
+		if(n == 0) break;
+
+		copy_to_user(out + (uint32_t)total, chunk, (uint32_t)n);
+		total += n;
+	}
+
+	copy_to_user(posp, &pos, sizeof(pos));
+	return total;
+}
+
+static int sys_conwrite(struct regs *r)
+{
+	unsigned char keys[SYS_CON_WRITE_MAX];
+	uint32_t in;
+	int len;
+	int i;
+
+	in  = (uint32_t)r->ebx;
+	len = (int)r->ecx;
+
+	if(len < 0) return SYS_EINVAL;
+	if(len == 0) return 0;
+	if(len > SYS_CON_WRITE_MAX) len = SYS_CON_WRITE_MAX;
+	if(!user_range_ok(in, (uint32_t)len, 0)) return SYS_EFAULT;
+	if(sysfb_owner < 0 || sysfb_owner != taskmgr_get_currpid())
+		return SYS_EBUSY;
+
+	for(i = 0; i < len; i++)
+		keys[i] = ((const unsigned char *)in)[i];
+
+	return console_input(keys, len);
+}
+
+
+/* ------------------------------------------------------------------ */
 /* Dispatch                                                            */
 /* ------------------------------------------------------------------ */
 
@@ -3816,7 +3942,9 @@ static syscall_fn syscall_table[SYSCALL_MAX] =
 	sys_getrandom, /* SYS_GETRANDOM 29 */
 	sys_brk,       /* SYS_BRK      30 */
 	sys_netopt,    /* SYS_NETOPT   31 */
-	sys_netstate   /* SYS_NETSTATE 32 */
+	sys_netstate,  /* SYS_NETSTATE 32 */
+	sys_conread,   /* SYS_CONREAD  33 */
+	sys_conwrite   /* SYS_CONWRITE 34 */
 };
 
 /* Returns THE FRAME TO RETURN INTO: the one it was given, or the incoming

@@ -165,6 +165,9 @@ void move_csr(void)
 }
 
 /* Clears the screen */
+/* Further down, with the rest of the stream. */
+static void stream_text(const char *t);
+
 void cls(void)
 {
     unsigned blank;
@@ -196,7 +199,138 @@ void cls(void)
     csr_y = 0;
     move_csr();
 
+    /* The Terminal clears its screen too; its scrollback keeps what was on
+    *  it. See "The console as a stream" below. */
+    stream_text("\033[2J\033[H");
+
     console_unlock(flags);
+}
+
+/* --- The console as a stream -----------------------------------------------
+*
+*  The desktop's Terminal window shows the shell, and it cannot do that by
+*  looking at the console's screen: that screen is as wide as the monitor --
+*  240 columns at 1920x1080 -- and keeps only what fits on it, where a window
+*  of 80 columns needs to wrap lines its own way and to scroll back. So the
+*  console also keeps what it was told, as a stream of bytes, and the
+*  Terminal reads the stream (SYS_CONREAD) and lays it out itself, the way a
+*  terminal emulator reads what a program writes to it.
+*
+*  The stream is taken in putch(), right after the serial mirror and for the
+*  same reason: it is the one place every character passes through, once.
+*  What a screen shows besides characters is written into it the way a
+*  terminal expects it, as escape sequences: a change of colour before the
+*  next character it applies to (ESC [ fg ; bg m, the colours mapped from
+*  VGA's order to ANSI's), and cls() as ESC [ 2 J ESC [ H. Nothing else is
+*  ever sent, so a reader needs those two, \n, \r, \b and \t -- \n meaning
+*  "start of the next line", as it does on this console. An ESC a program
+*  prints itself is dropped, and so is every other control code the console
+*  ignores: a binary file shown with cat must not be able to clear the
+*  window or recolour it.
+*
+*  It is a ring, and old bytes are overwritten by new ones. A reader keeps
+*  its own position, so a Terminal that was closed for a while and opens
+*  again starts with the last CON_STREAM_SIZE bytes, and one that falls
+*  behind loses the oldest bytes rather than holding the console up. The
+*  status bar does not come through putch() and is not in the stream, which
+*  is right for a window that has a menu bar with a clock of its own.
+*
+*  Positions count bytes since boot in an unsigned long. They wrap after
+*  4 GiB of output, which at the rate a shell prints is beyond the life of
+*  a session. */
+#define CON_STREAM_SIZE 32768u          /* a power of two                    */
+
+static unsigned char con_stream[CON_STREAM_SIZE];
+static unsigned long con_stream_head;   /* bytes ever written                */
+static int           con_stream_attr = -1;  /* the colour last announced    */
+
+/* VGA colour numbers in ANSI's order: VGA counts blue, green, cyan, red,
+*  ANSI red, green, yellow, blue. */
+static const unsigned char vga_to_ansi[8] = { 0, 4, 2, 6, 1, 5, 3, 7 };
+
+static void stream_byte(unsigned char c)
+{
+	con_stream[con_stream_head & (CON_STREAM_SIZE - 1)] = c;
+	con_stream_head++;
+}
+
+static void stream_text(const char *t)
+{
+	while(*t) stream_byte((unsigned char)*t++);
+}
+
+static void stream_number(int n)
+{
+	if(n >= 100) stream_byte((unsigned char)('0' + n / 100));
+	if(n >= 10)  stream_byte((unsigned char)('0' + (n / 10) % 10));
+	stream_byte((unsigned char)('0' + n % 10));
+}
+
+/* Announces the colour the next character is drawn in, if it changed. Done
+*  lazily, per character, rather than in settextcolor(): a program that sets
+*  a colour and prints nothing in it costs no bytes, and settextcolor() needs
+*  no lock of its own. Interrupts are off: the caller holds the console. */
+static void stream_colour(void)
+{
+	int fg;
+	int bg;
+
+	if(attrib == con_stream_attr) return;
+	con_stream_attr = attrib;
+
+	fg = attrib & 0x0F;
+	bg = (attrib >> 4) & 0x0F;
+
+	stream_text("\033[");
+	stream_number(((fg & 8) ? 90 : 30) + vga_to_ansi[fg & 7]);
+	stream_byte(';');
+	stream_number(((bg & 8) ? 100 : 40) + vga_to_ansi[bg & 7]);
+	stream_byte('m');
+}
+
+static void stream_putch(unsigned char c)
+{
+	if(c >= ' ')
+	{
+		stream_colour();
+		stream_byte(c);
+	}
+	else if(c == '\n' || c == '\r' || c == '\b' || c == '\t')
+	{
+		stream_byte(c);
+	}
+}
+
+int console_stream_read(unsigned long *pos, unsigned char *buf, int len)
+{
+	unsigned long head;
+	unsigned long from;
+	unsigned long oldest;
+	unsigned int flags;
+	int n;
+	int i;
+
+	flags = console_lock();
+
+	head = con_stream_head;
+	oldest = (head > CON_STREAM_SIZE) ? head - CON_STREAM_SIZE : 0;
+	from = *pos;
+
+	/* A position that is gone, or one from the future (a reader's own
+	*  mistake), starts at the oldest byte still here. The subtraction is
+	*  unsigned, which makes both one test. */
+	if(head - from > head - oldest) from = oldest;
+
+	n = (int)(head - from);
+	if(n > len) n = len;
+
+	for(i = 0; i < n; i++)
+		buf[i] = con_stream[(from + (unsigned long)i) & (CON_STREAM_SIZE - 1)];
+
+	*pos = from + (unsigned long)n;
+
+	console_unlock(flags);
+	return n;
 }
 
 /* --- The serial mirror ----------------------------------------------------
@@ -260,6 +394,7 @@ void putch(unsigned char c)
     flags = console_lock();
 
     serial_console_putc(c);
+    stream_putch(c);
 
     att = attrib << 8;
     cols = screen_cols();
