@@ -93,7 +93,7 @@ mentioned in the stream's report, or it goes through me.
 |---|---|
 | **A** files, FAT, long names | `src/fs/fat.c`, `src/include/fat.h`, `src/kernel/sysfile.c`, the `image_*` part of `exec.c`, `user/fstest/`, `mk/files.mk`, `tools/smoke_steps/files.py` |
 | **B** console, poll, processes, sockets | `src/kernel/fdcon.c`, `tty.c`, `syspoll.c`, `sysproc.c`, `syssock.c`, `src/drivers/input/kb.c`, the network part of `syscall.c` (moves into `syssock.c`), `user/{proctest,ttytest,socktest}/`, `mk/proc.mk`, `tools/smoke_steps/proc.py` |
-| **C** newlib, crt0, libtomatos | `tools/build-newlib.sh`, `mk/newlib.mk`, `mk/user-link.mk`, `user/user.ld`, `user/lib/crt/`, `user/lib/tomatos/`, `user/libc-include/`, `third_party/newlib/`, `tools/docker/`, `.github/workflows/build.yml`, `user/nltest/`, `tools/smoke_steps/libc.py`, `docs/libc.md` |
+| **C** newlib, crt0, libtomatos (merged) | `tools/build-newlib.sh`, `mk/newlib.mk`, the flavour switch and link rule in the `Makefile`, `user/user.ld`, `user/lib/crt/`, `user/lib/tomatos/`, `user/libc-include/`, `third_party/newlib/`, `tools/docker/`, `.github/workflows/build.yml`, `user/nltest/`, `tools/smoke_steps/libc.py`, `docs/libc.md` |
 | **D** windows | `src/kernel/syswin.c`, `sys_input()` in `syscall.c`, `run_wait()` in `main.c`, `user/gui/`, `user/lib/gfx*`, `mk/gfx.mk`, `user/lib/tomatos/twin.c`, `user/wdemo/`, `mk/win.mk`, `tools/smoke_steps/win.py` |
 
 The core (`proc.c`, `proc.h`, `tasks.c`, `abi.h`, `sysimpl.h`, `uaccess.h`,
@@ -119,6 +119,21 @@ checked, small stack frames. In addition:
 - **Errors are `-TOS_Exxx`**, never a bare -1, in every call from 40 up.
 - **Keep the repo's comment style:** say *why*, in full sentences, at the
   place where a reader would ask.
+
+## Open items for the cleanup (E)
+
+Collected from the streams' reports, so that nothing gets lost:
+
+- **Calls libtomatos still takes from the legacy header.** exit (0),
+  getpid (2), fsinfo (10), sysinfo (28), getrandom (29) and brk (30) have
+  no `TOS_SYS_*` name yet, so libtomatos includes `user/include/syscall.h`
+  for them. None of them is in the list of calls to retire. Give them names
+  in `abi.h` under their existing numbers, then drop the include.
+- **`isatty()` fallback.** `user/lib/tomatos/syscalls.c` treats a
+  character device as a terminal when TCGETS fails with ENOTTY. Remove the
+  fallback once the console answers TCGETS (stream B).
+- **twin.c.** Move it from `user/lib/twin/` into `user/lib/tomatos/`; that
+  directory's wildcard adds it to libtomatos.a.
 
 ## How a stream finishes
 
