@@ -113,6 +113,11 @@ static udp_binding udp_bindings[UDP_MAX_BINDINGS];
 static uint8_t      udp_tx_packet[UDP_HDR_LEN + UDP_MAX_PAYLOAD];
 static volatile int udp_tx_busy = 0;
 
+void udp_tx_reset(void)
+{
+    udp_tx_busy = 0;
+}
+
 /* Counters. Every datagram that reaches udp_receive() ends up in exactly
 *  one of the two receive counters, so the pair adds up to what IP handed
 *  us: stat_rx counts the ones delivered to a handler, stat_drop everything

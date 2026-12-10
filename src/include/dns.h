@@ -94,6 +94,13 @@ extern void dns_lookup_abandon(void);
 /* The same for a task that is ending, named by pid. */
 extern void dns_release_task(int pid);
 
+/* The calling task found name in the cache. If the resolver is its, for that
+*  name, it is done with it: the drain task's dns_poll() finished the lookup
+*  and cached the answer before the owner came back to collect it, and
+*  without this the resolver would stay taken -- every other task answered
+*  DNS_BUSY -- until the uncollected timeout. */
+extern void dns_lookup_collected(const char *name);
+
 /* Drives the retransmission timer and gives up when the attempts are used up.
 *  dns_lookup() calls it on every step, and the network's drain task calls it
 *  in between (net.c, NET_TIMER_MS), so a lookup moves on whether or not its
