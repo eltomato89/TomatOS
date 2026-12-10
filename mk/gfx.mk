@@ -28,8 +28,9 @@
 #                apps draw the same icons.
 #
 # None of it is in libtomatos.a, which every program links: only the
-# programs that draw -- the desktop and gfxtest here, wdemo in mk/win.mk --
-# name it in USER_LIBS_<name>. Its objects are compiled by the Makefile's user rule,
+# programs that draw -- the desktop and its apps in mk/apps.mk, which link
+# libtk ahead of it, gfxtest here, and wdemo in mk/win.mk -- name it in
+# USER_LIBS_<name>. Its objects are compiled by the Makefile's user rule,
 # with the programs' own flags, and go on USER_MK_OBJS like any fragment's,
 # so that their dependency files are read and newlib's stamp rebuilds them.
 
@@ -39,7 +40,6 @@ LIBGFX_OBJS := $(USER_OBJ_DIR)/lib/gfxdraw.o $(USER_OBJ_DIR)/lib/gfxscreen.o \
 LIBGFX_A    := $(USER_OBJ_DIR)/libgfx.a
 
 USER_MK_OBJS  += $(LIBGFX_OBJS)
-USER_LIBS_gui := $(LIBGFX_A)
 
 $(LIBGFX_A): $(LIBGFX_OBJS)
 	@echo "  AR/U    $@"

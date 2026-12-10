@@ -11,7 +11,8 @@
 # Every app links libtk.a and then libgfx.a (mk/gfx.mk), in that order,
 # because libtk calls into libgfx. USER_LIBS_<app> is a recursive variable
 # ("="): this file is read before mk/gfx.mk, and LIBGFX_A is only known
-# once that one has been.
+# once that one has been. The desktop's own link line is here too, for
+# the same reason: it links libtk ahead of libgfx as well.
 #
 # THE WORDS. Each app's texts are /SHARE/LANG/<L>/<APP>.TXT, libtk's own
 # TK.TXT and the desktop's DESKTOP.TXT, and the English file of each is
@@ -52,3 +53,9 @@ $(eval $(call tk_app,clock,CLOCK))
 $(eval $(call tk_app,activity,ACTIVITY))
 $(eval $(call tk_app,about,ABOUT))
 $(eval $(call tk_app,welcome,WELCOME))
+
+# The desktop: libtk for the theme, the helpers and the formats, its words
+# in DESKTOP.TXT for every object in user/gui.
+USER_LIBS_gui = $(LIBTK_A) $(LIBGFX_A)
+$(patsubst $(USER_DIR)/%.c,$(USER_OBJ_DIR)/%.o,$(wildcard $(USER_DIR)/gui/*.c)): \
+	$(APPS_STRINGS)/strings_DESKTOP.h

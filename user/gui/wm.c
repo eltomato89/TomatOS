@@ -3,22 +3,23 @@
 *        everything a window does by itself: its frame and shadow, the
 *        traffic lights, being dragged, minimised, zoomed and closed.
 *
-*  ONE WINDOW PER APP. Each app has at most one window, so a window is
-*  named by its app and the whole model is an array indexed by app plus a
-*  Z order. That is a real limitation -- two Files windows side by side
-*  would be useful -- and it is the one that keeps every app's state a
-*  handful of statics in its own file instead of a structure per window
-*  that something would have to allocate.
+*  ONE WINDOW FOR THE TERMINAL, the desktop's own, named by its index
+*  (APP_TERM) in an array plus a Z order.
 *
 *  AND ONE PER CLIENT SLOT. Since v0.8 other programs have windows too, and
-*  the same arrays hold them past the apps (APP_COUNT .. APP_MAX - 1, see
-*  ui.h). To everything in this file they are windows like any other --
-*  placed, raised, dragged, minimised the same way -- with three
-*  differences, each of them a question of who decides: what is inside is
-*  the program's picture, which clients.c copies in; what happens inside
-*  (presses, drags, keys) is handed to the program rather than to an app's
-*  functions; and the close button ASKS the program (wm_ask_close()), which
-*  closes its window itself or does not.
+*  since v0.9 every other app is such a program; the same arrays hold them
+*  past the Terminal (APP_COUNT .. APP_MAX - 1, see ui.h). To everything in
+*  this file they are windows like any other -- placed, raised, dragged,
+*  minimised the same way -- with four differences, each of them a
+*  question of who decides: what is inside is the program's picture, which
+*  clients.c copies in; what happens inside (presses, drags, keys) is
+*  handed to the program rather than to the Terminal's functions; the
+*  close button ASKS the program (wm_ask_close()), which closes its window
+*  itself or does not; and zooming asks it for a new size
+*  (clients_resize_req()), which it follows by resizing its buffer.
+*
+*  HOW A WINDOW LOOKS is the program's wish (TOS_WIN_F_*): dark chrome,
+*  the zoom button, no title text. The desktop honours all three.
 *
 *  FOCUS is the frontmost visible window, unless the desktop was clicked
 *  last, which gives the menu bar to the desktop the way clicking the
@@ -31,13 +32,12 @@
 *  reach of its shadow on every side (SHADOW_L/R/T/B in ui.h). Damaging the
 *  frame alone would leave a ghost of the shadow behind on every move.
 *
-*  THE ROUNDED CORNERS ARE THE APPS' BUSINESS TOO. An app paints its body
-*  inside a clip rectangle, and a rectangle cannot follow a rounded corner;
-*  so the frame is filled with the body colour, rounded, before the app
-*  paints, and an app that colours a strip along the bottom edge does it
-*  with wm_fill_frame(), which fills the frame's own rounded shape clipped
-*  to the strip. That is the same trick the title bar uses on its top
-*  corners.
+*  THE ROUNDED CORNERS. A window's body is painted inside a clip
+*  rectangle, and a rectangle cannot follow a rounded corner; so the frame
+*  is filled with the body colour, rounded, before the body is painted, and
+*  a program's picture is copied in short of the bottom corners
+*  (clients_paint()). The title bar is the frame's own rounded shape
+*  clipped to the bar (fill_frame()).
 */
 #include "ui.h"
 
@@ -251,29 +251,13 @@ void wm_focus_desktop(void)
 *  given as a fraction (in thousandths) of the free space around it in the
 *  work area, so that at 1920x1080 the apps spread out -- the Clock top
 *  left, the Calculator right, Activity bottom right -- and on a small
-*  screen they still land inside it. A window that would sit exactly where
+*  screen they still land inside it. The Terminal's is in its descriptor,
+*  an app's in its .APP file ("place"), and a window apps.c cannot name
+*  opens a little above the middle. A window that would sit exactly where
 *  another one already is steps down and right, so that two are never
-*  mistaken for one. After that a window opens where it was closed, the
-*  way a Mac remembers it.
-*
-*  A program's window has no home of its own: it opens a little above the
-*  middle, and the cascade below keeps a second one from hiding the first.
-*  Its slot forgets the place when the window closes -- the next program
-*  in that slot is somebody else. */
-static const short home[APP_COUNT][2] =
-{
-	{ 280, 260 },   /* APP_FILES    */
-	{ 780, 200 },   /* APP_CALC     */
-	{ 130,  90 },   /* APP_CLOCK    */
-	{ 860, 920 },   /* APP_ACTIVITY */
-	{ 500, 300 },   /* APP_HELP     */
-	{ 500, 280 },   /* APP_ABOUT    */
-	{ 380, 420 },   /* APP_TERM     */
-};
-
-#define CLIENT_HOME_X  500
-#define CLIENT_HOME_Y  380
-
+*  mistaken for one. After that the Terminal opens where it was closed,
+*  the way a Mac remembers it; a client's slot forgets the place when the
+*  window closes -- the next program in that slot is somebody else. */
 static int placed[APP_MAX];
 
 static void place(int a)
@@ -282,8 +266,8 @@ static void place(int a)
 	gfx_rect area;
 	int w = d->body_w;
 	int h = d->body_h + d->bar_h;
-	int hx = IS_CLIENT(a) ? CLIENT_HOME_X : home[a][0];
-	int hy = IS_CLIENT(a) ? CLIENT_HOME_Y : home[a][1];
+	int hx = d->home_x;
+	int hy = d->home_y;
 	int moved = 1;
 	int tries;
 	int i;
@@ -459,6 +443,11 @@ void wm_zoom(int a)
 		win[a].zoomed = 1;
 	}
 	wm_damage(a);
+
+	/* A program draws its own body: it is asked for a buffer of the new
+	*  size, and until it has one the frame shows the rest empty. */
+	if(IS_CLIENT(a))
+		clients_resize_req(a, win[a].r.w, win[a].r.h - bar_h(a));
 }
 
 /* Tab: the window at the back comes to the front, so repeated presses walk
@@ -534,11 +523,6 @@ int wm_press(int x, int y, int clicks)
 			btn_which = l;
 			btn_inside = 1;
 			wm_damage_bar(a);
-			return 1;
-		}
-		if(d->bar_press && d->bar_press(x - win[a].r.x, y - win[a].r.y))
-		{
-			body_app = a;           /* the release goes to the app */
 			return 1;
 		}
 		if(clicks == 2 && (d->flags & APPF_ZOOM))
@@ -680,20 +664,6 @@ int wm_key(int key)
 	return 0;
 }
 
-void wm_tick(int now_ms)
-{
-	int i;
-	int a;
-
-	for(i = 0; i < nz; i++)
-	{
-		a = zord[i];
-		if(!win[a].minimized && app_get(a)->tick)
-			app_get(a)->tick(now_ms);
-	}
-}
-
-
 /* ------------------------------------------------------------------ */
 /* Painting                                                            */
 /* ------------------------------------------------------------------ */
@@ -732,11 +702,10 @@ static void paint_light(gfx_surface *c, int a, int i, int coloured,
 	}
 }
 
-/* The frame's own rounded shape, filled, but only inside (x, y, w, h): an
-*  app's way of colouring a strip along an edge without squaring off the
-*  corner it touches. */
-void wm_fill_frame(gfx_surface *c, int a, int x, int y, int w, int h,
-                   gfx_color colour, int alpha)
+/* The frame's own rounded shape, filled, but only inside (x, y, w, h): a
+*  strip along an edge without squaring off the corner it touches. */
+static void fill_frame(gfx_surface *c, int a, int x, int y, int w, int h,
+                       gfx_color colour, int alpha)
 {
 	gfx_rect saved;
 
@@ -781,7 +750,7 @@ static void paint_window(gfx_surface *c, int a, int active)
 	bar_rect(a, &bar);
 	if(clip_hits(c, bar.x, bar.y, bar.w, bar.h))
 	{
-		wm_fill_frame(c, a, bar.x, bar.y, bar.w, bar.h,
+		fill_frame(c, a, bar.x, bar.y, bar.w, bar.h,
 		              dark ? COL_DARK_TITLE :
 		              (active ? COL_TITLE_ON : COL_TITLE_OFF), 255);
 		gfx_fill_rect_a(c, bar.x, bar.y + bar.h - 1, bar.w, 1,
@@ -791,14 +760,7 @@ static void paint_window(gfx_surface *c, int a, int active)
 			paint_light(c, a, i, active || hovered, hovered,
 			            i < 2 || (d->flags & APPF_ZOOM));
 
-		if(d->paint_bar)
-		{
-			gfx_clip_get(c, &saved);
-			gfx_clip_intersect(c, bar.x, bar.y, bar.w, bar.h);
-			d->paint_bar(c, &bar, active);
-			gfx_clip_set(c, saved.x, saved.y, saved.w, saved.h);
-		}
-		else if(!(d->flags & APPF_NO_TITLE))
+		if(!(d->flags & APPF_NO_TITLE))
 		{
 			tw = gfx_font_width(gfx_font_get(GFX_FONT_UI_BOLD), app_title(a));
 			gfx_font_text_fit(c, gfx_font_get(GFX_FONT_UI_BOLD),

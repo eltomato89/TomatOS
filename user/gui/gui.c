@@ -4,6 +4,23 @@
 *        ui.h says which file owns which part of the screen.
 *
 *  ------------------------------------------------------------------------
+*  The apps are programs
+*  ------------------------------------------------------------------------
+*  Since v0.9 every app but the Terminal is a program of its own in /BIN
+*  -- files, calc, clock, activity, about, welcome -- with a window from
+*  the kernel, which this program shows like any other program's
+*  (clients.c). The dock and the menus start them, or bring the window of
+*  one already running to the front (apps.c). They end when the desktop
+*  does: the kernel tells every window's program that the desktop is gone,
+*  and libtk's loop takes that as its cue (tomatos/tk.h).
+*
+*  The desktop starts the welcome window when it comes up, or opens the
+*  Terminal instead when it is asked to with -t or "terminal = yes" in
+*  /ETC/DESKTOP.CFG -- the smoke test types into the Terminal, and the
+*  welcome window arriving a moment later would take the keys from it.
+*  "-l de" sets LANG for the desktop and for every program it starts.
+*
+*  ------------------------------------------------------------------------
 *  What is actually hard here
 *  ------------------------------------------------------------------------
 *  Drawing a window is gfxaa.c's problem and it is solved. The window system
@@ -71,6 +88,7 @@
 *  waits for it however long that is (run_wait() in src/kernel/main.c), so
 *  the desktop keeps the keyboard until it gives the screen back.
 */
+#include <stdlib.h>
 #include "ui.h"
 
 
@@ -92,14 +110,13 @@
 /* The most a burst of events may hold a frame back. */
 #define GUI_FRAME_MS    16
 
-/* The periodic tick: the clock, Activity's numbers. */
+/* The periodic tick: the menu bar's clock and network. */
 #define GUI_TICK_MS    100
 
 /* Two presses this close in time and space are a double click. */
 #define GUI_DCLICK_MS  500
 #define GUI_DCLICK_PX    4
 
-#define GUI_BENCH_ROUNDS 2
 
 
 /* ------------------------------------------------------------------ */
@@ -113,11 +130,10 @@ int ptr_y;
 int ptr_buttons;
 
 unsigned long gui_frames;
-unsigned long gui_last_bytes;
-unsigned long gui_min_bytes = ~0ul;
-int gui_bench_blit_us;
-int gui_bench_paint_us;
 
+tos_strtab desk_str = TOS_STRTAB_INIT(DESKTOP);
+
+static unsigned long gui_min_bytes = ~0ul;
 static unsigned long gui_flush_bytes;
 static unsigned long gui_flush_rects;
 static int           gui_flush_ms;
@@ -134,34 +150,6 @@ static int           press_clicks;
 /* Helpers                                                             */
 /* ------------------------------------------------------------------ */
 
-/* The kernel's monotonic clock counts milliseconds since boot and never
-*  steps, which is what the legacy uptime call answered too; only the
-*  arithmetic to a single number is here. Truncated to 32 bits first, so
-*  that the wrap ui.h promises is the same wrap on every turn. */
-int now_ms(void)
-{
-	struct timespec ts;
-
-	if(clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
-		return 0;
-	return (int)((uint32_t)ts.tv_sec * 1000u +
-	             (uint32_t)ts.tv_nsec / 1000000u);
-}
-
-int clampi(int v, int lo, int hi)
-{
-	if(v < lo)
-		return lo;
-	if(v > hi)
-		return hi;
-	return v;
-}
-
-int rect_has(const gfx_rect *r, int x, int y)
-{
-	return x >= r->x && x < r->x + r->w && y >= r->y && y < r->y + r->h;
-}
-
 void damage(int x, int y, int w, int h)
 {
 	gfx_damage(x, y, w, h);
@@ -170,72 +158,6 @@ void damage(int x, int y, int w, int h)
 void damage_r(const gfx_rect *r)
 {
 	gfx_damage(r->x, r->y, r->w, r->h);
-}
-
-int clip_hits(const gfx_surface *c, int x, int y, int w, int h)
-{
-	return x < c->clip.x + c->clip.w && x + w > c->clip.x &&
-	       y < c->clip.y + c->clip.h && y + h > c->clip.y &&
-	       w > 0 && h > 0;
-}
-
-void text_centre(gfx_surface *c, const gfx_font *f, int cx, int baseline,
-                 const char *t, gfx_color col)
-{
-	gfx_font_text(c, f, cx - gfx_font_width(f, t) / 2, baseline, t, col);
-}
-
-void text_right(gfx_surface *c, const gfx_font *f, int right, int baseline,
-                const char *t, gfx_color col)
-{
-	gfx_font_text(c, f, right - gfx_font_width(f, t), baseline, t, col);
-}
-
-/* Word wrapping: as many whole words per line as fit in w, breaking inside
-*  a word only when the word alone is wider than the line. y is the top of
-*  the first line. With c == 0 nothing is drawn and only the height is
-*  worked out, which is how a window sizes itself to its text. Returns the
-*  height used. Lines outside the clip window are measured but not drawn. */
-int text_wrap(gfx_surface *c, const gfx_font *f, int x, int y, int w,
-              const char *t, gfx_color col, int line_h)
-{
-	const char *p = t;
-	int n;
-	int k;
-	int top = y;
-
-	while(*p)
-	{
-		while(*p == ' ')
-			p++;
-		if(*p == '\0')
-			break;
-
-		n = gfx_font_fit(f, p, -1, w);
-		if(n == 0)
-		{
-			/* Not even one character fits: take one anyway, or the
-			*  loop would never move. */
-			const char *q = p;
-			gfx_utf8_next(&q);
-			n = (int)(q - p);
-		}
-		else if(p[n] != '\0' && p[n] != ' ')
-		{
-			for(k = n; k > 0 && p[k] != ' '; k--)
-				;
-			if(k > 0)
-				n = k;
-		}
-
-		if(c && clip_hits(c, x, y, w, line_h))
-			gfx_font_text_n(c, f, x, y + f->ascent, p, n, col);
-
-		p += n;
-		y += line_h;
-	}
-
-	return y - top;
 }
 
 
@@ -294,7 +216,6 @@ static void gui_frame(void)
 	gui_frames++;
 	gui_flush_rects += (unsigned long)n;
 	gui_flush_bytes += bytes;
-	gui_last_bytes = bytes;
 	if(bytes > 0 && bytes < gui_min_bytes)
 		gui_min_bytes = bytes;
 }
@@ -350,7 +271,7 @@ void gui_action(int action, int arg)
 	switch(action)
 	{
 		case ACT_ABOUT:
-			wm_open(APP_ABOUT);
+			apps_open_id("about", 0);
 			break;
 		case ACT_CONSOLE:
 			gui_running = 0;
@@ -364,7 +285,7 @@ void gui_action(int action, int arg)
 				wm_ask_close(f);
 			break;
 		case ACT_OPEN_DISK:
-			files_show("/");
+			apps_open_id("files", "/");
 			break;
 		case ACT_MINIMIZE:
 			if(f >= 0)
@@ -378,17 +299,16 @@ void gui_action(int action, int arg)
 			wm_front_all();
 			break;
 		case ACT_RAISE:
-			/* From the Window menu, which lists programs' windows too --
-			*  but only open ones: a client slot is not something to open. */
-			if((arg >= 0 && arg < APP_COUNT) || wm_is_open(arg))
-				wm_open(arg);
-			break;
-		case ACT_OPEN:
-			if(arg >= 0 && arg < APP_COUNT)
+			/* From the Window menu, which lists only open windows: a
+			*  client slot is not something to open. */
+			if(wm_is_open(arg))
 				wm_open(arg);
 			break;
 		case ACT_HELP:
-			wm_open(APP_HELP);
+			apps_open_id("welcome", 0);
+			break;
+		case ACT_CLOCK:
+			apps_open_id("clock", 0);
 			break;
 		case ACT_NEW_DEMO:
 			clients_new_demo();
@@ -496,27 +416,6 @@ static void on_event(const tos_input_event *ev)
 /* Startup                                                             */
 /* ------------------------------------------------------------------ */
 
-/* Times the two expensive things, so Activity can report numbers rather
-*  than adjectives. By repetition, because now_ms() counts milliseconds.
-*  The canvas already holds the finished picture, so blitting it again and
-*  repainting it again changes nothing anybody can see. */
-static void benchmark(void)
-{
-	gfx_surface *c = gfx_canvas();
-	int t0;
-	int i;
-
-	t0 = now_ms();
-	for(i = 0; i < GUI_BENCH_ROUNDS; i++)
-		gfx_blit(0, 0, c->w, c->h);
-	gui_bench_blit_us = ((now_ms() - t0) * 1000) / GUI_BENCH_ROUNDS;
-
-	t0 = now_ms();
-	for(i = 0; i < GUI_BENCH_ROUNDS; i++)
-		paint_scene(c);
-	gui_bench_paint_us = ((now_ms() - t0) * 1000) / GUI_BENCH_ROUNDS;
-}
-
 /* Why there is no picture, in terms the person at the machine can act on.
 *  TOS_ENODEV is not a fault: it is how "make run" boots. rc is what
 *  gfx_open() answered, -TOS_Exxx. */
@@ -565,9 +464,10 @@ static void explain_no_screen(int rc)
 static int usage(const char *why)
 {
 	printf("gui: %s\n", why);
-	printf("Syntax: gui [-l en|de] [-t]\n");
-	printf("        -l   the language of the desktop, English by default\n");
-	printf("        -t   open the Terminal as well as the welcome window\n");
+	printf("Syntax: gui [-l LANG] [-t]\n");
+	printf("        -l   the language of the desktop and its apps (en, de),\n");
+	printf("             $LANG by default\n");
+	printf("        -t   open the Terminal instead of the welcome window\n");
 	printf("        Escape gives the screen back.\n");
 	return GUI_FAILED;
 }
@@ -583,7 +483,6 @@ int main(int argc, char **argv)
 	gfx_surface *c;
 	int rc;
 	int i;
-	int lang;
 	int next_tick;
 	int last_flush;
 	int now;
@@ -598,18 +497,24 @@ int main(int argc, char **argv)
 			with_term = 1;
 			continue;
 		}
+		/* The language is $LANG's, for this program and every app it
+		*  starts: they inherit the environment (posix_spawn() in
+		*  apps.c). A language without files is English, word by word. */
 		if(strcmp(argv[i], "-l") == 0 && i + 1 < argc)
 		{
-			lang = strings_lang_by_name(argv[++i]);
-			if(lang < 0)
-				return usage("there is no such language here.");
-			strings_set_lang(lang);
+			i++;
+			if(strlen(argv[i]) < 2 || strlen(argv[i]) > 15)
+				return usage("a language is two letters, like en or de.");
+			setenv("LANG", argv[i], 1);
 		}
 		else
 		{
 			return usage("unexpected argument.");
 		}
 	}
+
+	tos_strtab_load(&desk_str, 0);
+	tk_lang_init();
 
 	rc = gfx_open();
 	if(rc < 0)
@@ -627,12 +532,14 @@ int main(int argc, char **argv)
 	/* In this order: the wallpaper cache and the clock first, because the
 	*  menu bar's layout measures the clock; the dock before the windows,
 	*  because a window is placed in the space above it. */
+	apps_load();
+	if(apps_terminal_first())
+		with_term = 1;
 	desk_init(c);
 	dock_layout();
 	wm_init();
 	menu_layout();
 
-	wm_open(APP_HELP);
 	if(with_term)
 		wm_open(APP_TERM);
 	gui_check_focus();
@@ -650,7 +557,10 @@ int main(int argc, char **argv)
 	*  not the console is on the screen. */
 	printf("gui: desktop up %dx%dx%lu\n", scr_w, scr_h, gfx_screen()->bpp);
 
-	benchmark();
+	/* After the first frame, so that nothing the welcome window costs
+	*  delays it; its window arrives through clients_pump() like any. */
+	if(!with_term)
+		apps_open_id("welcome", 0);
 
 	now = now_ms();
 	next_tick = now + GUI_TICK_MS;
@@ -675,7 +585,6 @@ int main(int argc, char **argv)
 		if(now - next_tick >= 0)
 		{
 			desk_tick(now);
-			wm_tick(now);
 			next_tick = now + GUI_TICK_MS;
 		}
 

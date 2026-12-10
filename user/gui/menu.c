@@ -14,7 +14,9 @@
 *  titles opens theirs, so a menu bar is browsed by sweeping along it.
 *
 *  The items are built when a menu opens rather than kept: the Window menu
-*  lists the windows that exist now, the app menu names the app in front,
+*  lists the windows that exist now, the app menu names the app in front
+*  and offers to quit it -- since v0.9 the apps are programs, and their
+*  own menus are gone with the desktop's knowledge of them --
 *  and "Close Window" is greyed out when there is nothing to close. A
 *  disabled item is shown, not hidden -- the Edit menu is all disabled,
 *  because there is no clipboard, and an honest grey says so where a
@@ -72,17 +74,17 @@ static const char *front_name(void)
 {
 	int a = app_in_front();
 
-	return (a >= 0) ? app_name(a) : S(STR_DESKTOP);
+	return (a >= 0) ? app_name(a) : S(STR_DESKTOP_DESKTOP);
 }
 
 static const char *title_text(int t)
 {
 	switch(t)
 	{
-		case MENU_FILE:   return S(STR_M_FILE);
-		case MENU_EDIT:   return S(STR_M_EDIT);
-		case MENU_WINDOW: return S(STR_M_WINDOW);
-		case MENU_HELP:   return S(STR_M_HELP);
+		case MENU_FILE:   return S(STR_DESKTOP_M_FILE);
+		case MENU_EDIT:   return S(STR_DESKTOP_M_EDIT);
+		case MENU_WINDOW: return S(STR_DESKTOP_M_WINDOW);
+		case MENU_HELP:   return S(STR_DESKTOP_M_HELP);
 		case MENU_INPUT:  return "DE";
 		case MENU_CLOCK:  return desk_clock_text();
 		default:          return "";
@@ -206,35 +208,35 @@ static void build_net(void)
 	const tos_sysinfo *si = desk_sysinfo();
 	char ip[20];
 
-	add(S(STR_NET), ACT_NONE, 0, MI_HEADER);
+	add(S(STR_DESKTOP_NET), ACT_NONE, 0, MI_HEADER);
 	if(desk_net_state() == NET_NO_CARD)
 	{
-		add(S(STR_NET_NO_CARD), ACT_NONE, 0, MI_INFO);
+		add(S(STR_DESKTOP_NET_NO_CARD), ACT_NONE, 0, MI_INFO);
 		return;
 	}
 
-	add_fmt(STR_NET_CARD, si->net_card, ACT_NONE, MI_INFO);
+	add_fmt(STR_DESKTOP_NET_CARD, si->net_card, ACT_NONE, MI_INFO);
 	if(desk_net_state() != NET_UP)
 	{
-		add(S(STR_NET_NO_ADDRESS), ACT_NONE, 0, MI_INFO);
-		add(S(STR_NET_DOWN), ACT_NONE, 0, MI_INFO);
+		add(S(STR_DESKTOP_NET_NO_ADDRESS), ACT_NONE, 0, MI_INFO);
+		add(S(STR_DESKTOP_NET_DOWN), ACT_NONE, 0, MI_INFO);
 		return;
 	}
 
 	fmt_ip(ip, sizeof ip, si->net_ip);
-	add_fmt(STR_NET_ADDRESS, ip, ACT_NONE, MI_INFO);
+	add_fmt(STR_DESKTOP_NET_ADDRESS, ip, ACT_NONE, MI_INFO);
 	if(si->net_gateway)
 	{
 		fmt_ip(ip, sizeof ip, si->net_gateway);
-		add_fmt(STR_NET_ROUTER, ip, ACT_NONE, MI_INFO);
+		add_fmt(STR_DESKTOP_NET_ROUTER, ip, ACT_NONE, MI_INFO);
 	}
 	if(si->net_dns)
 	{
 		fmt_ip(ip, sizeof ip, si->net_dns);
-		add_fmt(STR_NET_DNS, ip, ACT_NONE, MI_INFO);
+		add_fmt(STR_DESKTOP_NET_DNS, ip, ACT_NONE, MI_INFO);
 	}
 	sep();
-	add(S((si->net_flags & TOS_NET_DHCP) ? STR_NET_DHCP : STR_NET_MANUAL),
+	add(S((si->net_flags & TOS_NET_DHCP) ? STR_DESKTOP_NET_DHCP : STR_DESKTOP_NET_MANUAL),
 	    ACT_NONE, 0, MI_INFO);
 }
 
@@ -249,51 +251,46 @@ static void build(int t)
 	switch(t)
 	{
 		case MENU_TOMATO:
-			add(S(STR_MI_ABOUT_TOMATOS), ACT_ABOUT, 0, 0);
+			add(S(STR_DESKTOP_MI_ABOUT_TOMATOS), ACT_ABOUT, 0, 0);
 			sep();
-			add(S(STR_MI_TERM), ACT_TERM, 0, 0);
-			add(S(STR_MI_CONSOLE), ACT_CONSOLE, 0, 0);
+			add(S(STR_DESKTOP_MI_TERM), ACT_TERM, 0, 0);
+			add(S(STR_DESKTOP_MI_CONSOLE), ACT_CONSOLE, 0, 0);
 			break;
 
 		case MENU_APP:
-			if(f < 0 || f == APP_ABOUT)
+			if(f < 0)
 			{
-				add(S(STR_MI_ABOUT_TOMATOS), ACT_ABOUT, 0, 0);
+				add(S(STR_DESKTOP_MI_ABOUT_TOMATOS), ACT_ABOUT, 0, 0);
 				break;
 			}
-			/* A program's window: the desktop knows nothing to say
-			*  about it, only how to ask it to close. */
-			if(!IS_CLIENT(f))
-			{
-				add_fmt(STR_MI_ABOUT_APP, front_name(), ACT_ABOUT, 0);
-				sep();
-			}
-			add_fmt(STR_MI_QUIT_APP, front_name(), ACT_QUIT_APP, 0);
+			/* An app is a program: the desktop knows nothing to say
+			*  about it, only how to ask it to close (TOS_EV_CLOSE_REQ). */
+			add_fmt(STR_DESKTOP_MI_QUIT_APP, front_name(), ACT_QUIT_APP, 0);
 			break;
 
 		case MENU_FILE:
-			add(S(STR_MI_NEW_DEMO), ACT_NEW_DEMO, 0, 0);
-			add(S(STR_MI_OPEN_DISK), ACT_OPEN_DISK, 0, 0);
+			add(S(STR_DESKTOP_MI_NEW_DEMO), ACT_NEW_DEMO, 0, 0);
+			add(S(STR_DESKTOP_MI_OPEN_DISK), ACT_OPEN_DISK, 0, 0);
 			sep();
-			add(S(STR_MI_CLOSE), ACT_CLOSE, 0, none);
+			add(S(STR_DESKTOP_MI_CLOSE), ACT_CLOSE, 0, none);
 			break;
 
 		case MENU_EDIT:
-			add(S(STR_MI_UNDO), ACT_NONE, 0, MI_DISABLED);
-			add(S(STR_MI_REDO), ACT_NONE, 0, MI_DISABLED);
+			add(S(STR_DESKTOP_MI_UNDO), ACT_NONE, 0, MI_DISABLED);
+			add(S(STR_DESKTOP_MI_REDO), ACT_NONE, 0, MI_DISABLED);
 			sep();
-			add(S(STR_MI_CUT), ACT_NONE, 0, MI_DISABLED);
-			add(S(STR_MI_COPY), ACT_NONE, 0, MI_DISABLED);
-			add(S(STR_MI_PASTE), ACT_NONE, 0, MI_DISABLED);
-			add(S(STR_MI_SELECT_ALL), ACT_NONE, 0, MI_DISABLED);
+			add(S(STR_DESKTOP_MI_CUT), ACT_NONE, 0, MI_DISABLED);
+			add(S(STR_DESKTOP_MI_COPY), ACT_NONE, 0, MI_DISABLED);
+			add(S(STR_DESKTOP_MI_PASTE), ACT_NONE, 0, MI_DISABLED);
+			add(S(STR_DESKTOP_MI_SELECT_ALL), ACT_NONE, 0, MI_DISABLED);
 			break;
 
 		case MENU_WINDOW:
-			add(S(STR_MI_MINIMIZE), ACT_MINIMIZE, 0, none);
-			add(S(STR_MI_ZOOM), ACT_ZOOM, 0,
+			add(S(STR_DESKTOP_MI_MINIMIZE), ACT_MINIMIZE, 0, none);
+			add(S(STR_DESKTOP_MI_ZOOM), ACT_ZOOM, 0,
 			    (f < 0 || !(app_get(f)->flags & APPF_ZOOM)) ? MI_DISABLED : 0);
 			sep();
-			add(S(STR_MI_FRONT), ACT_FRONT, 0, 0);
+			add(S(STR_DESKTOP_MI_FRONT), ACT_FRONT, 0, 0);
 			if(wm_count() > 0)
 				sep();
 			for(i = 0; i < wm_count(); i++)
@@ -305,12 +302,12 @@ static void build(int t)
 			break;
 
 		case MENU_HELP:
-			add(S(STR_MI_HELP), ACT_HELP, 0, 0);
+			add(S(STR_DESKTOP_MI_HELP), ACT_HELP, 0, 0);
 			break;
 
 		case MENU_INPUT:
-			add(S(STR_MI_KEYBOARD), ACT_NONE, 0, MI_HEADER);
-			add(S(STR_MI_GERMAN), ACT_NONE, 0, MI_INFO | MI_CHECK);
+			add(S(STR_DESKTOP_MI_KEYBOARD), ACT_NONE, 0, MI_HEADER);
+			add(S(STR_DESKTOP_MI_GERMAN), ACT_NONE, 0, MI_INFO | MI_CHECK);
 			break;
 
 		case MENU_NET:
@@ -424,7 +421,7 @@ int menu_press(int x, int y)
 		{
 			menu_close();
 			if(t == MENU_CLOCK)
-				gui_action(ACT_OPEN, APP_CLOCK);
+				gui_action(ACT_CLOCK, 0);
 			return 1;
 		}
 		open_title(t);
@@ -433,7 +430,7 @@ int menu_press(int x, int y)
 
 	if(t == MENU_CLOCK)
 	{
-		gui_action(ACT_OPEN, APP_CLOCK);
+		gui_action(ACT_CLOCK, 0);
 		return 1;
 	}
 	if(t != MENU_NONE)

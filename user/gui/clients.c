@@ -35,19 +35,27 @@
 *  What the user does to a program's window
 *  ------------------------------------------------------------------------
 *  The frame is the desktop's: dragging the title bar, the minimise button
-*  and the Window menu work exactly as for the built-in apps, and Escape
+*  and the Window menu work exactly as for the Terminal, and Escape
 *  and Tab stay the desktop's keys. What happens INSIDE goes to the program,
 *  through wm_post(): presses, releases and moves relative to the window's
 *  top left, keys while it has the focus, focus coming and going, being
 *  minimised and shown again. The close button and Close Window send
 *  TOS_EV_CLOSE_REQ and nothing more: the program closes its window, or
-*  does not, and the window goes when the kernel says it has closed.
+*  does not, and the window goes when the kernel says it has closed. The
+*  zoom button, for a window that offers it (TOS_WIN_F_ZOOM), sends
+*  TOS_EV_RESIZE with the size the frame now has; the program resizes its
+*  buffer, and the frame shows its picture again once it has.
+*
+*  Since v0.9 the desktop's own apps are such programs, and a window is
+*  asked, when it arrives, which app it belongs to (apps_bind() in apps.c):
+*  that is what the dock's icon brings to the front, what the menu bar
+*  calls the window, and where on the screen it opens.
 *
 *  ------------------------------------------------------------------------
 *  More windows than slots
 *  ------------------------------------------------------------------------
-*  The desktop has APP_CLIENTS slots for programs' windows, the kernel more
-*  windows than that. The kernel says TOS_WM_NEW ONCE: the notice is
+*  The desktop has APP_CLIENTS slots for programs' windows, as many as the
+*  kernel has windows; the list below is for the day the two differ. The kernel says TOS_WM_NEW ONCE: the notice is
 *  cleared as it is reported, and the window counts as announced from then
 *  on. So a window that arrives while every slot is taken cannot be left
 *  for later and asked about again -- nobody would ever mention it again,
@@ -112,6 +120,7 @@ typedef struct
 	int         want_frame;         /* drew; owed a TOS_EV_FRAME        */
 	int         hover_x;            /* the last move sent, to send each  */
 	int         hover_y;            /* position once                     */
+	int         app;                /* apps.c's index, -1 for none       */
 	app_desc    desc;
 } client;
 
@@ -160,9 +169,8 @@ static unsigned win_no(const client *c)
 
 const app_desc *clients_desc(int a)
 {
-	static const app_desc none = { STR_DESKTOP, STR_DESKTOP, 0, 200, 100,
-	                               TITLE_H, 0,
-	                               0, 0, 0, 0, 0, 0, 0, 0, 0 };
+	static const app_desc none = { -1, 200, 100, TITLE_H, 0, 500, 380,
+	                               0, 0, 0, 0, 0, 0 };
 	client *c = slot(a);
 
 	return (c && c->used) ? &c->desc : &none;
@@ -173,6 +181,27 @@ const char *clients_title(int a)
 	client *c = slot(a);
 
 	return (c && c->used) ? c->title : "";
+}
+
+const char *clients_name(int a)
+{
+	client *c = slot(a);
+
+	if(c && c->used && c->app >= 0)
+		return apps_name(c->app);
+	return clients_title(a);
+}
+
+int clients_of_app(int app)
+{
+	int i;
+
+	if(app < 0)
+		return -1;
+	for(i = 0; i < APP_CLIENTS; i++)
+		if(cl[i].used && cl[i].app == app && wm_is_open(APP_COUNT + i))
+			return APP_COUNT + i;
+	return -1;
 }
 
 static void post(client *c, int type, int x, int y, int buttons, int key)
@@ -280,11 +309,13 @@ static int open_client(const tos_wm_notice *n)
 
 	c->used        = 1;
 	c->hover_x     = -1;
-	c->desc.name   = STR_DESKTOP;
-	c->desc.title  = STR_DESKTOP;
+	c->app         = apps_bind(c->pid);
+	c->desc.name   = -1;
 	c->desc.body_w = (int)c->map.w;
 	c->desc.body_h = (int)c->map.h;
 	c->desc.bar_h  = TITLE_H;
+	c->desc.flags  = (int)(n->flags & TOS_WIN_F_ALL);
+	apps_home(c->app, &c->desc.home_x, &c->desc.home_y);
 
 	wm_open(a);
 	printf("gui: window %u opened (pid %d, %dx%d)\n", win_no(c), c->pid,
@@ -665,6 +696,24 @@ void clients_shown(int a, int shown)
 {
 	if(IS_CLIENT(a))
 		post(slot(a), shown ? TOS_EV_SHOWN : TOS_EV_HIDDEN, 0, 0, 0, 0);
+}
+
+/* Zoomed or put back: the size the body has now, for the program to
+*  resize its buffer to. Clamped to what the kernel takes, and a program
+*  that does not offer zoom is never asked. */
+void clients_resize_req(int a, int w, int h)
+{
+	tos_win_event ev;
+	client *c = slot(a);
+
+	if(c == 0 || !c->used || !(c->desc.flags & APPF_ZOOM))
+		return;
+	memset(&ev, 0, sizeof ev);
+	ev.type    = TOS_EV_RESIZE;
+	ev.time_ms = (uint32_t)now_ms();
+	ev.a       = (uint32_t)clampi(w, TOS_WIN_MIN, TOS_WIN_MAX_W);
+	ev.b       = (uint32_t)clampi(h, TOS_WIN_MIN, TOS_WIN_MAX_H);
+	tos_wm_post(c->id, &ev);
 }
 
 /* File menu, "New Demo Window": the demo is a program like any other, and

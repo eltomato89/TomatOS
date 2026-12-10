@@ -1,6 +1,6 @@
 /* TomatOS - gui: what the desktop's pieces share
-*  Desc: Geometry, colours, the string table, the window and app model, and
-*        the entry points every module offers the others.
+*  Desc: Geometry, the string table, the window and app model, and the
+*        entry points every module offers the others.
 *
 *  The program is one binary in several files: gui.c runs the loop and owns
 *  the frame, and each of the others owns one thing on the screen --
@@ -10,16 +10,24 @@
 *      menu.c      the menu bar's titles and the dropdown menus
 *      dock.c      the dock
 *      wm.c        the windows: chrome, order, focus, dragging, the buttons
-*      app_*.c     what is inside each window
-*      clients.c   windows of other programs, which the kernel hands over
-*      strings.c   every word the desktop shows, in English and German
+*      app_term.c  the Terminal, the one window whose contents are the
+*                  desktop's own
+*      clients.c   windows of other programs, which the kernel hands over --
+*                  since v0.9 every app but the Terminal
+*      apps.c      the apps the desktop knows: /SHARE/APPS, /ETC/DESKTOP.CFG,
+*                  and starting them
 *
-*  Nothing in here allocates. Every structure is a file scope static in the
+*  The colours, the text helpers and the formats of the language are
+*  libtk's (tomatos/tk.h), which the apps link too, so that an app's window
+*  and the chrome around it agree. The words are /SHARE/LANG/<L>/DESKTOP.TXT
+*  through S().
+*
+*  Most of what is in here does not allocate. Every structure is a file scope static in the
 *  module that owns it -- written when the stack was one 4 KiB page and there
 *  was no heap, and still the simplest arrangement for a program whose every
 *  structure has a fixed size. gfxscreen.c tells that story. (The C library
-*  allocates a little on the desktop's behalf: stdout's buffer, and a DIR
-*  while Files reads a folder.)
+*  allocates a little on the desktop's behalf: stdout's buffer, the text
+*  files, and the dock's icons.)
 *
 *  The desktop uses the C library, newlib, for printf, strings and the
 *  time of day, and tomatos/sys.h for what POSIX
@@ -36,6 +44,9 @@
 #include <tomatos/sys.h>
 #include <tomatos/gfxlib.h>
 #include <tomatos/gfxassets.h>
+#include <tomatos/strtab.h>
+#include <tomatos/tk.h>
+#include "strings_DESKTOP.h"
 
 
 /* ------------------------------------------------------------------ */
@@ -81,245 +92,79 @@
 
 
 /* ------------------------------------------------------------------ */
-/* Colours: macOS light appearance, 0x00RRGGBB                         */
+/* The words (gui.c)                                                   */
 /* ------------------------------------------------------------------ */
 
-#define COL_TEXT          0x1D1D1F
-#define COL_TEXT2         0x6E6E73        /* secondary text                 */
-#define COL_TEXT3         0xAEAEB2        /* tertiary, disabled             */
-#define COL_WHITE         0xFFFFFF
-#define COL_BLACK         0x000000
-#define COL_ACCENT        0x0A63E3        /* selection, the system blue     */
-#define COL_ACCENT_DIM    0xDCDCE0        /* selection in an inactive window */
-#define COL_WIN_BG        0xFFFFFF
-#define COL_TITLE_ON      0xE8E8E8
-#define COL_TITLE_OFF     0xF5F5F5
-#define COL_TITLE_TXT_ON  0x3A3A3C
-#define COL_TITLE_TXT_OFF 0xAAAAAA
-#define COL_HAIRLINE      0xD5D5D5
-#define COL_SIDEBAR       0xEEEEF0
-#define COL_MENU_BG       0xF3F3F3
-#define COL_DARK_BG       0x262628        /* the Calculator's window        */
-#define COL_DARK_TITLE    0x2E2E30
-#define COL_DARK_TXT_ON   0xD8D8DC        /* a dark window's title: the     */
-#define COL_DARK_TXT_OFF  0x7C7C80        /* Terminal's                     */
-
-#define COL_CLOSE         0xFF5F57
-#define COL_CLOSE_RIM     0xE14640
-#define COL_MIN           0xFEBC2E
-#define COL_MIN_RIM       0xDFA023
-#define COL_ZOOM          0x28C840
-#define COL_ZOOM_RIM      0x1AAB29
-#define COL_LIGHT_OFF     0xD6D6D8
-#define COL_LIGHT_OFF_RIM 0xC4C4C6
-
-
-/* ------------------------------------------------------------------ */
-/* The string table (strings.c)                                        */
-/* ------------------------------------------------------------------ */
-
-/* Every word the desktop shows is one of these, looked up through S(). A
-*  language is one more column in strings.c, and nothing in the layout
+/* Every word the desktop shows is a key of DESKTOP.TXT, STR_DESKTOP_<KEY>
+*  (tools/gen-strings.awk), looked up through S(). Nothing in the layout
 *  assumes how long a word is: every width on screen is measured from the
-*  text actually drawn. */
-enum
-{
-	STR_DESKTOP,
-	STR_APP_FILES,
-	STR_APP_CALC,
-	STR_APP_CLOCK,
-	STR_APP_ACTIVITY,
-	STR_APP_HELP,
-	STR_APP_ABOUT,
-	STR_APP_TERM,
-	STR_WELCOME,
-
-	STR_M_FILE,
-	STR_M_EDIT,
-	STR_M_WINDOW,
-	STR_M_HELP,
-	STR_MI_ABOUT_TOMATOS,
-	STR_MI_CONSOLE,
-	STR_MI_TERM,
-	STR_MI_ABOUT_APP,          /* "About %s" */
-	STR_MI_QUIT_APP,           /* "Quit %s"  */
-	STR_MI_OPEN_DISK,
-	STR_MI_CLOSE,
-	STR_MI_UNDO,
-	STR_MI_REDO,
-	STR_MI_CUT,
-	STR_MI_COPY,
-	STR_MI_PASTE,
-	STR_MI_SELECT_ALL,
-	STR_MI_MINIMIZE,
-	STR_MI_ZOOM,
-	STR_MI_FRONT,
-	STR_MI_HELP,
-	STR_MI_KEYBOARD,
-	STR_MI_GERMAN,
-	STR_MI_NEW_DEMO,
-
-	STR_NET,
-	STR_NET_CARD,
-	STR_NET_NO_CARD,
-	STR_NET_ADDRESS,
-	STR_NET_NO_ADDRESS,
-	STR_NET_ROUTER,
-	STR_NET_DNS,
-	STR_NET_DHCP,
-	STR_NET_MANUAL,
-	STR_NET_DOWN,
-
-	STR_F_NAME,
-	STR_F_SIZE,
-	STR_F_KIND,
-	STR_F_FOLDER,
-	STR_F_PROGRAM,
-	STR_F_TEXT,
-	STR_F_DOCUMENT,
-	STR_F_ITEMS,               /* "%d items, %s available" */
-	STR_F_ITEM,                /* "1 item, %s available"   */
-	STR_F_LOCATIONS,
-	STR_F_EMPTY,
-	STR_F_UNREADABLE,
-	STR_F_NO_VOLUME,
-	STR_F_ZERO,
-	STR_F_BYTES,
-
-	STR_C_ERROR,
-
-	STR_CL_CET,
-	STR_CL_CEST,
-	STR_CL_NO_TIME,
-	STR_CL_UPTIME,             /* "Running for %s" */
-
-	STR_A_MEMORY,
-	STR_A_MEM_FMT,             /* "%s of %s in use" */
-	STR_A_HEAP,
-	STR_A_TASKS,
-	STR_A_TASKS_FMT,           /* "%lu, %lu of them waiting" */
-	STR_A_UPTIME,
-	STR_A_SYSCALLS,
-	STR_A_FRAMES,
-	STR_A_FRAMES_FMT,          /* "%lu, the smallest %s" */
-	STR_A_BENCH,
-	STR_A_BENCH_FMT,           /* "copy %s ms, paint %s ms" */
-	STR_A_POINTER,
-
-	STR_AB_VERSION,            /* "Version %s" */
-	STR_AB_TAGLINE,
-	STR_AB_CPU,
-	STR_AB_MEMORY,
-	STR_AB_GRAPHICS,
-	STR_AB_GRAPHICS_FMT,       /* "%lux%lu, %lu-bit colour" */
-	STR_AB_DISK,
-	STR_AB_NETWORK,
-	STR_AB_NONE,
-
-	STR_H_INTRO,
-	STR_H_HEAD_DOCK,
-	STR_H_DOCK,
-	STR_H_HEAD_WINDOWS,
-	STR_H_WINDOWS,
-	STR_H_HEAD_MENUS,
-	STR_H_MENUS,
-	STR_H_HEAD_KEYS,
-	STR_H_KEYS,
-
-	STR_DEC_SEP,               /* "." or ","  */
-	STR_GROUP_SEP,             /* "," or "."  */
-
-	STR_COUNT
-};
-
-#define LANG_EN   0
-#define LANG_DE   1
-#define LANG_COUNT 2
-
-extern void strings_set_lang(int lang);
-extern int  strings_lang(void);
-extern int  strings_lang_by_name(const char *name);  /* -1 if unknown       */
-extern const char *S(int id);
-
-/* "Wed 9 Dec 21:52" / "Mi. 9. Dez. 21:52" -- local time, as localtime_r()
-*  gives it */
-extern void fmt_clock(char *buf, int size, const struct tm *t);
-/* "Wednesday, 9 December 2026" / "Mittwoch, 9. Dezember 2026" */
-extern void fmt_date_long(char *buf, int size, const struct tm *t);
-/* "2 h 05 min" -- seconds of uptime */
-extern void fmt_duration(char *buf, int size, unsigned long seconds);
-/* "523 bytes", "12 KB", "1.5 MB": decimal units like Finder, locale's
-*  decimal separator. */
-extern void fmt_size(char *buf, int size, unsigned long long bytes);
-extern void fmt_mem(char *buf, int size, unsigned long long bytes);
-/* "1.2" with the locale's separator: value in tenths. */
-extern void fmt_tenths(char *buf, int size, unsigned long tenths);
+*  text actually drawn. Strings with a value in them are printf formats,
+*  and the value is always a whole phrase's argument ("Quit %s" / "%s
+*  beenden"). The dates and sizes are libtk's (fmt_* in tomatos/tk.h). */
+extern tos_strtab desk_str;
+#define S(id)  tos_str(&desk_str, (id))
 
 
 /* ------------------------------------------------------------------ */
-/* Apps and windows (wm.c and app_*.c)                                 */
+/* Windows (wm.c, apps.c, clients.c)                                   */
 /* ------------------------------------------------------------------ */
 
+/* The desktop's own windows. Until v0.9 there were seven, one per app;
+*  now the apps are programs, and the Terminal -- which shows the console
+*  the desktop runs beside -- is the only window whose contents the
+*  desktop draws itself. */
 enum
 {
-	APP_FILES,
-	APP_CALC,
-	APP_CLOCK,
-	APP_ACTIVITY,
-	APP_HELP,
-	APP_ABOUT,
 	APP_TERM,
 	APP_COUNT
 };
 
-/* Windows of OTHER programs (clients.c) are windows like the apps' and are
-*  named the same way, by an index into wm.c's arrays: the built-in apps
-*  first, then APP_CLIENTS slots for programs, APP_COUNT .. APP_MAX - 1. A
-*  slot is taken when the kernel announces a window and given back when it
-*  closes. Eight is what a person can tell apart in the Window menu; the
-*  kernel would take more (SYSWIN_MAX), and a ninth program's window simply
-*  is not shown until a slot is free. */
-#define APP_CLIENTS    8
+/* Windows of OTHER programs (clients.c) are windows like the Terminal and
+*  are named the same way, by an index into wm.c's arrays: the desktop's
+*  own first, then APP_CLIENTS slots for programs, APP_COUNT .. APP_MAX -
+*  1. A slot is taken when the kernel announces a window and given back
+*  when it closes. Sixteen is every window the kernel has (SYSWIN_MAX in
+*  src/kernel/syswin.c); every app is a program now, and all of them with
+*  a demo or two on top must fit at once. */
+#define APP_CLIENTS    16
 #define APP_MAX        (APP_COUNT + APP_CLIENTS)
 #define IS_CLIENT(a)   ((a) >= APP_COUNT && (a) < APP_MAX)
 
-#define APPF_ZOOM      0x01    /* the green button works                    */
-#define APPF_DARK      0x02    /* dark window: the Calculator               */
-#define APPF_NO_TITLE  0x04    /* no title text in the bar                  */
+/* How a window is drawn: the program's wishes (TOS_WIN_F_*, abi.h), the
+*  same bits, so that a client's are taken over as they come. */
+#define APPF_DARK      TOS_WIN_F_DARK      /* dark chrome: the Calculator  */
+#define APPF_ZOOM      TOS_WIN_F_ZOOM      /* the green button works       */
+#define APPF_NO_TITLE  TOS_WIN_F_NO_TITLE  /* no title text in the bar     */
 
-/* What a window's contents can do. Coordinates handed to an app are
-*  relative to its body's top left corner; bar_* ones to the title bar's.
-*  Any of the functions may be 0. */
+/* What a window's contents can do. Coordinates handed to the functions
+*  are relative to its body's top left corner. Any of them may be 0, and
+*  a client's has none: wm.c hands what happens to a client window to
+*  clients.c instead. */
 typedef struct
 {
-	int              name;        /* STR_ of the app's name                 */
-	int              title;       /* STR_ of the window title               */
-	const gfx_image *icon;        /* in the dock; 0 = not there             */
+	int              name;        /* STR_ of its name, -1 for a client      */
 	int              body_w;      /* body size when it opens                */
 	int              body_h;
-	int              bar_h;       /* title bar height, TITLE_H or taller    */
+	int              bar_h;       /* title bar height                       */
 	int              flags;       /* APPF_*                                 */
+	short            home_x;      /* where it opens, in thousandths of the  */
+	short            home_y;      /* free space across and down             */
 
 	void (*open)(void);
 	void (*paint)(gfx_surface *c, const gfx_rect *body, int active);
-	void (*paint_bar)(gfx_surface *c, const gfx_rect *bar, int active);
 	void (*press)(int x, int y, int clicks);
 	void (*drag)(int x, int y);
 	void (*release)(int x, int y);
-	int  (*bar_press)(int x, int y);
 	int  (*key)(int key);
-	void (*tick)(int now_ms);
 } app_desc;
 
-/* The descriptor of an app or of a client slot; an index outside both is
-*  answered with APP_ABOUT's. A client's has no functions in it -- wm.c
-*  hands what happens to a client window to clients.c instead -- and no
-*  string ids, so the words for it come from these two: */
+/* The descriptor of the Terminal or of a client slot; anything else is
+*  answered with the Terminal's. */
 extern const app_desc *app_get(int app);
 
 /* What the title bar and the Window menu say, and what the menu bar says
-*  for the app in front: the string table's words for an app, the
-*  program's own title for a client. */
+*  for the window in front: the Terminal's words, a program's own title,
+*  or -- for a window apps.c knows the app of -- the app's name. */
 extern const char *app_title(int app);
 extern const char *app_name(int app);
 
@@ -331,6 +176,32 @@ typedef struct
 	gfx_rect r;               /* the frame, title bar included              */
 	gfx_rect saved;           /* where it was before zooming                */
 } gui_win;
+
+/* apps.c: the apps, which are programs (/SHARE/APPS/<ID>.APP), and the
+*  dock's list of them (/ETC/DESKTOP.CFG).
+*
+*  apps_load() reads both once at start; a missing or broken file costs
+*  what it would have said and nothing more. apps_open() is what a dock
+*  icon or a menu item does: bring the app's window to the front if it
+*  has one, do nothing while it is still starting, start it otherwise --
+*  with arg as its one argument, or none. apps_bind() is asked by
+*  clients.c about every new window: which app's it is, by the pid apps.c
+*  started or the task's name (kinfo(TOS_KI_TASK)); -1 for none. */
+#define APPS_MAX       16
+
+extern void apps_load(void);
+extern int  apps_terminal_first(void);   /* DESKTOP.CFG terminal = yes    */
+extern int  apps_find(const char *id);   /* index, loading it if need be  */
+extern void apps_open(int i, const char *arg);
+extern void apps_open_id(const char *id, const char *arg);
+extern int  apps_bind(int pid);
+extern int  apps_running(int i);         /* it has a window                */
+extern int  apps_starting(int i);
+extern const char *apps_name(int i);
+extern const gfx_image *apps_icon(int i);
+extern void apps_home(int i, short *x, short *y);
+extern int  apps_dock_count(void);
+extern int  apps_dock_at(int n);         /* the app at dock place n       */
 
 /* app_term.c: reads what the console printed since the last call into the
 *  Terminal's window, if it has one. Called on every turn of the main loop. */
@@ -348,6 +219,7 @@ extern void clients_pump(void);
 extern void clients_frame_done(void);
 extern const app_desc *clients_desc(int app);
 extern const char *clients_title(int app);
+extern const char *clients_name(int app);
 extern void clients_paint(int app, gfx_surface *c, const gfx_rect *body,
                           int active);
 extern void clients_mouse(int app, int type, int x, int y, int buttons);
@@ -356,7 +228,10 @@ extern int  clients_key(int app, int key);
 extern void clients_close_req(int app);
 extern void clients_focus(int before, int after);
 extern void clients_shown(int app, int shown);
+extern void clients_resize_req(int app, int w, int h);
 extern void clients_new_demo(void);
+/* The slot of the first open window of app i (apps.c's index), or -1. */
+extern int  clients_of_app(int i);
 
 extern void wm_init(void);
 extern void wm_open(int app);          /* open, restore, raise, focus       */
@@ -384,9 +259,6 @@ extern void wm_damage(int app);
 extern void wm_damage_body(int app);
 extern void wm_damage_bar(int app);
 extern int  wm_key(int key);
-extern void wm_tick(int now_ms);
-extern void wm_fill_frame(gfx_surface *c, int app, int x, int y, int w,
-                          int h, gfx_color colour, int alpha);
 extern void wm_set_body(int app, int w, int h);
 
 
@@ -466,8 +338,8 @@ enum
 	ACT_ZOOM,
 	ACT_FRONT,
 	ACT_RAISE,           /* arg: app */
-	ACT_OPEN,            /* arg: app */
 	ACT_HELP,
+	ACT_CLOCK,
 	ACT_NEW_DEMO         /* start /BIN/WDEMO.ELF                    */
 };
 
@@ -478,12 +350,6 @@ extern void gui_action(int action, int arg);
 *  event; see gui.c for the one other caller. */
 extern void gui_check_focus(void);
 
-/* Milliseconds since boot, from the monotonic clock: what every timer in
-*  the desktop counts in. An int, which wraps after 24 days; every
-*  comparison is written as a difference ("now - then >= delay"), which
-*  survives the wrap. */
-extern int  now_ms(void);
-
 extern int  scr_w;
 extern int  scr_h;
 extern int  ptr_x;
@@ -493,33 +359,11 @@ extern int  ptr_buttons;
 extern void damage(int x, int y, int w, int h);
 extern void damage_r(const gfx_rect *r);
 
-/* True when the rectangle can touch anything the current repaint draws:
-*  the clip window is the damage rectangle being repainted, and a painter
-*  that skips what lies outside it costs nothing for the parts of the
-*  screen that did not change. */
-extern int  clip_hits(const gfx_surface *c, int x, int y, int w, int h);
-
-/* Frame statistics, for Activity. */
+/* Frames drawn, for the line the desktop says when it ends. */
 extern unsigned long gui_frames;
-extern unsigned long gui_last_bytes;
-extern unsigned long gui_min_bytes;
-extern int  gui_bench_blit_us;
-extern int  gui_bench_paint_us;
 
-/* Small helpers everything uses. */
-extern int  clampi(int v, int lo, int hi);
-extern int  rect_has(const gfx_rect *r, int x, int y);
-extern void text_centre(gfx_surface *c, const gfx_font *f, int cx,
-                        int baseline, const char *t, gfx_color col);
-extern void text_right(gfx_surface *c, const gfx_font *f, int right,
-                       int baseline, const char *t, gfx_color col);
-extern int  text_wrap(gfx_surface *c, const gfx_font *f, int x, int y,
-                      int w, const char *t, gfx_color col, int line_h);
-
-/* app_files.c */
-extern void files_show(const char *path);
-
-/* app_activity.c, app_about.c */
-extern void cpu_brand(char *buf, int size);
+/* The helpers every painter uses -- now_ms(), clampi(), rect_has(),
+*  clip_hits(), text_centre(), text_right(), text_wrap() -- are libtk's
+*  (tomatos/tk.h), shared with the apps. */
 
 #endif

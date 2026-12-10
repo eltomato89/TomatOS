@@ -1,0 +1,40 @@
+# The desktop (/BIN/GUI.ELF): its menus and the network menu.
+# The apps' names in the dock are in their /SHARE/APPS/<ID>.APP files.
+DESKTOP = Desktop
+TERMINAL = Terminal
+M_FILE = File
+M_EDIT = Edit
+M_WINDOW = Window
+M_HELP = Help
+MI_ABOUT_TOMATOS = About TomatOS
+MI_CONSOLE = Return to Console
+MI_TERM = Terminal
+# the name of the app in front
+MI_QUIT_APP = Quit %s
+MI_OPEN_DISK = Open Startup Disk
+MI_CLOSE = Close Window
+MI_UNDO = Undo
+MI_REDO = Redo
+MI_CUT = Cut
+MI_COPY = Copy
+MI_PASTE = Paste
+MI_SELECT_ALL = Select All
+MI_MINIMIZE = Minimize
+MI_ZOOM = Zoom
+MI_FRONT = Bring All to Front
+MI_HELP = TomatOS Help
+MI_KEYBOARD = Keyboard Layout
+MI_GERMAN = German
+MI_NEW_DEMO = New Demo Window
+NET = Network
+# the card's name
+NET_CARD = Card: %s
+NET_NO_CARD = No network card
+# an address
+NET_ADDRESS = Address: %s
+NET_NO_ADDRESS = No address
+NET_ROUTER = Router: %s
+NET_DNS = DNS: %s
+NET_DHCP = Configured using DHCP
+NET_MANUAL = Configured manually
+NET_DOWN = Not configured
