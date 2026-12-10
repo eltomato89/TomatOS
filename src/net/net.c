@@ -40,6 +40,8 @@
 #include <mm.h>
 #include <net.h>
 #include <netdev.h>
+#include <tcp.h>
+#include <dns.h>
 
 /* --- The boundary to ip.c -------------------------------------------------
 *
@@ -475,6 +477,24 @@ typedef char net_rxq_size_is_power_of_two
 *  than the thirty milliseconds the sleeping version paid. */
 #define NET_DRAIN_WAIT_MS 100
 
+/* How long the drain task waits while a timer is running somewhere: a TCP
+*  connection that is not CLOSED, or a DNS query in flight.
+*
+*  The drain task drives those timers now. They used to run only inside a
+*  network system call, which was enough while every program sat in one for
+*  as long as it had a connection. A program that does not wait -- one that
+*  asks, goes back to its event loop and asks again later -- is not inside a
+*  call when a SYN has to be resent or a FIN acknowledged, and neither is a
+*  connection its program has closed and left to finish on its own. So the
+*  task that is always there runs them.
+*
+*  50 ms is the interval the system calls always polled at (SYS_NET_POLL),
+*  and the finest step any of the timers takes: TCP's quickest retry, for a
+*  segment that never reached the card, is 50 ms, its retransmission timer
+*  starts at a second. Idle, nothing is running and the wait stays at
+*  NET_DRAIN_WAIT_MS. */
+#define NET_TIMER_MS 50
+
 static uint8_t *rxq_buf   = 0;      /* the ring, NET_RXQ_SIZE bytes         */
 static uint8_t *rxq_frame = 0;      /* staging for one frame, behind it     */
 
@@ -677,11 +697,21 @@ uint32_t net_rx_overrun(void)
 static void net_rx_task(void)
 {
     uint32_t flags;
+    uint32_t wait;
 
     for(;;)
     {
         while(net_queue_drain() > 0)
             ;
+
+        /* The timers, after the drain: a segment that just arrived may have
+        *  made a retransmission unnecessary, and the poll should know. */
+        tcp_poll();
+        dns_poll();
+
+        wait = NET_DRAIN_WAIT_MS;
+        if(tcp_busy() || dns_state() == DNS_STATE_QUERY)
+            wait = NET_TIMER_MS;
 
         flags = irq_save();
 
@@ -697,7 +727,7 @@ static void net_rx_task(void)
             /* 0 is the timeout, and it is not an error here: the loop simply
             *  looks at the queue again, which is the polling this degrades to
             *  if a wake is ever lost. */
-            if(task_wait(NET_RXQ_WORK, NET_DRAIN_WAIT_MS) == 0)
+            if(task_wait(NET_RXQ_WORK, wait) == 0)
                 break;
         }
 
