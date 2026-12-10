@@ -37,18 +37,19 @@ the layout as it writes it. A good build ends like this:
   BOOT    LBA 0        stage 1  (jump + code, BPB preserved)
   BOOT    off 446  partition 1  active, type 0x0e, LBA 0 + 65520, CHS 0/0/1 - 64/15/63
   BOOT    LBA 1        stage 2  (4608 bytes)
-  BOOT    off 524   s2_kernel_sectors = 448 (stage2.bin itself keeps its 511 default)
-  BOOT    LBA 17       kernel   (229376 bytes, flat)
-  BOOT    LBA 528 ..    7 modules, 1002 / 2048 sectors
-  BOOT    off 528   s2_mod_count = 7, off 532  16 x 24 byte table
-  BOOT    7 modules verified against build/*.elf, byte for byte
+  BOOT    off 524   s2_kernel_sectors = 464 (stage2.bin itself keeps its 511 default)
+  BOOT    LBA 17       kernel   (237568 bytes, flat)
+  BOOT    LBA 528 ..    8 modules, 1350 / 2048 sectors
+  BOOT    off 528   s2_mod_count = 8, off 532  16 x 24 byte table
+  BOOT    8 modules verified against build/*.elf, byte for byte
   Boot image ready: build/tomatos_boot.img   (BPB intact, 0x55AA present)
 ```
 
-The module area is 2048 sectors, a mebibyte, and most of what is in it is the
-desktop: `gui` carries its fonts, icons and wallpaper inside the program and
-is some 430 KB of the 1002 sectors used. The other six programs together are
-under 100 KB.
+The module area is 2048 sectors, a mebibyte, and two programs fill most of
+what is used of it. `gui` carries its fonts, icons and wallpaper inside the
+program and is some 430 KB; `fetch` is some 190 KB, nearly all of it TLS --
+BearSSL's code and the 113 root certificates it checks a server against. The
+other six programs together are under 70 KB.
 
 That last-but-one line is worth more than it looks. The build extracts every
 module back out of the finished image by its recorded LBA and length and
@@ -146,7 +147,7 @@ is genuinely not being seen, and you are debugging the right problem.
 
 Some BIOS levels also expose `Startup` → `CSM Support`; if it is there, it
 must be **Yes**. The CSM is what provides int 13h, and int 13h is the entire
-mechanism by which stage 1, stage 2, the kernel and all seven modules reach
+mechanism by which stage 1, stage 2, the kernel and all eight modules reach
 memory.
 
 ### `Security` → `Secure Boot` = **Disabled**
@@ -285,7 +286,7 @@ PMM: 65015 KiB usable, 16350 frames of 4 KiB, 15982 free
 VMM: paging on, 16350 pages in 20 tables, page 0 left unmapped
 Framebuffer: RGB 1280x800 32 bpp, pitch 5120, at 0xFD000000 (outside the direct mapping, console active)
 63 MB Memory (65015 KB) in 16350 Frames
-Modules: 7 (hello, ls, cat, fetch, rm, cp, gui)
+Modules: 8 (hello, ls, cat, fetch, rm, cp, gui, fputest)
 Loading TomatOS/x86
 Loading Driver Components.
 ...
@@ -337,11 +338,11 @@ the PCI address and ID of the controller it found. **If you instead see
 `USB: UHCI, 2 root port(s)`, you are not on a T430** — that is the QEMU
 control configuration.
 
-**`Modules: 7 (hello, ls, cat, fetch, rm, cp, gui)`.** This is the line that
-decides whether the machine is usable. Those seven programs were read off the
+**`Modules: 8 (hello, ls, cat, fetch, rm, cp, gui, fputest)`.** This is the line
+that decides whether the machine is usable. Those eight programs were read off the
 stick by *stage 2*, through int 13h, while the BIOS was still available, and
 handed to the kernel as Multiboot modules — exactly the way GRUB would have.
-They are the only commands the machine will have. A count lower than seven, or
+They are the only commands the machine will have. A count lower than eight, or
 `Modules: 0`, means stage 2's module table and the sectors disagree, and the
 place to look is the `make bootdisk` output quoted at the top of this
 document.
@@ -521,14 +522,14 @@ at the port or the stick, not at the kernel.
 
 Look at the `Modules:` line in the scrollback.
 
-- **`Modules: 0`, or fewer than seven.** Stage 2 did not load them. The build
+- **`Modules: 0`, or fewer than eight.** Stage 2 did not load them. The build
   cross-checks the module table against the image, so a mismatch here is
   almost certainly a stick that was written from a stale image or written
   incompletely — rebuild with `make bootdisk` and rewrite. If the count is
   right in the build output and zero on the machine, stage 2 read the module
   sectors and got something else back, which is an int 13h problem: try the
   other port and a different stick.
-- **`Modules: 7` and typing `hello` still says command not found.** Then the
+- **`Modules: 8` and typing `hello` still says command not found.** Then the
   modules loaded but were destroyed afterwards. This has happened once, and it
   is documented in `boot/layout.inc`: the modules used to be loaded at
   `0x140000`, which is inside the kernel's `.bss`, and the kernel wiped five

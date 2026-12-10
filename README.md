@@ -209,7 +209,7 @@ came from. `argv[0]` is the one thing that differs: `hello` from a module,
 `HELLO.ELF` from the filesystem.
 
 ```sh
-make user      # builds build/hello.elf and the other six
+make user      # builds build/hello.elf and the other seven
 make run       # QEMU passes them via -initrd, and attaches the disk image
 make run-iso   # GRUB passes them via module lines
 make bootdisk  # stage 2 reads them off the disk and passes them itself
@@ -233,7 +233,7 @@ never fetched, *every later* `va_arg` reads from the wrong place. That is why
 
 Arguments live **on the user stack**, not in kernel memory. The loader writes
 the strings, the `argv` array, `argc` and a fake return address into the top of
-the program's stack page and points `esp` below them, which is exactly the
+the program's stack and points `esp` below them, which is exactly the
 frame a cdecl `_start(int argc, char **argv)` expects. A per-task argument
 buffer in the kernel would have been 64 tasks' worth of `.bss` in a kernel
 being actively shrunk.
@@ -243,6 +243,59 @@ segment by segment, because segments are not page aligned: the tail of one
 and the head of the next can share a page. It maps a segment read-only
 unless `PF_W` is set, zeroes the `.bss` part beyond `p_filesz`, and refuses
 anything that would land at or above `KERNEL_VIRTUAL_BASE`.
+
+### What a program gets
+
+Enough to port C code to, which is what a web browser needs first.
+
+**A heap.** `SYS_BRK` moves the end of a program's data, and `malloc`,
+`free`, `calloc` and `realloc` in `user/lib/malloc.c` sit on it: boundary
+tags, one free list, 16-byte aligned blocks, growth in 64 KiB steps, and
+`NULL` when the kernel says no. The kernel maps the pages at once — there is
+no demand paging — and keeps 2 MiB that no program is given, so one that
+allocates until it is refused leaves the kernel room to clean up after it.
+
+**64 KiB of stack** with an unmapped guard page below it, where there used to
+be one 4 KiB page. A TLS handshake alone keeps more than that on the stack.
+
+**Its memory back when it ends.** A `reaper` task frees an exited program's
+address space at once — stack, heap and page tables — instead of whenever its
+task slot happened to be reused, which with heaps of tens of megabytes would
+have been a leak in all but name. Pages a program maps without owning them
+(the framebuffer, the shell's demo pages) carry a software bit, `PAGE_NOFREE`,
+that keeps them out of it, and a task that has exited can no longer be
+started or suspended again.
+
+**Floating point.** The kernel saves every task's x87 and SSE registers at
+every switch — `FXSAVE`/`FXRSTOR`, eagerly: two instructions per switch and
+no lazy fault path — so programs are built with `-msse2 -mfpmath=sse` and a
+`double` is as safe as an `int`. The kernel itself stays
+`-mgeneral-regs-only`, and the build fails if `objdump` finds a single FPU or
+SSE instruction in `kernel.elf`: one would silently change the registers of
+whichever program it interrupted. `fputest` runs two copies of itself that
+fill every register, sleep, and check that nothing moved. There is no AVX;
+that would need `XSAVE`.
+
+**Random numbers.** `SYS_GETRANDOM` hands out bytes from a ChaCha20
+generator in the kernel, seeded from `RDRAND` where the processor has it and
+from the timing of timer, keyboard, mouse and network interrupts everywhere.
+TCP's initial sequence numbers and DNS query IDs come from it as well. Under
+QEMU without `RDRAND` that is jitter entropy: good enough for session keys in
+a hobby system, not a certified generator.
+
+**More of a C library.** `stddef.h`, `stdint.h`, `limits.h`, `string.h`,
+`stdlib.h` and `ctype.h` in `user/include`, defined from what GCC predefines
+so they cannot disagree with the compiler, and the functions ported code
+reaches for first (`strtol`, `strstr`, `strcasecmp` and so on). Those and
+`malloc` are an archive, `libc.a`, so a program carries only what it calls;
+libgcc is linked too, for 64-bit division. Not there yet: `printf("%f")`,
+`FILE *`, `qsort`, libm.
+
+**A faster screen** on real hardware: the framebuffer is mapped
+write-combining through the PAT (entry 1 reprogrammed from write-through)
+where the processor has one, and uncached as before where it does not. Under
+QEMU's TCG that changes nothing; on a real graphics card it is several times
+the blit rate.
 
 ### Disk and filesystem
 
@@ -1125,12 +1178,13 @@ empties it.
 And with TCP there is something to fetch:
 
 ```
-fetch example.com
+fetch https://example.com/
 fetch 10.0.2.2 /index.html 8080
 ```
 
 `fetch` is **not a shell command** — it is `/BIN/FETCH.ELF`, a ring 3 program
-that opens the connection itself through system calls. `netstat` shows what is
+that opens the connection itself through system calls, and speaks HTTPS (see
+*HTTPS* below). `netstat` shows what is
 open, which is the kernel's business and stays in the kernel.
 
 `lspci` lists what the bus enumeration found — the command to run when the
@@ -1394,6 +1448,83 @@ acknowledgement, urgent data, congestion control beyond a retransmission timer,
 renewing a DHCP lease, RELEASE, DECLINE, AAAA and everything but A records,
 reverse lookups, and any form of fragment reassembly.
 
+#### Calls that do not wait
+
+The five network calls block by default, each with a timeout of its own —
+the simplest shape for a program that does one thing at a time. A program
+with an event loop calls `sys_netopt(SYS_NETOPT_NOWAIT, 1)` once, and from
+then on they answer `SYS_EAGAIN` instead of sleeping: `sys_resolve` starts or
+continues a lookup, `sys_connect` returns the handle as soon as the SYN is
+out, `sys_send` and `sys_recv` take and give what they can. `sys_netstate`
+says what a connection is doing in between — connecting, open, closed by the
+peer, or over, and if over whether by a reset — and how much can be read and
+written right now.
+
+Three changes underneath made that possible:
+
+- **TCP's timers run without a caller.** Retransmissions and the timeouts of
+  a close used to run only inside a network call, so a program that stopped
+  calling froze its own connections. The task that drains the receive queue
+  now runs them, every 50 ms while a connection or a lookup is in flight.
+- **One lock for the whole stack.** Two tasks in network code could already
+  corrupt TCP's shared segment buffer, and with the drain task in there as
+  well it would have become routine. Every public entry takes a sleeping,
+  recursive lock keyed on the task, which is taken over from a task that
+  died holding it. The resolver belongs to one task at a time.
+- **`sys_close` does not wait.** It sends the FIN and hands the handle back;
+  the kernel finishes the close on its own. It used to wait for the peer's
+  FIN, which cost two seconds and a reset against every server that keeps
+  connections open.
+
+There are eight connections now, each with a 32 KiB receive buffer — still
+below 64 KiB, so still no window scaling.
+
+### HTTPS
+
+```
+fetch https://en.wikipedia.org/wiki/Operating_system
+fetch -o /PAGE.HTM https://example.com/
+fetch http://github.com/          # 301, followed to https://
+```
+
+TLS is **BearSSL 0.6**, vendored unmodified in `third_party/bearssl` —
+`TOMATOS.txt` there says where it came from and how it is configured — and
+built as an archive. It suits a system like this one exactly: it allocates
+nothing, needs five functions from the C library, and does no I/O of its own.
+The caller moves records between the engine and the socket, which is what
+lets `user/lib/tls/tls.c` drive it over the calls that do not wait, so a
+handshake never holds a program inside a system call.
+
+What is offered is chosen for what servers pick today rather than taken
+whole: TLS 1.2, ECDHE with RSA or ECDSA certificates, ChaCha20-Poly1305 and
+AES-GCM, X25519 and the NIST curves. That keeps the TLS code near 100 KB. Not
+offered: TLS 1.3 (BearSSL has none, and servers still speak 1.2), CBC suites,
+static RSA key exchange.
+
+**The certificate is checked.** The chain has to end in one of Mozilla's root
+certificates, every signature on the way has to verify, every certificate has
+to be inside its dates, and the first has to name the host. The roots are
+generated by `tools/gen-trust-anchors.py` from curl's copy of Mozilla's list,
+pinned by date and SHA-256, and committed as C — `user/lib/tls/trust_anchors.c`,
+113 roots; `make trust-anchors` regenerates them. A failure is said in words
+("the certificate has expired", "issued for a different name", "not signed by
+any authority this machine trusts") and nothing from that server is shown.
+Not checked: revocation, since BearSSL has no OCSP. The dates need the clock,
+and a clock that is not set is reported as exactly that.
+
+`-k` turns the check off. It is there for test servers with a certificate of
+their own making, and each time it is used `fetch` says that anybody on the
+way could read and change the page.
+
+The HTTP side is `user/lib/http/http.c`: URLs, including resolving a relative
+`Location:` against the page it came from; an HTTP/1.1 request; and a
+response parser that takes bytes however they arrive and removes chunked
+transfer coding. It is driven by a step function that never waits, so the
+same code can run inside a desktop program's event loop. `fetch` is a thin
+command line around it now: it follows up to five redirects and prints each
+hop, and a key stops it in any phase. `fetch HOST [PATH] [PORT]` still works
+and still means plain HTTP.
+
 ### What is in the kernel, and what is not
 
 A standing question in this project: what actually gets compiled into the
@@ -1520,11 +1651,15 @@ user/           ring 3 programs, one directory each
   include/        the headers a program may see, and the whole of its world
   lib/            the C library every program links, plus opt-in ones
     fonts/          generated by tools/gen-assets.py, committed
+    http/           URLs, the HTTP request and the response parser
+    tls/            BearSSL driven without waiting, and the root
+                    certificates generated by tools/gen-trust-anchors.py
   gui/            the desktop: window manager, menus, dock, desktop, apps
 linker.ld       linker script, loads at 1 MiB
 boot/           the GRUB-free boot chain: stage 1, stage 2, VBE, layout
 tools/          scripts the Makefile invokes that are too long to be recipes
 docs/           prose that does not belong in this file
+third_party/    code by others, unmodified: BearSSL
 sysroot/        static contents of the disk image, named as they appear on it
 bin/            the original GRUB Legacy floppy image (template, never modified)
 legacy/         the 2011 Windows toolchain (DJGPP, VFD) and its batch files
