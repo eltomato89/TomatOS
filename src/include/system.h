@@ -132,6 +132,12 @@ extern void settextcolor(unsigned char forecolor, unsigned char backcolor);
 extern void panic(char *desc);
 extern void display_update_statusbar();
 
+/* Copies what the console printed from byte position *pos on into buf, at
+*  most len bytes, and moves *pos past them; returns how many. A position
+*  that has been overwritten starts at the oldest byte still kept. See "The
+*  console as a stream" in scrn.c for what the bytes are. */
+extern int console_stream_read(unsigned long *pos, unsigned char *buf, int len);
+
 /* GDT.C */
 
 /* Segment selectors, i.e. the byte offset of the descriptor inside the GDT.
@@ -203,6 +209,29 @@ extern void keyboard_install();
 extern void kb_inject(unsigned char ch);
 extern unsigned char getch();
 extern void kb_flush();
+
+/* The console's keyboard while a program has the screen (kb.c, "The
+*  console's own keyboard"). getch() and getchn() pick it by themselves for
+*  every caller that is not the screen's owner; these are the rest.
+*
+*    console_input()           SYS_CONWRITE: keys typed into the desktop's
+*                              Terminal; returns how many fitted
+*    console_wake()            the screen came back; readers look again
+*    console_interrupted()     takes a Ctrl+C waiting for the console
+*    console_interrupt_note()  a program read a Ctrl+C (syscall.c)
+*    console_interrupt_clear() forget one, before a program starts
+*
+*  CON_KEY_INTR is what Ctrl+C types. CON_KEY_REDRAW (Ctrl+R) is what
+*  getch() hands a reader the moment the screen comes back to the console,
+*  once: the shell redraws its prompt on it. */
+#define CON_KEY_INTR    3
+#define CON_KEY_REDRAW 18
+
+extern int  console_input(const unsigned char *keys, int n);
+extern void console_wake(void);
+extern int  console_interrupted(void);
+extern void console_interrupt_note(void);
+extern void console_interrupt_clear(void);
 
 /* MULTITASKING.C */
 extern void mt_install();

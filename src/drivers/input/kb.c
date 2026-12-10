@@ -7,6 +7,7 @@
 */
 
 #include <system.h>
+#include <syscall.h>
 #include <string.h>
 #include <stdio.h>
 
@@ -201,6 +202,23 @@ void keyboard_install()
     irq_install_handler(1, keyboard_handler);
 }
 
+/* The console's own keyboard, explained further down at console_input().
+*  Declared here because getch() and getchn() read it. */
+#define CON_IN_SIZE     64u
+#define CON_IN_CHANNEL  ((const void *)con_in)
+
+static volatile unsigned char con_in[CON_IN_SIZE];
+static volatile unsigned int  con_in_head;     /* next to be taken  */
+static volatile unsigned int  con_in_tail;     /* next to be filled */
+static volatile int           con_intr;        /* Ctrl+C was seen   */
+
+/* Bound on waiting for the screen's previous owner to end, see below. */
+#define CON_AWAIT_MS     1000
+#define CON_AWAIT_STEP     50
+
+static unsigned char con_take(void);
+static void con_await_end(int pid);
+
 /* Waits for a key and returns it.
 *
 *  This used to halt in a loop, and the loop was the problem rather than the
@@ -239,11 +257,25 @@ void keyboard_install()
 *
 *  Ring 3 reaches the keyboard through SYS_GETCH and arrives with IF set (tasks
 *  start with eflags 0x202 and cli is privileged), and vector 0x80 is a trap
-*  gate, so a user program always gets the blocking path. */
+*  gate, so a user program always gets the blocking path.
+*
+*  WHICH KEYBOARD. Since the shell keeps running while the desktop has the
+*  screen (see "The console's own keyboard" below), the keys a getch() is for
+*  depend on who asks. The program that has the screen reads the keyboard;
+*  everybody else -- the shell, a program it started -- reads what the
+*  desktop's Terminal window types, and must not take a physical key from
+*  under the desktop. The question is asked again after every wake, because
+*  the screen changes hands while a reader waits. And the moment it comes
+*  back, a reader that had been waiting for the Terminal is handed Ctrl+R
+*  once: the shell takes it as "draw the line again", since the screen it
+*  printed its prompt on is gone. */
 unsigned char getch()
 {
     unsigned char ky;
     unsigned long flags;
+    int routed;
+    int owner;
+    int waited_for;
 
     flags = kb_irq_save();
 
@@ -259,19 +291,44 @@ unsigned char getch()
         }
 
         flags = kb_irq_save();
-    }
-    else
-    {
-        /* KB_WAIT_MS is a bound on one wait, not on the read: a timeout only
-        *  sends the loop round again. */
-        while(last_key == EOS)
-        {
-            task_wait(KB_WAIT_CHANNEL, KB_WAIT_MS);
-        }
+        ky = last_key;
+        last_key = EOS;
+        kb_irq_restore(flags);
+        return ky;
     }
 
-    ky = last_key;
-    last_key = EOS;
+    /* KB_WAIT_MS is a bound on one wait, not on the read: a timeout only
+    *  sends the loop round again, and the source is decided anew. */
+    waited_for = -1;
+    for(;;)
+    {
+        owner = syscall_fb_owner();
+        routed = (owner >= 0 && owner != taskmgr_get_currpid());
+
+        if(routed)
+        {
+            waited_for = owner;
+            ky = con_take();
+            if(ky != EOS) break;
+            task_wait(CON_IN_CHANNEL, KB_WAIT_MS);
+            continue;
+        }
+
+        if(waited_for >= 0)
+        {
+            con_await_end(waited_for);
+            ky = CON_KEY_REDRAW;
+            break;
+        }
+
+        if(last_key != EOS)
+        {
+            ky = last_key;
+            last_key = EOS;
+            break;
+        }
+        task_wait(KB_WAIT_CHANNEL, KB_WAIT_MS);
+    }
 
     kb_irq_restore(flags);
 
@@ -322,12 +379,168 @@ void kb_inject(unsigned char ch)
 	task_wake(KB_WAIT_CHANNEL);
 }
 
+/* The non-blocking read, with the same choice of keyboard as getch(). The
+*  desktop's own SYS_INPUT comes through here too and gets the physical key,
+*  because it is the screen's owner; a program that is not and asks gets the
+*  Terminal's, so even a second program polling SYS_INPUT cannot take the
+*  desktop's keys away. */
 unsigned char getchn()
 {
-	char x;
-	x = last_key;
-	last_key = EOS;
+	unsigned char x;
+	unsigned long flags;
+	int owner;
+
+	flags = kb_irq_save();
+	owner = syscall_fb_owner();
+	if(owner >= 0 && owner != taskmgr_get_currpid())
+	{
+		x = con_take();
+	}
+	else
+	{
+		x = last_key;
+		last_key = EOS;
+	}
+	kb_irq_restore(flags);
 	return x;
+}
+
+/* ------------------------------------------------------------------ */
+/* The console's own keyboard                                          */
+/* ------------------------------------------------------------------ */
+
+/* WHY THE CONSOLE NEEDS A SECOND KEYBOARD. The shell used to stop while the
+*  desktop ran: it waited for the desktop to end, the desktop owned the one
+*  key slot, and nothing else was reading. To use the shell in a window, the
+*  shell has to keep reading while the desktop keeps reading too -- and with
+*  one slot, whoever looks first takes the key. So while a program has the
+*  screen, the physical keyboard is its alone, and the console reads from
+*  this queue instead, which the desktop fills with what is typed into its
+*  Terminal window (SYS_CONWRITE). It is a queue and not a slot because the
+*  Terminal hands over keys in batches: a desktop that was busy drawing for
+*  a while delivers several at once, and a slot would keep only the last.
+*
+*  Ctrl+C is part of it. A shell built-in that takes a while -- ping, dhcp,
+*  nslookup -- and the shell's wait for a program look for it with
+*  console_interrupted(), on whichever keyboard is the console's at the
+*  time; a program that reads the key itself has it taken off it on the way
+*  (syscall.c, SYS_GETCH and SYS_PEEKCH) and noted here, so that a program
+*  waiting in getch() for a line is stopped by it rather than handed a
+*  character it has no use for.
+*
+*  Everything here runs with interrupts off: the queue is filled from a
+*  system call, emptied by any task, and the source a reader picks depends on
+*  syscall.c's screen owner, which an exit can clear at any moment. The
+*  queue itself is declared above getch(), which reads it. */
+
+/* Takes the oldest key the Terminal typed, or EOS. Interrupts are off. */
+static unsigned char con_take(void)
+{
+	unsigned char c;
+
+	if(con_in_head == con_in_tail) return EOS;
+	c = con_in[con_in_head % CON_IN_SIZE];
+	con_in_head++;
+	return c;
+}
+
+/* The screen has just come back from the program that had it. Its exit
+*  usually follows within a millisecond -- the desktop gives the screen back
+*  first and returns from main() after -- and that exit prints "Task N
+*  exited". A shell that redrew its prompt before that line would have it
+*  printed across its prompt, so this waits until the owner is gone, for at
+*  most CON_AWAIT_MS: a program that gives the screen back and carries on
+*  must not keep the prompt away. Interrupts are off and stay off between
+*  the test and the wait, as system.h asks. */
+static void con_await_end(int pid)
+{
+	int waited;
+	int state;
+
+	for(waited = 0; waited < CON_AWAIT_MS; waited += CON_AWAIT_STEP)
+	{
+		state = taskmgr_task_state(pid);
+		if(state == TASK_STATE_EXITED || state == TASK_STATE_ABORTED ||
+		   state == TASK_STATE_NULL)
+			return;
+		task_wait(taskmgr_exit_channel(), CON_AWAIT_STEP);
+	}
+}
+
+int console_input(const unsigned char *keys, int n)
+{
+	unsigned long flags;
+	int i;
+
+	flags = kb_irq_save();
+	for(i = 0; i < n; i++)
+	{
+		if(keys[i] == EOS) continue;
+		if(con_in_tail - con_in_head >= CON_IN_SIZE) break;
+		con_in[con_in_tail % CON_IN_SIZE] = keys[i];
+		con_in_tail++;
+	}
+	kb_irq_restore(flags);
+
+	if(i > 0) task_wake(CON_IN_CHANNEL);
+	return i;
+}
+
+void console_wake(void)
+{
+	task_wake(CON_IN_CHANNEL);
+}
+
+void console_interrupt_note(void)
+{
+	con_intr = 1;
+}
+
+void console_interrupt_clear(void)
+{
+	unsigned long flags;
+
+	flags = kb_irq_save();
+	con_intr = 0;
+	kb_irq_restore(flags);
+}
+
+/* Takes a Ctrl+C that is waiting for the console, and says whether there
+*  was one. Only a Ctrl+C at the FRONT of the console's keyboard counts: a
+*  key typed before it is the running program's to read, and taking the
+*  Ctrl+C from behind it would reorder what the user typed. */
+int console_interrupted(void)
+{
+	unsigned long flags;
+	int owner;
+	int hit;
+
+	flags = kb_irq_save();
+
+	hit = con_intr;
+	con_intr = 0;
+
+	if(!hit)
+	{
+		owner = syscall_fb_owner();
+		if(owner >= 0 && owner != taskmgr_get_currpid())
+		{
+			if(con_in_head != con_in_tail &&
+			   con_in[con_in_head % CON_IN_SIZE] == CON_KEY_INTR)
+			{
+				con_in_head++;
+				hit = 1;
+			}
+		}
+		else if(last_key == CON_KEY_INTR)
+		{
+			last_key = EOS;
+			hit = 1;
+		}
+	}
+
+	kb_irq_restore(flags);
+	return hit;
 }
 
 /* gets() has been removed: the function returned a pointer to a local array

@@ -140,6 +140,12 @@
 
 #define SYS_NETOPT_NOWAIT  1     /* 1 = network calls answer SYS_EAGAIN        */
 
+/* The console as a terminal sees it: what it printed, as a byte stream from
+*  a position the caller keeps, and keys typed into it by the program that
+*  has the screen. See "The console for a Terminal window" in syscall.c. */
+#define SYS_CONREAD     33       /* conread(&pos, buf, len) -> bytes           */
+#define SYS_CONWRITE    34       /* conwrite(keys, len) -> keys taken          */
+
 /* Error returns. Negative so a valid result stays distinguishable. */
 #define SYS_ENOSYS       (-1)    /* no such call number                        */
 #define SYS_EFAULT       (-2)    /* argument pointer outside the caller's reach */
