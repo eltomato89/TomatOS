@@ -1207,7 +1207,7 @@ void taskmanager(char *cmd)
 		{
 			printf("No PID given!\n");
 		} else {
-			taskmgr_task_abort(atoi(prmv(2, cmd)), 0, "Canceled by user");
+			taskmgr_task_kill(atoi(prmv(2, cmd)), 0, "Canceled by user");
 		}
 	}
 
@@ -3680,7 +3680,7 @@ static void run_wait(int pid, const char *name)
 		if(console_interrupted())
 		{
 			net_irq_restore(flags);
-			taskmgr_task_abort(pid, 0, "Interrupted with Ctrl+C");
+			taskmgr_task_kill(pid, 0, "Interrupted with Ctrl+C");
 			printf("^C\n");
 			return;
 		}

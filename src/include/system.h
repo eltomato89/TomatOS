@@ -382,6 +382,11 @@ extern int task_wait(const void *channel, int timeout_ms);
 *  the next tick, so nothing here can switch tasks underneath a handler. */
 extern void task_wake(const void *channel);
 
+/* task_wake() for a lock's hand-over: the same wake, but task_wake_count()
+*  does not move. A lock's channel is never one that poll() reports, and a
+*  lock poll() itself takes while it scans must not look like news. */
+extern void task_wake_lock(const void *channel);
+
 /* task_wait() on several channels at once -- up to four, null entries
 *  skipped. A wake on any of them ends the wait; the caller re-tests them
 *  all, exactly as with task_wait(). For poll(), which waits on whatever
@@ -430,6 +435,20 @@ extern const void *taskmgr_exit_channel(void);
 
 extern int taskmgr_get_currpid();
 extern void taskmgr_task_abort(int pid, int error_number, const char *error_descr);
+
+/* A kill from outside the task -- kill(), Ctrl+C, "taskmgr -k". Like
+*  taskmgr_task_abort(), except that a task inside a task_nokill_begin()/
+*  _end() stretch is stopped at the end of the stretch instead of in the
+*  middle of it. See tasks.c. */
+extern void taskmgr_task_kill(int pid, int error_number, const char *error_descr);
+
+/* Marks a stretch of kernel code that holds something only its own locals
+*  know about -- a reference on the way from one table to another, a half
+*  finished teardown -- so that a kill waits for its end. Nests. The end of
+*  the outermost stretch carries out a kill that came in meanwhile and does
+*  not return then; it must not be called with interrupts off. */
+extern void task_nokill_begin(void);
+extern void task_nokill_end(void);
 
 /* The ordinary end of a task: it returned, or called exit(). status is what it
 *  handed back and is kept for "ps" to show. Same effect on the slot as

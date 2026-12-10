@@ -640,7 +640,7 @@ static void fat_lock_reap(void)
     fat_irq_restore(flags);
 
     if (broke)
-        task_wake(&fat_lock);
+        task_wake_lock(&fat_lock);
 }
 
 /* Takes it if it is free. Returns 1 when it is now ours, 0 when somebody else
@@ -681,7 +681,7 @@ static void fat_lock_release(void)
     fat_lock = 0;
     fat_irq_restore(flags);
 
-    task_wake(&fat_lock);
+    task_wake_lock(&fat_lock);
 }
 
 /* Blocks until the lock looks free or the bound above expires.

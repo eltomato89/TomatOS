@@ -837,7 +837,7 @@ void net_unlock(void)
     irq_restore(flags);
 
     if(freed)
-        task_wake(NET_LOCK_CHANNEL);
+        task_wake_lock(NET_LOCK_CHANNEL);
 }
 
 /* --- Configuration -------------------------------------------------------- */

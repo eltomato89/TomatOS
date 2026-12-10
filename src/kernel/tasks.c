@@ -261,6 +261,15 @@ static volatile uint32_t task_wakes;
 *  remembers the pair (pid, generation) and checks both. */
 static uint32_t task_gen[MAX_TASKS];
 
+/* Kills held back -- see taskmgr_task_kill(). task_nokill counts how deep
+*  the task is in sections that must not be cut short; a kill that arrives
+*  while it is above 0 is parked in task_kill_pending (with its number in
+*  task_kill_errno and its text already in tasks[].error, which nobody reads
+*  before the state is ABORTED) and carried out by task_nokill_end(). */
+static uint8_t task_nokill[MAX_TASKS];
+static uint8_t task_kill_pending[MAX_TASKS];
+static int     task_kill_errno[MAX_TASKS];
+
 /* The earliest armed deadline, or 0 when none is armed. This is what keeps the
 *  timeout check off the per-tick bill: schedule() tests one integer, and only
 *  when that test says a deadline is actually due does anything walk the table.
@@ -1649,6 +1658,12 @@ static void occupy_slot(int slot, const char *name, int prio, addrspace_t space)
 	*  state changes, so nobody can see the new task with the old number. */
 	task_gen[slot]++;
 
+	/* A killed task that died inside a stretch (a fault there) leaves its
+	*  count and perhaps a parked kill behind; the new one starts with
+	*  neither. */
+	task_nokill[slot] = 0;
+	task_kill_pending[slot] = 0;
+
 	__asm__ __volatile__ ("pushfl; popl %0; cli" : "=r" (flags) : : "memory");
 	task_space[slot] = space;
 	tasks[slot].state = TASK_STATE_SUSPENDED;
@@ -2114,7 +2129,7 @@ uint32_t taskmgr_task_gen(int pid)
 	return task_gen[pid];
 }
 
-void task_wake(const void *channel)
+static void task_wake_counted(const void *channel, int count)
 {
 	int i;
 	int preempt;
@@ -2124,7 +2139,7 @@ void task_wake(const void *channel)
 	*  sleeping task on the machine at once. */
 	if(channel == 0) return;
 
-	task_wakes++;
+	if(count) task_wakes++;
 
 	preempt = 0;
 
@@ -2143,6 +2158,21 @@ void task_wake(const void *channel)
 	}
 
 	if(preempt && current_task >= 0) tasks[current_task].cpu_time = 0;
+}
+
+void task_wake(const void *channel)
+{
+	task_wake_counted(channel, 1);
+}
+
+/* A lock's hand-over leaves task_wakes alone. No poll() ever reports a
+*  lock's channel, so its wake can never be the one poll() must not miss --
+*  and the network's lock is taken and given back by the very scan poll()
+*  makes of a socket, so counting it moved the count on every scan and
+*  poll() never blocked at all. */
+void task_wake_lock(const void *channel)
+{
+	task_wake_counted(channel, 0);
 }
 
 /* Gives up the rest of the current time slice.
@@ -2403,6 +2433,85 @@ void taskmgr_task_abort(int pid, int error_number, const char *error_descr)
 		//safe because waking only changes states and never switches tasks.
 		task_wake(taskmgr_exit_channel());
 	}
+}
+
+//A kill from outside: kill(), Ctrl+C, "taskmgr -k". taskmgr_task_abort()
+//stops a task wherever it is, and for a task in the middle of a system call
+//that can be in the middle of handing something over -- a FAT node held
+//only in a local between two disk reads, a window's 8 MiB of frames taken
+//out of their table and not yet freed, a proc claimed for release with its
+//descriptors not yet closed. Nothing would ever give those back. Code that
+//holds such things marks the stretch with task_nokill_begin()/_end(), and
+//a kill that arrives meanwhile waits for the end of it.
+//
+//Not for faults: a task that faulted cannot go on, and the exception
+//handler aborts it directly. Not for a task killing itself either, which
+//is in sys_kill() and holds nothing. The stretches are bounded -- disk I/O
+//with its timeouts, a loop over pages -- so a parked kill is late by
+//milliseconds, never for ever.
+void taskmgr_task_kill(int pid, int error_number, const char *error_descr)
+{
+	unsigned long flags;
+
+	if(pid < 0 || pid > MAX_TASKS-1)
+	{
+		taskmgr_task_abort(pid, error_number, error_descr);
+		return;
+	}
+
+	__asm__ __volatile__ ("pushfl; popl %0; cli" : "=r" (flags) : : "memory");
+	if(pid != current_task && task_nokill[pid] > 0 &&
+	   tasks[pid].state != TASK_STATE_ABORTED &&
+	   tasks[pid].state != TASK_STATE_EXITED &&
+	   tasks[pid].state != TASK_STATE_NULL)
+	{
+		task_kill_pending[pid] = 1;
+		task_kill_errno[pid] = error_number;
+		copy_bounded(tasks[pid].error, error_descr, sizeof(tasks[pid].error));
+		__asm__ __volatile__ ("pushl %0; popfl" : : "r" (flags) : "memory", "cc");
+		return;
+	}
+	__asm__ __volatile__ ("pushl %0; popfl" : : "r" (flags) : "memory", "cc");
+
+	taskmgr_task_abort(pid, error_number, error_descr);
+}
+
+void task_nokill_begin(void)
+{
+	unsigned long flags;
+
+	if(current_task < 0) return;
+	__asm__ __volatile__ ("pushfl; popl %0; cli" : "=r" (flags) : : "memory");
+	if(task_nokill[current_task] < 255) task_nokill[current_task]++;
+	__asm__ __volatile__ ("pushl %0; popfl" : : "r" (flags) : "memory", "cc");
+}
+
+//The end of a stretch. When it is the outermost one and a kill came in
+//meanwhile, the kill happens now: the task is aborted and gives up the CPU
+//here and for good. Interrupts are turned on for that, so the next tick
+//can elect somebody else; a caller is therefore never inside a cli when it
+//ends its outermost stretch -- nothing that holds interrupts off has any
+//business ending one.
+void task_nokill_end(void)
+{
+	unsigned long flags;
+	int me = current_task;
+	int die = 0;
+
+	if(me < 0) return;
+	__asm__ __volatile__ ("pushfl; popl %0; cli" : "=r" (flags) : : "memory");
+	if(task_nokill[me] > 0 && --task_nokill[me] == 0 && task_kill_pending[me])
+	{
+		task_kill_pending[me] = 0;
+		die = 1;
+	}
+	__asm__ __volatile__ ("pushl %0; popfl" : : "r" (flags) : "memory", "cc");
+
+	if(!die) return;
+
+	taskmgr_task_abort(me, task_kill_errno[me], tasks[me].error);
+	for(;;)
+		__asm__ __volatile__ ("sti; hlt" : : : "memory");
 }
 
 //The ordinary end of a task. Everything taskmgr_task_abort() says about not

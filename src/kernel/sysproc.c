@@ -608,7 +608,7 @@ int sys_kill(struct regs *r)
 	*  from an interrupt. */
 	slots[pid].kill_sig = sig;
 	slots[pid].kill_gen = p->gen;
-	taskmgr_task_abort(pid, sig, why);
+	taskmgr_task_kill(pid, sig, why);
 
 	sysproc_irq_restore(irq);
 
