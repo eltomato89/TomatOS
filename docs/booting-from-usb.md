@@ -47,9 +47,10 @@ the layout as it writes it. A good build ends like this:
 
 The module area is 4096 sectors, two mebibytes, and two programs fill most of
 what is used of it. `gui` carries its fonts, icons and wallpaper inside the
-program and is some 430 KB; `fetch` is some 170 KB, nearly all of it TLS --
-BearSSL's code and the 113 root certificates it checks a server against. The
-other five programs together are under 60 KB. Test programs such as
+program and is some 500 KB; `fetch` is some 240 KB, most of it TLS --
+BearSSL's code and the 113 root certificates it checks a server against.
+The other five programs together are about 150 KB; each links what it uses
+of newlib, the C library, and printing alone costs a program some 20 KB. Test programs such as
 `fputest` are not modules at all; they live in `/BIN` only
 (`USER_DISK_PROGS` in the Makefile).
 
@@ -149,7 +150,7 @@ is genuinely not being seen, and you are debugging the right problem.
 
 Some BIOS levels also expose `Startup` → `CSM Support`; if it is there, it
 must be **Yes**. The CSM is what provides int 13h, and int 13h is the entire
-mechanism by which stage 1, stage 2, the kernel and all eight modules reach
+mechanism by which stage 1, stage 2, the kernel and all seven modules reach
 memory.
 
 ### `Security` → `Secure Boot` = **Disabled**
@@ -340,11 +341,11 @@ the PCI address and ID of the controller it found. **If you instead see
 `USB: UHCI, 2 root port(s)`, you are not on a T430** — that is the QEMU
 control configuration.
 
-**`Modules: 8 (hello, ls, cat, fetch, rm, cp, gui, fputest)`.** This is the line
-that decides whether the machine is usable. Those eight programs were read off the
+**`Modules: 7 (hello, ls, cat, fetch, rm, cp, gui)`.** This is the line
+that decides whether the machine is usable. Those seven programs were read off the
 stick by *stage 2*, through int 13h, while the BIOS was still available, and
 handed to the kernel as Multiboot modules — exactly the way GRUB would have.
-They are the only commands the machine will have. A count lower than eight, or
+They are the only commands the machine will have. A count lower than seven, or
 `Modules: 0`, means stage 2's module table and the sectors disagree, and the
 place to look is the `make bootdisk` output quoted at the top of this
 document.
