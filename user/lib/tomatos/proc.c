@@ -474,7 +474,12 @@ long sysconf(int name)
 
 	switch(name)
 	{
-	case _SC_ARG_MAX:          return TOS_ARGV_MAX * 256L;
+	/* What spawnv() takes: the argv and envp strings together, and the
+	*  pointer arrays count against the same 2 KiB (exec.c), so a block
+	*  close to it can still fail. A caller sizes a command line by this,
+	*  and a larger number would only be one the kernel then refuses with
+	*  E2BIG. */
+	case _SC_ARG_MAX:          return TOS_ARG_MAX;
 	case _SC_CHILD_MAX:        return 64;
 	case _SC_CLK_TCK:          return 1000;   /* times() counts in ms */
 	case _SC_OPEN_MAX:         return TOS_OPEN_MAX;

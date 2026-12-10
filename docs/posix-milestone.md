@@ -152,9 +152,6 @@ Collected from the streams' reports, so that nothing gets lost:
   - A ninth client window is never shown: `user/gui/clients.c:224-229,325`
     only take a window from the NEW notice, and `src/kernel/syswin.c:1428`
     clears it once reported.
-  - `sysconf(_SC_ARG_MAX)` says 16384, but the kernel limit is 2048
-    (`user/lib/tomatos/proc.c:477`). exec.c also counts the pointer arrays
-    against the 2048.
   - Stale text: `docs/libc.md:179-196` (ENOSYS, kill fallback),
     `src/kernel/syssock.c:48` (TCP_RCV_BUF is 32768),
     `user/include/tomatos/sys.h:14` ("three calls"), and the twin.h error
