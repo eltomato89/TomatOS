@@ -52,12 +52,14 @@
 *      read-modify-write. See fat_set_entry(), where the mask that does it
 *      is the only difference from FAT16.
 *
-*  No allocation. Two static 512 byte buffers do all the work: one caches a
-*  FAT sector, one caches a data or directory sector. They are separate on
+*  Two static 512 byte buffers do all the sector work: one caches a FAT
+*  sector, one caches a data or directory sector. They are separate on
 *  purpose - walking a chain alternates between the two areas constantly,
-*  and a single buffer would reload a sector on every step. This keeps the
-*  promise fat.h makes, that a directory read never touches the heap, and it
-*  means the filesystem works before heap_init() has ever run.
+*  and a single buffer would reload a sector on every step. They keep every
+*  path-based call - a directory listing, a read, a create - off the heap,
+*  so the filesystem works before heap_init() has ever run. The one thing
+*  that does come from the heap is an OPEN NODE (see below), and only
+*  opening a file makes one.
 *
 *  BEING STATIC, they are also the reason there is a lock in this file now.
 *  Two tasks in here at once share them, and one can be handed the other's
@@ -73,6 +75,50 @@
 *  the caches changes because of that - they were already the difference
 *  between one read per step and two - but the reason they are here is no
 *  longer "it is a bit faster".
+*
+*  --- Long file names --------------------------------------------------------
+*
+*  VFAT long names are read and written. A long name is a run of extra
+*  directory entries in FRONT of the 8.3 entry, each carrying thirteen UTF-16
+*  characters, numbered backwards, and every one of them stamped with a
+*  checksum of the 8.3 name they belong to. They are marked by an attribute
+*  combination (read only + hidden + system + volume label) that no 8.3 entry
+*  can have, which is how a driver that knows nothing about them skips them.
+*
+*  At the API the names are UTF-8; on the disk they are UTF-16, and the
+*  conversion happens here in both directions. Lookups are case insensitive
+*  and case preserving, and they match a name against both its long form and
+*  its 8.3 form, so "EINLAN~1.TXT" finds "Ein langer Name.txt" as Windows
+*  would. A name that is 8.3 in one case per part ("hello.c", "README.TXT",
+*  "readme.TXT") gets NO long entries: the two lower case bits Windows NT
+*  keeps in DIR_NTRes say which part is lower case, and every other
+*  name gets a long name plus a generated BASIS~N.EXT, numbered the way
+*  Windows numbers them. See fat_short_name().
+*
+*  The names never sit on the kernel stack. A component is up to 255 bytes,
+*  and the long name being assembled from the disk up to 260 UTF-16
+*  characters; that is half a kilobyte or more per buffer on a 4 KiB stack
+*  shared with every caller above. They live in statics beside the sector
+*  caches instead, under the same lock and for the same reason.
+*
+*  --- Open nodes ---------------------------------------------------------------
+*
+*  An open file is a fat_node: where its 8.3 entry sits on the disk, what the
+*  entry says, and a cursor into its cluster chain, so that reading or
+*  writing a file front to back costs one FAT lookup per cluster instead of
+*  one walk from the start per call. Nodes are shared: two descriptors on one
+*  file are one node, found by where the entry sits, and so are the
+*  path-based calls the shell and the legacy system calls make - they look
+*  the node up before they touch a file, and work on it if somebody has the
+*  file open. That is what keeps a size or a first cluster cached in a node
+*  from ever disagreeing with what another caller just wrote.
+*
+*  --- Errors -------------------------------------------------------------------
+*
+*  Every function that can fail returns a NEGATIVE ERRNO, -TOS_ENOENT and
+*  friends from abi/tomatos/abi.h, and leaves a sentence in fat_last_error()
+*  for a shell that wants to print one. fat_fail() sets both. The errno is
+*  what a program acts on; the sentence is what a person reads.
 *
 *  --- Writing ---------------------------------------------------------------
 *
@@ -106,13 +152,50 @@
 *       at worst some unreferenced clusters. There is no journal here and
 *       there will not be one; the ordering is all the protection there is.
 *
-*  All four are statements about what is ON THE MEDIUM when the next write is
+*  Names, directories and renames add three more, and they are the same
+*  idea applied to directory entries:
+*
+*    5. A NAME is committed by its 8.3 entry. A long name's entries are
+*       written first and the 8.3 entry last, with a barrier between them
+*       when they are in different sectors. A torn create therefore leaves
+*       only long name entries with no 8.3 entry behind them, whose checksum
+*       matches nothing, and every driver ignores those. Removing a name runs
+*       the other way: the 8.3 entry is marked deleted first, then its long
+*       entries, so a torn removal again leaves only orphans.
+*
+*    6. mkdir: the new cluster is taken, zeroed and given its "." and ".."
+*       entries, a barrier, and only then is the parent's entry written as
+*       the commit point. rmdir: the directory has to be empty and not open,
+*       its entry goes first, then a barrier, then its cluster - rule 4 in
+*       the shrinking direction.
+*
+*    7. rename: within one directory, the name is rewritten in place when
+*       the new one fits into the slots of the old within the sector of the
+*       8.3 entry - one sector write, with the 8.3 entry keeping its place
+*       as the commit point. Otherwise the new name
+*       is created first, pointing at the same chain, a barrier, ".." of a
+*       moved directory is pointed at its new parent, a barrier, and the old
+*       name goes last. During that window the chain has two names, never
+*       none: fsck calls that a cross link and repairs it by dropping one
+*       name, where the other order could lose the file. Replacing an
+*       existing target re-points the target's own 8.3 entry at the chain
+*       (one sector, so atomic), and the target's old clusters are released
+*       last, behind a barrier. A directory may not move into its own
+*       subtree, which would cut it off from the root.
+*
+*  Unlinking or renaming a file that is open is refused with EBUSY, and so
+*  is removing an open directory. A node keyed by the place of an entry that
+*  has gone would otherwise write into whatever entry takes that place next.
+*  The node has room for a deferred delete (unlink now, release the clusters
+*  at the last close), which SFTP will want; nothing sets it yet.
+*
+*  All seven are statements about what is ON THE MEDIUM when the next write is
 *  issued, and until recently none of them said so, because against ATA it was
 *  free: ata_transfer() ends every write with a cache flush. A stick
 *  acknowledges a SCSI WRITE when it has the data rather than when the flash
 *  does, so on removable media the rules were the order the writes were ASKED
 *  for and nothing more. fat_sync() is what puts the guarantee back, at the
-*  four transitions the rules above actually name - see the comment
+*  transitions the rules above actually name - see the comment
 *  above it, which also says what a flush that FAILS means and why every
 *  caller answers it by stopping short of the dangerous step.
 *
@@ -121,8 +204,10 @@
 
 #include <system.h>
 #include <string.h>
+#include <mm.h>
 #include <blockdev.h>
 #include <fat.h>
+#include <tomatos/abi.h>
 
 /* --- On disk constants ---------------------------------------------------- */
 
@@ -176,7 +261,7 @@
 *  the name, the attribute, the first cluster and the size and nothing else. */
 #define DIR_Name          0     /* 11 bytes, 8.3, space padded              */
 #define DIR_Attr         11
-#define DIR_NTRes        12     /* reserved, must be written as zero        */
+#define DIR_NTRes        12     /* Windows NT's case bits, see below        */
 #define DIR_CrtTimeTenth 13
 #define DIR_CrtTime      14
 #define DIR_CrtDate      16
@@ -205,6 +290,30 @@
 #define DIRENT_FREE      0x00   /* this and everything after it is unused   */
 #define DIRENT_DELETED   0xE5
 #define DIRENT_E5        0x05   /* stands for a literal 0xE5 in the name    */
+
+/* DIR_NTRes. The specification calls the byte reserved; Windows NT put two
+*  bits into it, and every driver since honours them: the base name, or the
+*  extension, is to be SHOWN in lower case. That is how "hello.c" keeps its
+*  case without the three directory entries a long name would cost. Nothing
+*  else in the byte is used, and it is written as zero otherwise. */
+#define NTRES_LOWER_BASE 0x08
+#define NTRES_LOWER_EXT  0x10
+
+/* A long name entry, byte offsets into its 32 bytes. LDIR_Attr is at the same
+*  place as DIR_Attr - that is the whole trick of the format - and
+*  LDIR_FstClusLO is always zero, so that a tool which follows the first
+*  cluster of every entry it does not understand finds nothing to follow. */
+#define LDIR_Ord          0     /* sequence number; 0x40 marks the last     */
+#define LDIR_Attr        11     /* ATTR_LONG_NAME                           */
+#define LDIR_Type        12     /* zero                                     */
+#define LDIR_Chksum      13     /* checksum of the 8.3 name it belongs to   */
+#define LDIR_FstClusLO   26     /* zero                                     */
+
+#define LFN_LAST         0x40   /* in LDIR_Ord: the entry with the name's end */
+#define LFN_SEQ_MASK     0x1F
+#define LFN_CHARS        13     /* UTF-16 characters per entry              */
+#define LFN_MAX_ENTRIES  20     /* 20 * 13 = 260 >= 255 characters          */
+#define LFN_MAX_CHARS    255    /* the longest name the format allows       */
 
 /* The two cluster counts that separate the three FAT flavours. They are
 *  exact and they are not negotiable: a volume with 4084 data clusters is
@@ -254,6 +363,26 @@ static uint32_t fat_total_sectors = 0;  /* what the BPB claims the volume is */
 
 static char     fat_vol_label[12];
 static const char *fat_err = "";
+
+/* The one way a failure is reported: the sentence for fat_last_error() and
+*  the errno the caller returns, in one call, so that no path can set one
+*  and forget the other. err is a positive TOS_E* and the answer is its
+*  negation, ready to be returned:
+*
+*      return fat_fail(TOS_ENOENT, "no such file or directory");
+*
+*  The sentences are constants or fat_msg (below), never stack memory, for
+*  the reason fat_last_error() gives. */
+static int fat_fail(int err, const char *msg)
+{
+    fat_err = msg;
+    return -err;
+}
+
+/* Bumped by every write of a data or directory sector, and by a mount. The
+*  legacy directory reader keeps its place in a directory between calls (see
+*  fat_readdir_name()) and this is how it knows the place may have moved. */
+static uint32_t fat_gen = 0;
 
 /* Where the next search for a free cluster starts. Purely a hint: it is
 *  never trusted, the scan validates every entry it looks at and wraps, and
@@ -602,7 +731,7 @@ static void fat_lock_wait(void)
     fat_irq_restore(flags);
 }
 
-/* The way in. Returns 0 holding the lock, or -1 with fat_err set.
+/* The way in. Returns 0 holding the lock, or -TOS_EBUSY with fat_err set.
 *
 *  Every public entry point that touches a cache or the medium is a thin shell
 *  around this, its body, and fat_lock_release(). That shape is not decoration
@@ -631,9 +760,9 @@ static void fat_lock_wait(void)
 *  arrangement can be relied on to produce.
 *
 *  EVERY WAY OUT RELEASES, which in a file with this many error returns is the
-*  other half of the argument for the split. The bodies below return -1 from
-*  thirty or so places between them and not one of them has to remember to
-*  unlock, because the shell is the only thing that ever locked. */
+*  other half of the argument for the split. The bodies below return an error
+*  from a hundred or so places between them and not one of them has to
+*  remember to unlock, because the shell is the only thing that ever locked. */
 static int fat_lock_acquire(void)
 {
     uint32_t start;
@@ -643,6 +772,14 @@ static int fat_lock_acquire(void)
         return 0;
 
     start = (uint32_t)timer_get_ticks();
+
+    /* A task inside the filesystem that is waiting for itself would wait
+    *  out the whole bound and then fail. Nothing does that - the bodies never
+    *  call a shell, see above - but a release() run from the reaper while the
+    *  reaper itself holds the lock would be the first, and costs fifteen
+    *  seconds to find out about rather than an instant. */
+    if (fat_lock_owner >= 0 && fat_lock_owner == taskmgr_get_currpid())
+        return fat_fail(TOS_EBUSY, "the filesystem is busy (re-entered)");
 
     for (;;)
     {
@@ -658,8 +795,7 @@ static int fat_lock_acquire(void)
             *  tolerate - see the note there. Degrading to an error is the
             *  whole purpose of the bound: a lock lost despite the reaping
             *  above must not become a machine that stops. */
-            fat_err = "the filesystem is busy";
-            return -1;
+            return fat_fail(TOS_EBUSY, "the filesystem is busy");
         }
     }
 }
@@ -789,7 +925,7 @@ static void fat_msg_cat(uint32_t *n, const char *s)
 *  block layer has something to say - why it refused. with_reason is off for
 *  the callers that are reporting a STATE rather than a failed call, where
 *  blk_last_error() would be about some older, unrelated request. */
-static void fat_dev_err(const char *what, int with_reason)
+static int fat_dev_err(const char *what, int with_reason)
 {
     uint32_t n = 0;
     const char *what_it_is;
@@ -823,6 +959,7 @@ static void fat_dev_err(const char *what, int with_reason)
     }
 
     fat_err = fat_msg;
+    return -TOS_EIO;
 }
 
 /* --- The ordering barrier --------------------------------------------------
@@ -904,8 +1041,7 @@ static int fat_sync(const char *what)
     if (blk_flush(fat_drive) == 0)
         return 0;
 
-    fat_dev_err(what, 1);
-    return -1;
+    return fat_dev_err(what, 1);
 }
 
 /* --- Cached sector reads -------------------------------------------------- */
@@ -918,8 +1054,7 @@ static int fat_get_fat_sector(uint32_t lba)
     fat_buf_valid = 0;
     if (blk_read(fat_drive, lba, 1, fat_buf) < 0)
     {
-        fat_dev_err("read error in the FAT", 1);
-        return -1;
+        return fat_dev_err("read error in the FAT", 1);
     }
     fat_buf_lba = lba;
     fat_buf_valid = 1;
@@ -934,8 +1069,7 @@ static int fat_get_data_sector(uint32_t lba)
     dat_buf_valid = 0;
     if (blk_read(fat_drive, lba, 1, dat_buf) < 0)
     {
-        fat_dev_err("read error in the data area", 1);
-        return -1;
+        return fat_dev_err("read error in the data area", 1);
     }
     dat_buf_lba = lba;
     dat_buf_valid = 1;
@@ -1039,7 +1173,7 @@ static int fat_put_fat_sector(uint32_t sec)
             {
                 fat_buf_valid = 0;
                 fat_write_locked = 1;
-                return -1;
+                return -TOS_EIO;
             }
         }
 
@@ -1055,13 +1189,11 @@ static int fat_put_fat_sector(uint32_t sec)
             if (k < fat_fat_copies)
             {
                 fat_write_locked = 1;
-                fat_dev_err("FAT copies left inconsistent"
-                            " - volume is now read only", 1);
-                return -1;
+                return fat_dev_err("FAT copies left inconsistent"
+                                   " - volume is now read only", 1);
             }
 
-            fat_dev_err("write error in the FAT", 1);
-            return -1;
+            return fat_dev_err("write error in the FAT", 1);
         }
         fat_written += BLK_SECTOR_SIZE;
     }
@@ -1072,15 +1204,17 @@ static int fat_put_fat_sector(uint32_t sec)
 static int fat_put_data_sector(void)
 {
     if (!dat_buf_valid)
-    {
-        fat_err = "nothing cached to write back";
-        return -1;
-    }
+        return fat_fail(TOS_EIO, "nothing cached to write back");
+
+    /* Before the write rather than after it: a write that fails may still
+    *  have changed the sector, and a directory reader that kept its place
+    *  across it would then be trusting a place nobody can vouch for. */
+    fat_gen++;
+
     if (blk_write(fat_drive, dat_buf_lba, 1, dat_buf) < 0)
     {
         dat_buf_valid = 0;
-        fat_dev_err("write error in the data area", 1);
-        return -1;
+        return fat_dev_err("write error in the data area", 1);
     }
     fat_written += BLK_SECTOR_SIZE;
     return 0;
@@ -1114,11 +1248,10 @@ static int fat_byte(uint32_t off, uint8_t *out)
 
     if (sec >= fat_sec_per_fat)
     {
-        fat_err = "FAT entry outside the FAT";
-        return -1;
+        return fat_fail(TOS_EIO, "FAT entry outside the FAT");
     }
     if (fat_get_fat_sector(fat_fat_lba + sec) < 0)
-        return -1;
+        return -TOS_EIO;
 
     *out = fat_buf[off % BLK_SECTOR_SIZE];
     return 0;
@@ -1167,13 +1300,13 @@ static int fat_entry(uint32_t n, uint32_t *out)
         off = n * 4;
 
         if (fat_byte(off, &b0) < 0)
-            return -1;
+            return -TOS_EIO;
         if (fat_byte(off + 1, &b1) < 0)
-            return -1;
+            return -TOS_EIO;
         if (fat_byte(off + 2, &b2) < 0)
-            return -1;
+            return -TOS_EIO;
         if (fat_byte(off + 3, &b3) < 0)
-            return -1;
+            return -TOS_EIO;
 
         v = (uint32_t)b0
           | ((uint32_t)b1 << 8)
@@ -1190,9 +1323,9 @@ static int fat_entry(uint32_t n, uint32_t *out)
         off = n * 2;
 
     if (fat_byte(off, &b0) < 0)
-        return -1;
+        return -TOS_EIO;
     if (fat_byte(off + 1, &b1) < 0)
-        return -1;
+        return -TOS_EIO;
 
     v = (uint32_t)b0 | ((uint32_t)b1 << 8);
 
@@ -1301,8 +1434,7 @@ static int fat_patch_fat(uint32_t off, const uint8_t *v, const uint8_t *m,
 
     if ((off + n - 1) / BLK_SECTOR_SIZE >= fat_sec_per_fat)
     {
-        fat_err = "FAT entry outside the FAT";
-        return -1;
+        return fat_fail(TOS_EIO, "FAT entry outside the FAT");
     }
 
     /* One round of writes per sector the entry touches, which is one in
@@ -1316,7 +1448,7 @@ static int fat_patch_fat(uint32_t off, const uint8_t *v, const uint8_t *m,
         sec = (off + i) / BLK_SECTOR_SIZE;
 
         if (fat_get_fat_sector(fat_fat_lba + sec) < 0)
-            return -1;
+            return -TOS_EIO;
 
         for (j = i; j < n && (off + j) / BLK_SECTOR_SIZE == sec; j++)
         {
@@ -1326,7 +1458,7 @@ static int fat_patch_fat(uint32_t off, const uint8_t *v, const uint8_t *m,
         }
 
         if (fat_put_fat_sector(sec) < 0)
-            return -1;
+            return -TOS_EIO;
 
         i = j;
     }
@@ -1374,8 +1506,8 @@ static int fat_set_entry(uint32_t n, uint32_t v)
 
     if (!fat_cluster_valid(n))
     {
-        fat_err = "refusing to write a FAT entry that is not a cluster";
-        return -1;
+        return fat_fail(TOS_EIO,
+                        "refusing to write a FAT entry that is not a cluster");
     }
 
     if (fat_bits == 32)
@@ -1440,7 +1572,7 @@ static int fat_next_cluster(uint32_t c, uint32_t *next)
     uint32_t v;
 
     if (fat_entry(c, &v) < 0)
-        return -1;
+        return -TOS_EIO;
 
     if (v >= fat_eoc_min())
         return 1;
@@ -1449,8 +1581,7 @@ static int fat_next_cluster(uint32_t c, uint32_t *next)
     {
         /* Free (0), reserved (1) or bad (0xFF7). None of them may appear in
         *  a chain, and following one would read an arbitrary sector. */
-        fat_err = "corrupt cluster chain";
-        return -1;
+        return fat_fail(TOS_EIO, "corrupt cluster chain");
     }
 
     *next = v;
@@ -1476,16 +1607,14 @@ static int fat_walk(uint32_t *c, uint32_t steps)
 
     if (!fat_cluster_valid(cur))
     {
-        fat_err = "invalid start cluster";
-        return -1;
+        return fat_fail(TOS_EIO, "invalid start cluster");
     }
 
     while (done < steps)
     {
         if (done > fat_clusters)
         {
-            fat_err = "cyclic cluster chain";
-            return -1;
+            return fat_fail(TOS_EIO, "cyclic cluster chain");
         }
         r = fat_next_cluster(cur, &cur);
         if (r != 0)
@@ -1497,7 +1626,38 @@ static int fat_walk(uint32_t *c, uint32_t steps)
     return 0;
 }
 
-/* --- 8.3 names ------------------------------------------------------------ */
+/* --- Names ----------------------------------------------------------------
+*
+*  A name exists in up to two forms on the disk, and this section turns both
+*  into one: UTF-16 characters a comparison can run over. The 8.3 form is
+*  eleven bytes of a DOS code page, padded with spaces; the long form is up
+*  to 255 UTF-16 characters spread over long name entries. The API speaks
+*  UTF-8, and the two buffers below are where the conversions land.
+*
+*  BOTH LIVE HERE AND NOT ON THE STACK. fat_want is up to 510 bytes and
+*  fat_lfn 520, and a 4 KiB kernel stack shared with the system call above
+*  and the block driver below has no room for either; the build refuses any
+*  frame over 768 bytes anyway. Like the sector caches they are only touched
+*  with the FAT lock held, which makes one copy of each enough. The rule that
+*  comes with them: a directory scan overwrites fat_lfn with every name it
+*  passes, so whatever wants a long name uses it before the next step of the
+*  scan; and fat_want is set by the path walk for every component, so it
+*  holds the LAST component of the last path resolved. */
+
+/* The name a caller is looking for, or is about to create. */
+static uint16_t fat_want[LFN_MAX_CHARS];
+static uint32_t fat_want_len = 0;
+
+/* The long name of the entry the last directory scan step handed back. */
+static uint16_t fat_lfn[LFN_MAX_ENTRIES * LFN_CHARS];
+
+/* Where the thirteen characters of a long name entry sit inside it: five,
+*  then six past the attribute, checksum and type bytes, then two past the
+*  always-zero cluster field. Each is a little endian UTF-16 unit. */
+static const uint8_t fat_lfn_off[LFN_CHARS] =
+{
+    1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30
+};
 
 static char fat_upper(char c)
 {
@@ -1506,23 +1666,337 @@ static char fat_upper(char c)
     return c;
 }
 
-/* Case insensitive comparison of two NUL terminated names. There is no
-*  strncasecmp in this kernel and the names are short, so it is spelled out. */
-static int fat_name_eq(const char *a, const char *b)
+/* One character as a comparison sees it: case folded to upper case.
+*
+*  Windows compares names through an upcase table of all 65536 characters,
+*  stored on every exFAT volume and built into every FAT driver. 128 KiB of
+*  table is not something to carry for the names people actually type, so
+*  this covers the scripts whose case pairs sit at fixed distances: ASCII,
+*  Latin-1, Latin Extended-A (pairs of neighbours, with the parity flipping
+*  in two runs), basic Greek and Cyrillic. Anything else compares exactly,
+*  which errs on the side of "two different files" - a lookup that fails is
+*  a message, a lookup that finds the wrong file is a write into it. */
+static uint16_t fat_fold(uint16_t c)
 {
-    while (*a && *b)
+    if (c < 0x80)
     {
-        if (fat_upper(*a) != fat_upper(*b))
-            return 0;
-        a++;
-        b++;
+        if (c >= 'a' && c <= 'z')
+            return (uint16_t)(c - 0x20);
+        return c;
     }
-    return (*a == '\0' && *b == '\0');
+    if (c >= 0xE0 && c <= 0xFE && c != 0xF7)
+        return (uint16_t)(c - 0x20);
+    if (c == 0xFF)
+        return 0x178;
+    if (c >= 0x100 && c <= 0x17F)
+    {
+        /* Four letters in the block have no partner of the other case. */
+        if (c == 0x130 || c == 0x131 || c == 0x138 || c == 0x149 ||
+            c == 0x17F)
+            return c;
+        /* Here the capital is the ODD one of each pair ... */
+        if ((c >= 0x139 && c <= 0x148) || (c >= 0x179 && c <= 0x17E))
+            return (c & 1) ? c : (uint16_t)(c - 1);
+        /* ... and everywhere else in the block the even one. */
+        return (c & 1) ? (uint16_t)(c - 1) : c;
+    }
+    if (c >= 0x3B1 && c <= 0x3C9 && c != 0x3C2)
+        return (uint16_t)(c - 0x20);
+    if (c >= 0x430 && c <= 0x44F)
+        return (uint16_t)(c - 0x20);
+    if (c >= 0x450 && c <= 0x45F)
+        return (uint16_t)(c - 0x50);
+    return c;
 }
 
-/* Turns the eleven padded bytes of a directory entry into something
-*  printable: trailing spaces gone, a dot only when there is an extension.
-*  out must hold FAT_NAME_MAX bytes.
+static int fat_units_eq(const uint16_t *a, const uint16_t *b, uint32_t n)
+{
+    uint32_t i;
+
+    for (i = 0; i < n; i++)
+    {
+        if (fat_fold(a[i]) != fat_fold(b[i]))
+            return 0;
+    }
+    return 1;
+}
+
+/* memcmp(), which the kernel's library does not have. */
+static int fat_bytes_eq(const uint8_t *a, const uint8_t *b, uint32_t n)
+{
+    uint32_t i;
+
+    for (i = 0; i < n; i++)
+    {
+        if (a[i] != b[i])
+            return 0;
+    }
+    return 1;
+}
+
+/* Strict UTF-8 into fat_want. Returns 0, or -1 when the bytes are not UTF-8:
+*  a stray continuation byte, a sequence cut short, an overlong form, a
+*  surrogate or a value past U+10FFFF. Characters above U+FFFF become a
+*  surrogate pair, as VFAT stores them. len is at most LFN_MAX_CHARS, and no
+*  UTF-8 sequence is shorter than the UTF-16 it becomes, so fat_want cannot
+*  overflow. */
+static int fat_utf8_decode(const char *s, uint32_t len)
+{
+    uint32_t i = 0;
+    uint32_t n = 0;
+    uint32_t c;
+    uint32_t need;
+    uint32_t k;
+    uint8_t b;
+
+    while (i < len)
+    {
+        b = (uint8_t)s[i];
+
+        if (b < 0x80)
+        {
+            c = b;
+            need = 0;
+        }
+        else if ((b & 0xE0) == 0xC0)
+        {
+            c = b & 0x1F;
+            need = 1;
+        }
+        else if ((b & 0xF0) == 0xE0)
+        {
+            c = b & 0x0F;
+            need = 2;
+        }
+        else if ((b & 0xF8) == 0xF0)
+        {
+            c = b & 0x07;
+            need = 3;
+        }
+        else
+        {
+            return -1;
+        }
+
+        if (need > len - i - 1)
+            return -1;
+
+        for (k = 1; k <= need; k++)
+        {
+            b = (uint8_t)s[i + k];
+            if ((b & 0xC0) != 0x80)
+                return -1;
+            c = (c << 6) | (b & 0x3F);
+        }
+
+        if ((need == 1 && c < 0x80) || (need == 2 && c < 0x800) ||
+            (need == 3 && c < 0x10000) || c > 0x10FFFF ||
+            (c >= 0xD800 && c <= 0xDFFF))
+            return -1;
+
+        if (c >= 0x10000)
+        {
+            c -= 0x10000;
+            fat_want[n++] = (uint16_t)(0xD800 | (c >> 10));
+            fat_want[n++] = (uint16_t)(0xDC00 | (c & 0x3FF));
+        }
+        else
+        {
+            fat_want[n++] = (uint16_t)c;
+        }
+
+        i += need + 1;
+    }
+
+    fat_want_len = n;
+    return 0;
+}
+
+/* Puts one component of a path, len bytes at s, into fat_want.
+*
+*  A component that is not UTF-8 is taken as Latin-1 instead, a byte per
+*  character. That is not a guess about what the caller meant: it is what
+*  makes the 8.3 names of other systems reachable. Their bytes above 0x7F are
+*  in some DOS code page, which this driver does not know, and it hands them
+*  out unchanged in fat_dirent (and as their Latin-1 reading in UTF-8, see
+*  fat_short_chars()); a legacy program that passes such a name back gets
+*  the same characters again, either way it was spelled.
+*
+*  The limit is 255 BYTES, the POSIX NAME_MAX that abi.h promises, and not
+*  255 UTF-16 characters, the format's own: a name has to fit the byte count
+*  of a tos_dirent, and a byte limit is also one a caller can check without
+*  knowing UTF-16. A name within it is always within the format's limit. */
+static int fat_want_set(const char *s, uint32_t len)
+{
+    uint32_t i;
+
+    if (len == 0)
+        return fat_fail(TOS_ENOENT, "empty file name");
+    if (len > LFN_MAX_CHARS)
+        return fat_fail(TOS_ENAMETOOLONG, "name is longer than 255 bytes");
+
+    if (fat_utf8_decode(s, len) == 0)
+        return 0;
+
+    for (i = 0; i < len; i++)
+        fat_want[i] = (uint16_t)(uint8_t)s[i];
+    fat_want_len = len;
+    return 0;
+}
+
+/* Is fat_want "." or ".."? Those are entries every subdirectory has, and
+*  never names anybody may create, remove or rename. */
+static int fat_want_is_dot(void)
+{
+    if (fat_want_len == 1 && fat_want[0] == '.')
+        return 1;
+    if (fat_want_len == 2 && fat_want[0] == '.' && fat_want[1] == '.')
+        return 1;
+    return 0;
+}
+
+/* Can fat_want be created? The characters Windows refuses in a long name,
+*  the control characters and a name that ends in a dot or a space. The last
+*  rule is Windows' too: it strips those quietly, so a file called "notes."
+*  could be created here and never opened there. Refused rather than
+*  stripped, because a name the caller did not ask for is a name the caller
+*  cannot find again. */
+static int fat_want_check(void)
+{
+    uint32_t i;
+    uint16_t c;
+
+    if (fat_want_is_dot())
+        return fat_fail(TOS_EINVAL, "\".\" and \"..\" cannot be created");
+
+    for (i = 0; i < fat_want_len; i++)
+    {
+        c = fat_want[i];
+        if (c < 0x20 || c == '"' || c == '*' || c == '/' || c == ':' ||
+            c == '<' || c == '>' || c == '?' || c == '\\' || c == '|')
+            return fat_fail(TOS_EINVAL,
+                            "name contains a character FAT does not allow");
+    }
+
+    c = fat_want[fat_want_len - 1];
+    if (c == '.' || c == ' ')
+        return fat_fail(TOS_EINVAL, "name ends in a dot or a space");
+
+    return 0;
+}
+
+/* Writes n UTF-16 characters as UTF-8, with a terminator, into out. Returns
+*  the length without the terminator, or -1 when it does not fit into max
+*  bytes. A surrogate without its partner becomes U+FFFD, the replacement
+*  character: a name another system wrote badly is still listed, and the
+*  listing stays valid UTF-8. */
+static int fat_utf8_put(const uint16_t *u, uint32_t n, char *out,
+                        uint32_t max)
+{
+    uint32_t i;
+    uint32_t o = 0;
+    uint32_t c;
+    uint32_t need;
+
+    for (i = 0; i < n; i++)
+    {
+        c = u[i];
+
+        if (c >= 0xD800 && c <= 0xDBFF && i + 1 < n &&
+            u[i + 1] >= 0xDC00 && u[i + 1] <= 0xDFFF)
+        {
+            c = 0x10000 + ((c - 0xD800) << 10) + (u[i + 1] - 0xDC00);
+            i++;
+        }
+        else if (c >= 0xD800 && c <= 0xDFFF)
+        {
+            c = 0xFFFD;
+        }
+
+        need = (c < 0x80) ? 1 : (c < 0x800) ? 2 : (c < 0x10000) ? 3 : 4;
+        if (o + need + 1 > max)
+            return -1;
+
+        if (need == 1)
+        {
+            out[o++] = (char)c;
+        }
+        else if (need == 2)
+        {
+            out[o++] = (char)(0xC0 | (c >> 6));
+            out[o++] = (char)(0x80 | (c & 0x3F));
+        }
+        else if (need == 3)
+        {
+            out[o++] = (char)(0xE0 | (c >> 12));
+            out[o++] = (char)(0x80 | ((c >> 6) & 0x3F));
+            out[o++] = (char)(0x80 | (c & 0x3F));
+        }
+        else
+        {
+            out[o++] = (char)(0xF0 | (c >> 18));
+            out[o++] = (char)(0x80 | ((c >> 12) & 0x3F));
+            out[o++] = (char)(0x80 | ((c >> 6) & 0x3F));
+            out[o++] = (char)(0x80 | (c & 0x3F));
+        }
+    }
+
+    out[o] = '\0';
+    return (int)o;
+}
+
+/* --- 8.3 names ---------------------------------------------------------- */
+
+/* Is this byte allowed in an 8.3 name? The forbidden set is the one FAT has
+*  always had: the control characters, the space (which is padding, not a
+*  character), the shell and path punctuation, and 0x7F.
+*
+*  Bytes from 0x80 up are allowed through unchanged, because fat_name_of()
+*  passes them through in the other direction - they are code page
+*  characters, and refusing them would make a name the read path can show
+*  impossible to match. This driver never WRITES one: a name with anything
+*  outside ASCII gets a long name, and its 8.3 form an underscore there. */
+static int fat_name_char_ok(uint8_t c)
+{
+    if (c < 0x20 || c == 0x7F)
+        return 0;
+    if (c >= 0x80)
+        return 1;
+
+    switch (c)
+    {
+    case ' ':  case '"':  case '*':  case '+':  case ',':
+    case '.':  case '/':  case ':':  case ';':  case '<':
+    case '=':  case '>':  case '?':  case '[':  case '\\':
+    case ']':  case '|':
+        return 0;
+    default:
+        return 1;
+    }
+}
+
+/* Is the 8.3 entry e "." or ".."? Every subdirectory starts with the two,
+*  and they are entries like any other as far as the format goes. */
+static int fat_is_dot_entry(const uint8_t *e)
+{
+    uint32_t i;
+    uint32_t dots;
+
+    if (e[0] != '.')
+        return 0;
+    dots = (e[1] == '.') ? 2 : 1;
+    for (i = dots; i < 11; i++)
+    {
+        if (e[i] != ' ')
+            return 0;
+    }
+    return 1;
+}
+
+/* Turns the eleven padded bytes of a directory entry into the bytes of its
+*  printable 8.3 name: trailing spaces gone, a dot only when there is an
+*  extension, and lower case where DIR_NTRes says the name is shown so. out
+*  must hold FAT_NAME_MAX bytes.
 *
 *  The first byte is special. 0x00 and 0xE5 never reach here - they mean end
 *  of directory and deleted entry and are filtered before - but 0x05 does,
@@ -1535,6 +2009,9 @@ static void fat_name_of(const uint8_t *e, char *out)
     uint32_t ext = 3;
     uint32_t i;
     uint32_t n = 0;
+    int lower_base = (e[DIR_NTRes] & NTRES_LOWER_BASE) != 0;
+    int lower_ext = (e[DIR_NTRes] & NTRES_LOWER_EXT) != 0;
+    char c;
 
     while (base > 0 && e[base - 1] == ' ')
         base--;
@@ -1542,7 +2019,12 @@ static void fat_name_of(const uint8_t *e, char *out)
         ext--;
 
     for (i = 0; i < base; i++)
-        out[n++] = (char)e[i];
+    {
+        c = (char)e[i];
+        if (lower_base && c >= 'A' && c <= 'Z')
+            c = (char)(c - 'A' + 'a');
+        out[n++] = c;
+    }
 
     if (n > 0 && (uint8_t)out[0] == DIRENT_E5)
         out[0] = (char)(uint8_t)DIRENT_DELETED;
@@ -1551,26 +2033,529 @@ static void fat_name_of(const uint8_t *e, char *out)
     {
         out[n++] = '.';
         for (i = 0; i < ext; i++)
-            out[n++] = (char)e[8 + i];
+        {
+            c = (char)e[8 + i];
+            if (lower_ext && c >= 'A' && c <= 'Z')
+                c = (char)(c - 'A' + 'a');
+            out[n++] = c;
+        }
     }
 
     out[n] = '\0';
 }
 
-/* Is this a real 8.3 entry, i.e. not deleted, not a long name fragment and
-*  not the volume label? The label check has to come after the long name
-*  check: a long name entry has ATTR_VOLUME_ID set as part of its marker. */
-static int fat_entry_usable(const uint8_t *e)
+/* The same name as characters, for comparing and for UTF-8: the bytes of
+*  fat_name_of() read as Latin-1. out holds at least 12. Returns the count. */
+static uint32_t fat_short_chars(const uint8_t *e, uint16_t *out)
 {
-    uint8_t attr = e[DIR_Attr];
+    char name[FAT_NAME_MAX];
+    uint32_t n;
 
-    if (e[0] == DIRENT_DELETED)
+    fat_name_of(e, name);
+    for (n = 0; name[n] != '\0'; n++)
+        out[n] = (uint16_t)(uint8_t)name[n];
+    return n;
+}
+
+/* The checksum every long name entry carries of the 8.3 name it belongs to.
+*  It is what binds the two: long entries whose checksum does not match the
+*  8.3 entry after them are orphans, left by a torn write or by a driver that
+*  knew nothing of long names and renamed the 8.3 entry, and they are
+*  ignored. The arithmetic is the specification's, a rotate right and add
+*  over the eleven bytes. */
+static uint8_t fat_lfn_sum(const uint8_t *name)
+{
+    uint8_t sum = 0;
+    uint32_t i;
+
+    for (i = 0; i < 11; i++)
+        sum = (uint8_t)(((sum & 1) ? 0x80 : 0) + (sum >> 1) + name[i]);
+    return sum;
+}
+
+/* Is fat_want an 8.3 name as it stands, in one case per part? Then it gets
+*  no long name at all: name receives the eleven bytes in upper case, as
+*  every 8.3 name is stored, and *ntres the bits that say which part was
+*  lower case. "hello.c", "README.TXT" and "readme.TXT" are; "Readme.txt",
+*  "a+b" and "archive.tar.gz" are not. */
+static int fat_want_is_83(uint8_t *name, uint8_t *ntres)
+{
+    int lower[2] = { 0, 0 };
+    int upper[2] = { 0, 0 };
+    uint32_t part = 0;
+    uint32_t n = 0;
+    uint32_t i;
+    uint16_t c;
+
+    memset(name, ' ', 11);
+    *ntres = 0;
+
+    for (i = 0; i < fat_want_len; i++)
+    {
+        c = fat_want[i];
+
+        if (c == '.')
+        {
+            if (part == 1 || n == 0)
+                return 0;
+            part = 1;
+            n = 0;
+            continue;
+        }
+        if (c >= 0x80 || !fat_name_char_ok((uint8_t)c))
+            return 0;
+        if (n >= (part ? 3u : 8u))
+            return 0;
+
+        if (c >= 'a' && c <= 'z')
+        {
+            lower[part] = 1;
+            c = (uint16_t)(c - 0x20);
+        }
+        else if (c >= 'A' && c <= 'Z')
+        {
+            upper[part] = 1;
+        }
+        name[(part ? 8 : 0) + n++] = (uint8_t)c;
+    }
+
+    if (n == 0)
         return 0;
-    if ((attr & ATTR_LONG_NAME) == ATTR_LONG_NAME)
+    if ((lower[0] && upper[0]) || (lower[1] && upper[1]))
         return 0;
-    if (attr & ATTR_VOLUME_ID)
-        return 0;
+
+    if (lower[0])
+        *ntres |= NTRES_LOWER_BASE;
+    if (lower[1])
+        *ntres |= NTRES_LOWER_EXT;
     return 1;
+}
+
+/* One character of a long name as it goes into a basis name: an 8.3
+*  character in upper case, or an underscore that marks the conversion as
+*  lossy. */
+static uint8_t fat_basis_char(uint16_t c, int *lossy)
+{
+    if (c < 0x80 && fat_name_char_ok((uint8_t)c))
+        return (uint8_t)fat_upper((char)c);
+    *lossy = 1;
+    return '_';
+}
+
+/* The basis of a generated 8.3 name, the way the VFAT specification builds
+*  it: spaces dropped everywhere and dots at the front, the base taken up to
+*  the first remaining dot and eight characters, the extension the first
+*  three after the LAST dot, everything upper case, and every character 8.3
+*  cannot hold an underscore. Returns 1 when that lost or shortened anything,
+*  which is when the basis needs a numeric tail to be told apart from the
+*  next name it was shortened from; 0 when it is the whole name, as for
+*  "Readme.txt", which simply becomes README.TXT. */
+static int fat_basis(uint8_t *b)
+{
+    uint32_t start = 0;
+    uint32_t last_dot = 0;
+    int have_dot = 0;
+    int lossy = 0;
+    int cut = 0;
+    uint32_t n;
+    uint32_t i;
+    uint16_t c;
+
+    memset(b, ' ', 11);
+
+    while (start < fat_want_len &&
+           (fat_want[start] == '.' || fat_want[start] == ' '))
+    {
+        start++;
+        cut = 1;
+    }
+
+    for (i = start; i < fat_want_len; i++)
+    {
+        if (fat_want[i] == '.')
+        {
+            last_dot = i;
+            have_dot = 1;
+        }
+    }
+
+    n = 0;
+    for (i = start; i < fat_want_len && fat_want[i] != '.'; i++)
+    {
+        c = fat_want[i];
+        if (c == ' ' || n == 8)
+        {
+            cut = 1;
+            continue;
+        }
+        b[n++] = fat_basis_char(c, &lossy);
+    }
+    if (have_dot && i != last_dot)
+        cut = 1;                /* dots in the middle were dropped */
+
+    if (have_dot)
+    {
+        n = 0;
+        for (i = last_dot + 1; i < fat_want_len; i++)
+        {
+            c = fat_want[i];
+            if (c == ' ' || n == 3)
+            {
+                cut = 1;
+                continue;
+            }
+            b[8 + n++] = fat_basis_char(c, &lossy);
+        }
+    }
+
+    /* Nothing survived of the base - a name of only characters 8.3 has
+    *  none of is still a name, and its 8.3 form needs a first character. */
+    if (b[0] == ' ')
+    {
+        b[0] = '_';
+        lossy = 1;
+    }
+
+    return (lossy || cut) ? 1 : 0;
+}
+
+/* The basis b with the numeric tail ~n, into out: the base is cut short so
+*  that base and tail fit the eight characters together. */
+static void fat_tail_make(const uint8_t *b, uint32_t n, uint8_t *out)
+{
+    char digits[8];
+    uint32_t nd = 0;
+    uint32_t keep;
+    uint32_t len;
+    uint32_t i;
+
+    do
+    {
+        digits[nd++] = (char)('0' + n % 10);
+        n /= 10;
+    } while (n != 0 && nd < 7);
+
+    len = 0;
+    while (len < 8 && b[len] != ' ')
+        len++;
+    keep = 8 - (1 + nd);
+    if (keep > len)
+        keep = len;
+
+    memset(out, ' ', 11);
+    for (i = 0; i < keep; i++)
+        out[i] = b[i];
+    out[keep] = '~';
+    for (i = 0; i < nd; i++)
+        out[keep + 1 + i] = (uint8_t)digits[nd - 1 - i];
+    for (i = 8; i < 11; i++)
+        out[i] = b[i];
+}
+
+/* The n of an entry that looks like BASIS~n with the same extension as b,
+*  or 0. Only a candidate: the caller still compares the whole name, because
+*  "AB~1" and "ABC~1" both carry a 1. */
+static uint32_t fat_tail_of(const uint8_t *e, const uint8_t *b)
+{
+    uint32_t i;
+    uint32_t n = 0;
+    uint32_t digits = 0;
+
+    if (!fat_bytes_eq(e + 8, b + 8, 3))
+        return 0;
+
+    for (i = 0; i < 8 && e[i] != '~'; i++)
+        ;
+    if (i >= 7)
+        return 0;
+
+    for (i++; i < 8 && e[i] >= '0' && e[i] <= '9'; i++)
+    {
+        n = n * 10 + (uint32_t)(e[i] - '0');
+        digits++;
+    }
+    for (; i < 8; i++)
+    {
+        if (e[i] != ' ')
+            return 0;
+    }
+
+    return digits ? n : 0;
+}
+
+/* --- Directory access ----------------------------------------------------- */
+
+/* A place in a directory: which directory, and the last cluster a walk
+*  along its chain reached together with that cluster's index in the chain.
+*  Asking for an entry at or after that cluster walks on from there instead
+*  of from the front, which is what makes reading a directory front to back
+*  cost one FAT lookup per cluster rather than one walk per entry. Like the
+*  file cursor further down it is only ever a cache: asking for an entry
+*  behind it starts again at the front.
+*
+*  The fixed root area of FAT12/16 needs no cursor; it is arithmetic. */
+typedef struct
+{
+    fat_dir  d;
+    uint32_t ci;            /* chain index of cc                             */
+    uint32_t cc;            /* that cluster; 0 when nothing is cached        */
+} fat_dcur;
+
+static void fat_dcur_init(fat_dcur *c, const fat_dir *d)
+{
+    c->d = *d;
+    c->ci = 0;
+    c->cc = 0;
+}
+
+/* Where entry number n of the directory lives: the sector holding it and its
+*  index within that sector. Returns 0, 1 when n is past the end of the
+*  directory, or negative.
+*
+*  The whole asymmetry of FAT12/16 lives in this function. The root
+*  directory is a fixed run of fat_root_sectors sectors starting at
+*  fat_root_lba, with room for exactly fat_root_entries entries and no way
+*  to grow. A subdirectory is a file like any other: a cluster chain, and it
+*  ends when the chain ends. A FAT32 volume only ever reaches the second
+*  branch, root directory included. */
+static int fat_dcur_locate(fat_dcur *c, uint32_t n, uint32_t *lba,
+                           uint32_t *within)
+{
+    uint32_t per_cluster;
+    uint32_t want;
+    uint32_t next;
+    uint32_t off;
+    int r;
+
+    if (c->d.is_root)
+    {
+        if (n >= fat_root_entries)
+            return 1;
+        if (n / DIR_PER_SECTOR >= fat_root_sectors)
+            return 1;
+        *lba = fat_root_lba + n / DIR_PER_SECTOR;
+        *within = n % DIR_PER_SECTOR;
+        return 0;
+    }
+
+    per_cluster = fat_spc * DIR_PER_SECTOR;
+    want = n / per_cluster;
+
+    /* No directory on this volume can be longer than the volume: refusing
+    *  that up front is also the loop guard of the walk below, which never
+    *  takes more than want steps. */
+    if (want > fat_clusters)
+        return fat_fail(TOS_EIO, "directory too long");
+
+    if (c->cc == 0 || c->ci > want)
+    {
+        if (!fat_cluster_valid(c->d.cluster))
+            return fat_fail(TOS_EIO,
+                            "directory starts at a cluster that does not exist");
+        c->cc = c->d.cluster;
+        c->ci = 0;
+    }
+
+    while (c->ci < want)
+    {
+        r = fat_next_cluster(c->cc, &next);
+        if (r != 0)
+            return r;               /* 1: the chain ends before entry n */
+        c->cc = next;
+        c->ci++;
+    }
+
+    off = n % per_cluster;
+    *lba = fat_cluster_lba(c->cc) + off / DIR_PER_SECTOR;
+    *within = off % DIR_PER_SECTOR;
+    return 0;
+}
+
+/* One name in a directory, as a scan finds it: its 8.3 entry, where that
+*  sits, and how far in front of it the name's long entries begin. */
+typedef struct
+{
+    uint8_t  e[DIR_ENTRY_SIZE];     /* a copy of the 8.3 entry               */
+    uint32_t lba;                   /* where the 8.3 entry sits: the sector  */
+    uint32_t within;                /* and the index in it                   */
+    uint32_t slot;                  /* its entry number in the directory     */
+    uint32_t first_slot;            /* the first long entry, or slot         */
+    uint32_t units;                 /* the long name's length in fat_lfn[],
+                                       0 when it has none                    */
+} fat_found;
+
+/* A directory being read entry by entry, with a long name being assembled
+*  on the way. */
+typedef struct
+{
+    fat_dcur cur;
+    uint32_t n;             /* the next entry to look at                     */
+    uint32_t lfn_start;     /* the entry the long name in progress began at  */
+    uint8_t  lfn_count;     /* its number of entries; 0: none in progress    */
+    uint8_t  lfn_next;      /* the sequence number the next must carry; 0:
+                               the long name is complete                     */
+    uint8_t  lfn_sum;       /* the checksum all of them carry                */
+} fat_scan;
+
+static void fat_scan_init(fat_scan *s, const fat_dir *d, uint32_t from)
+{
+    fat_dcur_init(&s->cur, d);
+    s->n = from;
+    s->lfn_start = 0;
+    s->lfn_count = 0;
+    s->lfn_next = 0;
+    s->lfn_sum = 0;
+}
+
+/* Takes one long name entry, at entry number n, into the name being
+*  assembled. The entries of a name come in DESCENDING order in front of its
+*  8.3 entry: the first one met carries the highest sequence number with
+*  LFN_LAST set, and every one after it must carry the next lower number and
+*  the same checksum. Anything else - a gap, a number out of turn, a changed
+*  checksum - means the run is not one name, and it is dropped; an entry that
+*  starts a new run starts again from there. */
+static void fat_scan_take_lfn(fat_scan *s, const uint8_t *e, uint32_t n)
+{
+    uint8_t ord = e[LDIR_Ord];
+    uint8_t seq = ord & LFN_SEQ_MASK;
+    uint32_t at;
+    uint32_t k;
+
+    if (ord & LFN_LAST)
+    {
+        if (seq == 0 || seq > LFN_MAX_ENTRIES)
+        {
+            s->lfn_count = 0;
+            return;
+        }
+        s->lfn_count = seq;
+        s->lfn_next = seq;
+        s->lfn_sum = e[LDIR_Chksum];
+        s->lfn_start = n;
+    }
+    else if (s->lfn_count == 0 || s->lfn_next == 0 || seq != s->lfn_next ||
+             e[LDIR_Chksum] != s->lfn_sum)
+    {
+        s->lfn_count = 0;
+        return;
+    }
+
+    at = (uint32_t)(seq - 1) * LFN_CHARS;
+    for (k = 0; k < LFN_CHARS; k++)
+        fat_lfn[at + k] = (uint16_t)rd16(e, fat_lfn_off[k]);
+
+    s->lfn_next--;
+}
+
+/* The length of the long name the scan has just completed, for the 8.3
+*  entry e that follows it; 0 when there is no valid one. */
+static uint32_t fat_scan_lfn_len(const fat_scan *s, const uint8_t *e)
+{
+    uint32_t max;
+    uint32_t n;
+
+    if (s->lfn_count == 0 || s->lfn_next != 0)
+        return 0;
+    if (fat_lfn_sum(e) != s->lfn_sum)
+        return 0;
+
+    max = (uint32_t)s->lfn_count * LFN_CHARS;
+    for (n = 0; n < max && fat_lfn[n] != 0x0000; n++)
+        ;
+    if (n == 0 || n > LFN_MAX_CHARS)
+        return 0;
+    return n;
+}
+
+/* The next name in the directory: every 8.3 entry that is in use and is
+*  not the volume label, with its long name if it has a valid one. "." and
+*  ".." are included; the callers that do not want them skip them. Returns
+*  0 with f filled, 1 at the end of the directory, or negative. */
+static int fat_scan_next(fat_scan *s, fat_found *f)
+{
+    uint32_t lba;
+    uint32_t within;
+    uint32_t n;
+    const uint8_t *e;
+    int r;
+
+    for (;;)
+    {
+        n = s->n;
+        r = fat_dcur_locate(&s->cur, n, &lba, &within);
+        if (r != 0)
+            return r;
+        r = fat_get_data_sector(lba);
+        if (r < 0)
+            return r;
+
+        e = dat_buf + within * DIR_ENTRY_SIZE;
+
+        if (e[0] == DIRENT_FREE)
+            return 1;               /* this one and all after it are unused */
+        s->n = n + 1;
+
+        if (e[0] == DIRENT_DELETED)
+        {
+            s->lfn_count = 0;
+            continue;
+        }
+        if ((e[DIR_Attr] & 0x3F) == ATTR_LONG_NAME)
+        {
+            fat_scan_take_lfn(s, e, n);
+            continue;
+        }
+        if (e[DIR_Attr] & ATTR_VOLUME_ID)
+        {
+            s->lfn_count = 0;
+            continue;
+        }
+
+        memcpy(f->e, e, DIR_ENTRY_SIZE);
+        f->lba = lba;
+        f->within = within;
+        f->slot = n;
+        f->first_slot = n;
+        f->units = fat_scan_lfn_len(s, e);
+        if (f->units != 0)
+            f->first_slot = s->lfn_start;
+
+        s->lfn_count = 0;
+        return 0;
+    }
+}
+
+/* Does the entry a scan just found carry the name in fat_want, as its long
+*  name or as its 8.3 name? Case insensitive, as FAT has always been. */
+static int fat_found_is_want(const fat_found *f)
+{
+    uint16_t s[12];
+    uint32_t n;
+
+    if (f->units == fat_want_len &&
+        fat_units_eq(fat_lfn, fat_want, fat_want_len))
+        return 1;
+
+    n = fat_short_chars(f->e, s);
+    return n == fat_want_len && fat_units_eq(s, fat_want, n);
+}
+
+/* Looks the name in fat_want up in a directory. Returns 0 with f filled, 1
+*  when it is not there, or negative. */
+static int fat_dir_search(const fat_dir *d, fat_found *f)
+{
+    fat_scan s;
+    int r;
+
+    fat_scan_init(&s, d, 0);
+    for (;;)
+    {
+        r = fat_scan_next(&s, f);
+        if (r != 0)
+            return r;
+        if (fat_found_is_want(f))
+            return 0;
+    }
 }
 
 /* The first cluster out of a directory entry.
@@ -1592,301 +2577,493 @@ static uint32_t fat_first_cluster(const uint8_t *e)
     return c;
 }
 
-static void fat_fill_dirent(const uint8_t *e, fat_dirent *out)
+/* The other direction. DIR_FstClusHI is written on every format, with a
+*  different value and for a different reason: on FAT32 it is the top half
+*  of the number; on FAT12/16 it is reserved and must be zero, and a non
+*  zero value would make a FAT32 aware tool follow a cluster this volume
+*  does not have - so it is written as zero rather than merely not written. */
+static void fat_set_first_cluster(uint8_t *e, uint32_t c)
 {
-    fat_name_of(e + DIR_Name, out->name);
-    out->is_dir = (e[DIR_Attr] & ATTR_DIRECTORY) ? 1 : 0;
-    out->first_cluster = fat_first_cluster(e);
-    out->size = out->is_dir ? 0 : rd32(e, DIR_FileSize);
+    wr16(e, DIR_FstClusLO, c & 0xFFFF);
+    wr16(e, DIR_FstClusHI, (fat_bits == 32) ? ((c >> 16) & 0xFFFF) : 0);
 }
 
-/* --- Directory access ----------------------------------------------------- */
-
-/* Where entry number n of a directory lives: the sector holding it and its
-*  index within that sector. Returns 0, 1 when n is past the end of the
-*  directory, or negative.
-*
-*  The whole asymmetry of FAT12/16 lives in this function. The root
-*  directory is a fixed run of fat_root_sectors sectors starting at
-*  fat_root_lba, with room for exactly fat_root_entries entries and no way
-*  to grow. A subdirectory is a file like any other: a cluster chain, walked
-*  with fat_walk(), and it ends when the chain ends.
-*
-*  A FAT32 volume only ever reaches the second branch, root directory
-*  included, which is why adding FAT32 did not add a case here. Neither
-*  branch changed at all.
-*
-*  Split out of fat_dir_entry() so that the write half can name a directory
-*  slot without a second copy of this arithmetic. */
-static int fat_dir_locate(const fat_dir *d, uint32_t n,
-                          uint32_t *lba, uint32_t *within)
+/* What stat() calls the file's inode number: where its 8.3 entry sits. Two
+*  names cannot share a place, a file keeps its place until it is renamed,
+*  and the root - which has no entry - is 1, a place no entry can have
+*  because sector 0 is the boot sector. Unique on volumes up to 128 GiB,
+*  where the sector number still fits next to the four bits of the index. */
+static uint32_t fat_ino(uint32_t lba, uint32_t within)
 {
-    uint32_t per_cluster;
-    uint32_t cluster;
-    uint32_t off;
+    if (lba == 0)
+        return 1;
+    return (lba << 4) | (within & 0x0F);
+}
+
+static void fat_fill_dirent(const fat_found *f, fat_dirent *out)
+{
+    fat_name_of(f->e, out->name);
+    out->is_dir = (f->e[DIR_Attr] & ATTR_DIRECTORY) ? 1 : 0;
+    out->first_cluster = fat_first_cluster(f->e);
+    out->size = out->is_dir ? 0 : rd32(f->e, DIR_FileSize);
+    out->ino = fat_ino(f->lba, f->within);
+}
+
+/* The name to show for an entry a scan just found, into name (max bytes):
+*  the long name when it has one and it fits, else the 8.3 name. The 8.3
+*  bytes are read as Latin-1 for the UTF-8 (see fat_want_set()); if even
+*  that does not fit, the raw bytes, which always do in FAT_NAME_MAX. */
+static void fat_show_name(const fat_found *f, char *name, uint32_t max)
+{
+    uint16_t s[12];
+    uint32_t n;
+    char raw[FAT_NAME_MAX];
+
+    if (name == 0 || max == 0)
+        return;
+
+    if (f->units != 0 && fat_utf8_put(fat_lfn, f->units, name, max) >= 0)
+        return;
+
+    n = fat_short_chars(f->e, s);
+    if (fat_utf8_put(s, n, name, max) >= 0)
+        return;
+
+    fat_name_of(f->e, raw);
+    for (n = 0; raw[n] != '\0' && n + 1 < max; n++)
+        name[n] = raw[n];
+    name[n] = '\0';
+}
+
+/* The cluster number ".." holds for a child of d: 0 for the root, on FAT32
+*  as much as on FAT12/16, because the specification says so even though the
+*  FAT32 root has a cluster number of its own. */
+static int fat_dir_is_root(const fat_dir *d)
+{
+    return d->is_root || (fat_bits == 32 && d->cluster == fat_root_cluster);
+}
+
+static uint32_t fat_dotdot_value(const fat_dir *d)
+{
+    return fat_dir_is_root(d) ? 0 : d->cluster;
+}
+
+/* The cluster the ".." entry of the directory starting at cluster c points
+*  to, into *up. Every subdirectory has it as its second entry; one that
+*  does not is not a directory this driver will change. */
+static int fat_dotdot_of(uint32_t c, uint32_t *up)
+{
+    const uint8_t *e;
     int r;
 
-    if (d->is_root)
+    if (!fat_cluster_valid(c))
+        return fat_fail(TOS_EIO, "directory starts at a cluster that does not exist");
+
+    r = fat_get_data_sector(fat_cluster_lba(c));
+    if (r < 0)
+        return r;
+
+    e = dat_buf + DIR_ENTRY_SIZE;
+    if (!fat_is_dot_entry(e) || e[1] != '.' ||
+        !(e[DIR_Attr] & ATTR_DIRECTORY))
+        return fat_fail(TOS_EIO, "directory has no \"..\" entry");
+
+    *up = fat_first_cluster(e);
+    return 0;
+}
+
+/* Is the directory d the directory starting at cluster c, or inside it?
+*  Walks from d up through the ".." entries to the root. A rename that moved
+*  a directory into its own subtree would cut that subtree off from the
+*  root, a loop no fsck can put back where it was. Returns 1, 0 or
+*  negative. */
+static int fat_dir_inside(const fat_dir *d, uint32_t c)
+{
+    fat_dir cur = *d;
+    uint32_t steps = 0;
+    uint32_t up;
+    int r;
+
+    if (!fat_cluster_valid(c))
+        return 0;
+
+    while (!fat_dir_is_root(&cur))
     {
-        if (n >= fat_root_entries)
+        if (cur.cluster == c)
             return 1;
-        if (n / DIR_PER_SECTOR >= fat_root_sectors)
+        if (++steps > fat_clusters)
+            return fat_fail(TOS_EIO, "the directory tree has a loop");
+
+        r = fat_dotdot_of(cur.cluster, &up);
+        if (r < 0)
+            return r;
+        fat_dir_at(&cur, up);
+    }
+    return 0;
+}
+
+/* Is the directory d empty: nothing in it but "." and ".."? 1, 0 or
+*  negative. Orphaned long name entries do not count; they are nobody's. */
+static int fat_dir_empty(const fat_dir *d)
+{
+    fat_scan s;
+    fat_found f;
+    int r;
+
+    fat_scan_init(&s, d, 0);
+    for (;;)
+    {
+        r = fat_scan_next(&s, &f);
+        if (r < 0)
+            return r;
+        if (r > 0)
             return 1;
-        *lba = fat_root_lba + n / DIR_PER_SECTOR;
-        *within = n % DIR_PER_SECTOR;
+        if (!fat_is_dot_entry(f.e))
+            return 0;
+    }
+}
+
+/* --- Open nodes ------------------------------------------------------------
+*
+*  One per file or directory somebody has open - see the file header. Found
+*  by where the 8.3 entry sits, which is the one thing about a file that two
+*  paths to it agree on and that nothing but a rename changes; and a rename
+*  of an open file is refused, so the key cannot go stale under a node.
+*
+*  The table holds pointers, and a node comes from the heap when a file is
+*  opened, so the 128 slots cost half a kilobyte until somebody opens
+*  something. 128 is a backstop like KFILE_MAX in proc.c: two descriptors on
+*  one file share a node, and a program needs a node per FILE it has open,
+*  not per descriptor.
+*
+*  Everything here runs with the FAT lock held, except one step: see
+*  fat_node_put(). refs changes with interrupts off throughout, because of
+*  that one step. */
+#define FAT_NODE_MAX  128
+
+struct fat_node
+{
+    int      refs;
+    uint32_t lba;           /* the 8.3 entry: its sector, 0 for the root ... */
+    uint32_t within;        /* ... and its index in the sector               */
+    uint32_t first;         /* first cluster; 0 for none (and the fixed root) */
+    uint32_t size;
+    uint8_t  attr;
+    uint8_t  crt_tenth;     /* the creation time's hundredths, 0..199        */
+    uint16_t crt_time;
+    uint16_t crt_date;
+    uint16_t acc_date;
+    uint16_t wrt_time;
+    uint16_t wrt_date;
+    uint32_t cur_index;     /* cursor: chain index ...                       */
+    uint32_t cur_cluster;   /* ... and the cluster that sits there; 0: none  */
+
+    /* Room for a deferred delete: unlinked now, the clusters released when
+    *  the last reference goes. SFTP will want it - a client may remove a
+    *  file it still has open. Nothing sets it yet: unlink refuses an open
+    *  file instead (EBUSY). */
+    int      unlinked;
+};
+
+static fat_node *fat_nodes[FAT_NODE_MAX];
+
+static void fat_node_load(fat_node *n, const uint8_t *e, uint32_t lba,
+                          uint32_t within)
+{
+    n->lba = lba;
+    n->within = within;
+    n->first = fat_first_cluster(e);
+    n->size = (e[DIR_Attr] & ATTR_DIRECTORY) ? 0 : rd32(e, DIR_FileSize);
+    n->attr = e[DIR_Attr];
+    n->crt_tenth = e[DIR_CrtTimeTenth];
+    n->crt_time = (uint16_t)rd16(e, DIR_CrtTime);
+    n->crt_date = (uint16_t)rd16(e, DIR_CrtDate);
+    n->acc_date = (uint16_t)rd16(e, DIR_LstAccDate);
+    n->wrt_time = (uint16_t)rd16(e, DIR_WrtTime);
+    n->wrt_date = (uint16_t)rd16(e, DIR_WrtDate);
+    n->cur_index = 0;
+    n->cur_cluster = 0;
+    n->unlinked = 0;
+}
+
+/* The root as a node: no entry, no times, a directory - and on FAT32 a
+*  chain like any other, which fat_dir_at() then finds through first. */
+static void fat_node_load_root(fat_node *n)
+{
+    memset(n, 0, sizeof(*n));
+    n->attr = ATTR_DIRECTORY;
+    n->first = (fat_bits == 32) ? fat_root_cluster : 0;
+}
+
+static void fat_node_ref(fat_node *n)
+{
+    unsigned long flags;
+
+    flags = fat_irq_save();
+    n->refs++;
+    fat_irq_restore(flags);
+}
+
+/* Drops a reference with the lock held, and the node with the last one. */
+static void fat_node_unref(fat_node *n)
+{
+    unsigned long flags;
+    int last;
+    uint32_t i;
+
+    flags = fat_irq_save();
+    n->refs--;
+    last = (n->refs <= 0);
+    fat_irq_restore(flags);
+
+    if (!last)
+        return;
+
+    for (i = 0; i < FAT_NODE_MAX; i++)
+    {
+        if (fat_nodes[i] == n)
+        {
+            fat_nodes[i] = 0;
+            free(n);
+            return;
+        }
+    }
+}
+
+/* The open node for the entry at lba/within, or 0. Sweeps the slots of
+*  nodes whose last reference was dropped without the lock on the way. */
+static fat_node *fat_node_find(uint32_t lba, uint32_t within)
+{
+    fat_node *n;
+    uint32_t i;
+
+    for (i = 0; i < FAT_NODE_MAX; i++)
+    {
+        n = fat_nodes[i];
+        if (n == 0)
+            continue;
+        if (n->refs <= 0)
+        {
+            fat_nodes[i] = 0;
+            free(n);
+            continue;
+        }
+        if (n->lba == lba && n->within == within)
+            return n;
+    }
+    return 0;
+}
+
+/* Is the entry at lba/within open? */
+static int fat_node_busy(uint32_t lba, uint32_t within)
+{
+    return fat_node_find(lba, within) != 0;
+}
+
+/* The node for an entry, with one more reference: the one already open, or
+*  a new one loaded from e (0 for the root). Returns 0 or -TOS_ENFILE /
+*  -TOS_ENOMEM. */
+static int fat_node_get(const uint8_t *e, uint32_t lba, uint32_t within,
+                        fat_node **out)
+{
+    fat_node *n;
+    uint32_t i;
+
+    n = fat_node_find(lba, within);
+    if (n != 0)
+    {
+        fat_node_ref(n);
+        *out = n;
         return 0;
     }
 
-    per_cluster = fat_spc * DIR_PER_SECTOR;
-
-    /* Independent of fat_walk()'s own guard: n comes from a caller that
-    *  counts upwards, so refuse an entry number no directory on this
-    *  volume could have before walking anything at all. */
-    if (n / per_cluster > fat_clusters)
+    for (i = 0; i < FAT_NODE_MAX; i++)
     {
-        fat_err = "directory too long";
-        return -1;
+        if (fat_nodes[i] == 0)
+            break;
     }
+    if (i == FAT_NODE_MAX)
+        return fat_fail(TOS_ENFILE, "too many files are open");
 
-    cluster = d->cluster;
-    r = fat_walk(&cluster, n / per_cluster);
-    if (r != 0)
-        return r;
+    n = (fat_node *)malloc(sizeof(fat_node));
+    if (n == 0)
+        return fat_fail(TOS_ENOMEM, "no memory for an open file");
 
-    off = n % per_cluster;
-    *lba = fat_cluster_lba(cluster) + off / DIR_PER_SECTOR;
-    *within = off % DIR_PER_SECTOR;
+    if (e == 0)
+        fat_node_load_root(n);
+    else
+        fat_node_load(n, e, lba, within);
+    n->refs = 1;
+    fat_nodes[i] = n;
+
+    *out = n;
     return 0;
 }
 
-/* Raw entry number n of a directory, copied into out (32 bytes).
-*  Returns 0, 1 when n is past the end of the directory, or negative. */
-static int fat_dir_entry(const fat_dir *d, uint32_t n, uint8_t *out)
+/* For the path-based calls: the open node of the entry a lookup found, with
+*  a reference held for the length of the call, or - when nobody has the
+*  file open - tmp, loaded from the entry. Either way the call then works on
+*  a node, so the legacy calls and the shell see and change exactly what a
+*  program holding the file sees. fat_node_done() gives it back. */
+static fat_node *fat_node_use(const fat_found *f, fat_node *tmp)
 {
-    uint32_t lba;
-    uint32_t within;
-    int r;
+    fat_node *n;
 
-    r = fat_dir_locate(d, n, &lba, &within);
-    if (r != 0)
-        return r;
-
-    if (fat_get_data_sector(lba) < 0)
-        return -1;
-
-    memcpy(out, dat_buf + within * DIR_ENTRY_SIZE, DIR_ENTRY_SIZE);
-    return 0;
-}
-
-/* Entry number index of a directory, counting only usable entries so that
-*  the indices a caller sees are dense. Returns 0, 1 past the last entry, or
-*  negative. */
-static int fat_dir_nth(const fat_dir *d, int index, fat_dirent *out)
-{
-    uint8_t e[DIR_ENTRY_SIZE];
-    uint32_t n = 0;
-    int seen = 0;
-    int r;
-
-    for (;;)
+    n = fat_node_find(f->lba, f->within);
+    if (n != 0)
     {
-        r = fat_dir_entry(d, n, e);
-        if (r != 0)
-            return r;
-        n++;
-
-        if (e[0] == DIRENT_FREE)
-            return 1;
-        if (!fat_entry_usable(e))
-            continue;
-
-        if (seen == index)
-        {
-            fat_fill_dirent(e, out);
-            return 0;
-        }
-        seen++;
+        fat_node_ref(n);
+        return n;
     }
+
+    fat_node_load(tmp, f->e, f->lba, f->within);
+    tmp->refs = 0;
+    return tmp;
 }
 
-/* Where a directory entry sits on the disk, so that it can be written back.
-*  Not a file handle: it is only valid as long as nothing moves the entry,
-*  and nothing here ever does. */
-typedef struct
+static void fat_node_done(fat_node *n, fat_node *tmp)
 {
-    uint32_t lba;           /* the sector holding it                         */
-    uint32_t within;        /* its index inside that sector                  */
-} fat_slot;
+    if (n != tmp)
+        fat_node_unref(n);
+}
 
-/* Looks a single 8.3 component up in a directory, handing back the raw
-*  entry and, when slot is not null, where it lives. Returns 0 when found,
-*  1 when not, negative on error.
+/* --- Paths -----------------------------------------------------------------
 *
-*  The comparison runs over the PRINTABLE form of the name, i.e. through
-*  fat_name_of(), and is case insensitive. That matters for creating a file
-*  as much as for opening one: "exists already" has to mean exactly what the
-*  read path would find, or fat_create() would cheerfully write a second
-*  entry that shadows the first. */
-static int fat_dir_find(const fat_dir *d, const char *name,
-                        uint8_t *e, fat_slot *slot)
-{
-    char cand[FAT_NAME_MAX];
-    uint32_t lba, within;
-    uint32_t n = 0;
-    int r;
+*  Paths here are absolute from the root, with or without the leading slash;
+*  the working directory is proc.c's business, and it hands over normalised
+*  absolute paths. The shell and the legacy calls are not as tidy, so "."
+*  and ".." are handled as the disk has them: as the entries every
+*  subdirectory carries. The root carries neither, and there both mean the
+*  root itself, as on every Unix. */
 
-    for (;;)
-    {
-        r = fat_dir_locate(d, n, &lba, &within);
-        if (r != 0)
-            return r;
-        if (fat_get_data_sector(lba) < 0)
-            return -1;
-        memcpy(e, dat_buf + within * DIR_ENTRY_SIZE, DIR_ENTRY_SIZE);
-        n++;
-
-        if (e[0] == DIRENT_FREE)
-            return 1;
-        if (!fat_entry_usable(e))
-            continue;
-
-        fat_name_of(e + DIR_Name, cand);
-        if (fat_name_eq(cand, name))
-        {
-            if (slot != 0)
-            {
-                slot->lba = lba;
-                slot->within = within;
-            }
-            return 0;
-        }
-    }
-}
-
-/* Looks a single 8.3 component up in a directory. Returns 0 when found,
-*  1 when not, negative on error. */
-static int fat_dir_lookup(const fat_dir *d, const char *name, fat_dirent *out)
-{
-    uint8_t e[DIR_ENTRY_SIZE];
-    int r;
-
-    r = fat_dir_find(d, name, e, 0);
-    if (r == 0)
-        fat_fill_dirent(e, out);
-    return r;
-}
-
-/* --- Paths ---------------------------------------------------------------- */
-
-/* Pulls the next component out of a path, advancing *p past it. Returns 1
-*  when a component was produced, 0 at the end of the path, -1 when the
-*  component is longer than 8.3 can be. */
-static int fat_path_next(const char **p, char *comp)
+/* The next component of *p, advancing past it: its length, 0 at the end. */
+static uint32_t fat_path_next(const char **p, const char **comp)
 {
     const char *s = *p;
-    int n = 0;
+    const char *start;
 
     while (*s == '/')
         s++;
-    if (*s == '\0')
-    {
-        *p = s;
-        return 0;
-    }
-
+    start = s;
     while (*s != '\0' && *s != '/')
-    {
-        if (n >= FAT_NAME_MAX - 1)
-            return -1;
-        comp[n++] = *s++;
-    }
-    comp[n] = '\0';
+        s++;
+
+    *comp = start;
     *p = s;
-    return 1;
+    return (uint32_t)(s - start);
 }
 
-/* Resolves an absolute path.
-*
-*  On success *is_root says whether the path denotes the root directory
-*  itself - "" and "/" do - in which case out is not touched, because the
-*  root has no directory entry anywhere to describe it. Otherwise out
-*  describes the final component.
-*
-*  Returns 0, 1 when some component does not exist, negative on error. */
-static int fat_resolve(const char *path, fat_dirent *out, int *is_root)
+static int fat_comp_is_dot(const char *c, uint32_t n)
 {
-    char comp[FAT_NAME_MAX];
-    fat_dir dir;
-    const char *p = path;
+    return (n == 1 && c[0] == '.') || (n == 2 && c[0] == '.' && c[1] == '.');
+}
+
+/* Moves *dir into its component c (n bytes), which has to be a directory. */
+static int fat_path_step(fat_dir *dir, const char *c, uint32_t n)
+{
+    fat_found f;
     int r;
 
-    fat_dir_root(&dir);
-    *is_root = 1;
+    if (n == 1 && c[0] == '.')
+        return 0;
+    if (fat_dir_is_root(dir) && fat_comp_is_dot(c, n))
+        return 0;
+
+    r = fat_want_set(c, n);
+    if (r < 0)
+        return r;
+
+    r = fat_dir_search(dir, &f);
+    if (r < 0)
+        return r;
+    if (r > 0)
+        return fat_fail(TOS_ENOENT, "no such file or directory");
+    if (!(f.e[DIR_Attr] & ATTR_DIRECTORY))
+        return fat_fail(TOS_ENOTDIR, "path component is not a directory");
+
+    /* ".." in a first level subdirectory carries cluster 0, which is FAT's
+    *  way of saying "the root" - see fat_dir_at(). */
+    fat_dir_at(dir, fat_first_cluster(f.e));
+    return 0;
+}
+
+/* Resolves a path.
+*
+*  Returns 0 when the path names an entry: f describes it, *dir is the
+*  directory it is in. 1 when it names the root, which has no entry. 2 when
+*  everything but the last component exists and the last does not: *dir is
+*  where it would be created. Negative otherwise - ENOENT for a missing
+*  directory on the way, ENOTDIR for a file on the way.
+*
+*  In every case but the root, fat_want holds the last component when this
+*  returns, which is what lets a create go on from 2 without taking the path
+*  apart a second time. */
+static int fat_lookup(const char *path, fat_dir *dir, fat_found *f)
+{
+    const char *p = path;
+    const char *comp;
+    const char *next;
+    uint32_t n;
+    uint32_t nn;
+    int r;
 
     if (path == 0)
-    {
-        fat_err = "no path given";
-        return -1;
-    }
+        return fat_fail(TOS_EINVAL, "no path given");
+
+    fat_dir_root(dir);
+
+    n = fat_path_next(&p, &comp);
+    if (n == 0)
+        return 1;
 
     for (;;)
     {
-        r = fat_path_next(&p, comp);
+        nn = fat_path_next(&p, &next);
+        if (nn == 0)
+            break;
+
+        r = fat_path_step(dir, comp, n);
         if (r < 0)
-        {
-            fat_err = "path component is not a valid 8.3 name";
-            return -1;
-        }
-        if (r == 0)
-            return 0;                   /* path exhausted */
-
-        /* A component after something that is not a directory cannot
-        *  resolve, and neither can one after the first miss. */
-        if (!*is_root)
-        {
-            if (!out->is_dir)
-            {
-                fat_err = "path component is not a directory";
-                return -1;
-            }
-            /* ".." in a first level subdirectory carries cluster 0, which
-            *  is FAT's way of saying "the root" - see fat_dir_at(). */
-            fat_dir_at(&dir, out->first_cluster);
-        }
-
-        r = fat_dir_lookup(&dir, comp, out);
-        if (r != 0)
-        {
-            if (r > 0)
-                fat_err = "no such file or directory";
             return r;
-        }
-        *is_root = 0;
+
+        comp = next;
+        n = nn;
     }
-}
 
-/* The directory a path names, for readdir. */
-static int fat_dir_of(const char *path, fat_dir *d)
-{
-    fat_dirent de;
-    int is_root;
-    int r;
+    if (fat_dir_is_root(dir) && fat_comp_is_dot(comp, n))
+        return 1;
 
-    r = fat_resolve(path, &de, &is_root);
-    if (r != 0)
+    r = fat_want_set(comp, n);
+    if (r < 0)
         return r;
 
-    if (is_root)
+    r = fat_dir_search(dir, f);
+    if (r > 0)
+        return 2;
+    return r;
+}
+
+/* The directory a path names. */
+static int fat_dir_of(const char *path, fat_dir *d)
+{
+    fat_dir parent;
+    fat_found f;
+    int r;
+
+    r = fat_lookup(path, &parent, &f);
+    if (r < 0)
+        return r;
+    if (r == 1)
     {
         fat_dir_root(d);
         return 0;
     }
-    if (!de.is_dir)
-    {
-        fat_err = "not a directory";
-        return -1;
-    }
-    fat_dir_at(d, de.first_cluster);
+    if (r == 2)
+        return fat_fail(TOS_ENOENT, "no such file or directory");
+    if (!(f.e[DIR_Attr] & ATTR_DIRECTORY))
+        return fat_fail(TOS_ENOTDIR, "not a directory");
+
+    fat_dir_at(d, fat_first_cluster(f.e));
     return 0;
 }
 
@@ -1918,6 +3095,9 @@ static void fat_reset(void)
     fat_written = 0;
     fat_write_locked = 0;
     fat_vol_label[0] = '\0';
+
+    /* Whatever a directory reader remembered was about the old volume. */
+    fat_gen++;
 }
 
 /* --- FSInfo ----------------------------------------------------------------
@@ -2080,20 +3260,13 @@ static int fat_mount_unlocked(int drive)
     *  it from there rather than asking blk_present() first keeps the number
     *  of places that decide "no device" at one. */
     if (drive < 0 || drive >= BLK_MAX_DEVICES)
-    {
-        fat_err = "no such block device";
-        return -1;
-    }
+        return fat_fail(TOS_ENODEV, "no such block device");
     if (blk_read(drive, 0, 1, bs) < 0)
-    {
-        fat_dev_err("cannot read the boot sector", 1);
-        return -1;
-    }
+        return fat_dev_err("cannot read the boot sector", 1);
 
     if (bs[BOOT_SIG_OFF] != 0x55 || bs[BOOT_SIG_OFF + 1] != 0xAA)
     {
-        fat_err = "no 0x55AA boot signature - not a FAT volume";
-        return -1;
+        return fat_fail(TOS_EINVAL, "no 0x55AA boot signature - not a FAT volume");
     }
 
     /* Everything below assumes 512 byte sectors, from the sector caches to
@@ -2105,29 +3278,25 @@ static int fat_mount_unlocked(int drive)
     bytes_per_sec = rd16(bs, BPB_BytsPerSec);
     if (bytes_per_sec != BLK_SECTOR_SIZE)
     {
-        fat_err = "bytes per sector is not 512 - unsupported";
-        return -1;
+        return fat_fail(TOS_EINVAL, "bytes per sector is not 512 - unsupported");
     }
 
     fat_spc = bs[BPB_SecPerClus];
     if (fat_spc == 0)
     {
-        fat_err = "sectors per cluster is zero - not a FAT volume";
-        return -1;
+        return fat_fail(TOS_EINVAL, "sectors per cluster is zero - not a FAT volume");
     }
 
     reserved = rd16(bs, BPB_RsvdSecCnt);
     if (reserved == 0)
     {
-        fat_err = "reserved sector count is zero - not a FAT volume";
-        return -1;
+        return fat_fail(TOS_EINVAL, "reserved sector count is zero - not a FAT volume");
     }
 
     fat_num_fats = bs[BPB_NumFATs];
     if (fat_num_fats == 0)
     {
-        fat_err = "no FAT on the volume";
-        return -1;
+        return fat_fail(TOS_EINVAL, "no FAT on the volume");
     }
 
     fat_root_entries = rd16(bs, BPB_RootEntCnt);
@@ -2149,8 +3318,7 @@ static int fat_mount_unlocked(int drive)
         fat_sec_per_fat = rd32(bs, BPB_FATSz32);
     if (fat_sec_per_fat == 0)
     {
-        fat_err = "FAT size is zero - not a FAT volume";
-        return -1;
+        return fat_fail(TOS_EINVAL, "FAT size is zero - not a FAT volume");
     }
 
     total_sectors = rd16(bs, BPB_TotSec16);
@@ -2158,8 +3326,7 @@ static int fat_mount_unlocked(int drive)
         total_sectors = rd32(bs, BPB_TotSec32);
     if (total_sectors == 0)
     {
-        fat_err = "total sector count is zero - not a FAT volume";
-        return -1;
+        return fat_fail(TOS_EINVAL, "total sector count is zero - not a FAT volume");
     }
     /* Kept, because fat_writable() has to be able to say whether the volume
     *  the BPB describes actually fits on the drive before anything is
@@ -2186,8 +3353,7 @@ static int fat_mount_unlocked(int drive)
     meta_sectors = fat_data_lba;
     if (meta_sectors >= total_sectors)
     {
-        fat_err = "boot sector describes a volume with no data area";
-        return -1;
+        return fat_fail(TOS_EINVAL, "boot sector describes a volume with no data area");
     }
 
     /* --- The one calculation that decides the FAT type -------------------
@@ -2221,8 +3387,7 @@ static int fat_mount_unlocked(int drive)
 
     if (fat_clusters == 0)
     {
-        fat_err = "volume has no data clusters";
-        return -1;
+        return fat_fail(TOS_EINVAL, "volume has no data clusters");
     }
     if (fat_clusters < FAT12_MAX_CLUSTERS)
         fat_bits = 12;
@@ -2254,8 +3419,7 @@ static int fat_mount_unlocked(int drive)
     if ((fat_bits == 32) != (rd16(bs, BPB_FATSz16) == 0))
     {
         fat_bits = 0;
-        fat_err = "boot sector layout and cluster count disagree on the type";
-        return -1;
+        return fat_fail(TOS_EINVAL, "boot sector layout and cluster count disagree on the type");
     }
 
     /* --- What only a FAT32 volume has ------------------------------------
@@ -2274,8 +3438,7 @@ static int fat_mount_unlocked(int drive)
         if (rd16(bs, BPB_FSVer) != 0)
         {
             fat_bits = 0;
-            fat_err = "FAT32 version is not 0 - unsupported";
-            return -1;
+            return fat_fail(TOS_EINVAL, "FAT32 version is not 0 - unsupported");
         }
 
         /* The specification requires both of these to be zero on FAT32,
@@ -2287,16 +3450,14 @@ static int fat_mount_unlocked(int drive)
         if (fat_root_entries != 0 || fat_root_sectors != 0)
         {
             fat_bits = 0;
-            fat_err = "FAT32 volume with a fixed root directory - malformed";
-            return -1;
+            return fat_fail(TOS_EINVAL, "FAT32 volume with a fixed root directory - malformed");
         }
 
         fat_root_cluster = rd32(bs, BPB_RootClus) & FAT32_MASK;
         if (!fat_cluster_valid(fat_root_cluster))
         {
             fat_bits = 0;
-            fat_err = "root directory starts at a cluster that does not exist";
-            return -1;
+            return fat_fail(TOS_EINVAL, "root directory starts at a cluster that does not exist");
         }
 
         /* MIRRORING CAN BE TURNED OFF, and only on FAT32. Bit 7 of
@@ -2321,8 +3482,7 @@ static int fat_mount_unlocked(int drive)
             if (active >= fat_num_fats)
             {
                 fat_bits = 0;
-                fat_err = "active FAT is one the volume does not have";
-                return -1;
+                return fat_fail(TOS_EINVAL, "active FAT is one the volume does not have");
             }
             fat_fat_lba = reserved + active * fat_sec_per_fat;
             fat_fat_copies = 1;
@@ -2345,9 +3505,8 @@ static int fat_mount_unlocked(int drive)
 
         if (fat_sec_per_fat * (uint32_t)BLK_SECTOR_SIZE < need_bytes)
         {
-            fat_err = "FAT is too small for the cluster count";
             fat_bits = 0;
-            return -1;
+            return fat_fail(TOS_EINVAL, "FAT is too small for the cluster count");
         }
     }
 
@@ -2389,10 +3548,32 @@ static int fat_mount_unlocked(int drive)
 *  makes the concurrency safe. */
 int fat_mount(int drive)
 {
+    uint32_t i;
     int r;
 
-    if (fat_lock_acquire() < 0)
-        return -1;
+    r = fat_lock_acquire();
+    if (r < 0)
+        return r;
+
+    /* Not while a file is open. A node is a place on THIS volume - a sector
+    *  number and an index - and on the next volume that place is some other
+    *  file's entry, which the node would go on writing into. The program
+    *  holding the file closes it, or ends, and the mount can be asked for
+    *  again; the volume that is mounted stays mounted until then. Nodes
+    *  nobody holds any more (see fat_node_put()) are swept on the way. */
+    for (i = 0; i < FAT_NODE_MAX; i++)
+    {
+        if (fat_nodes[i] == 0)
+            continue;
+        if (fat_nodes[i]->refs > 0)
+        {
+            r = fat_fail(TOS_EBUSY, "files are open on the mounted volume");
+            fat_lock_release();
+            return r;
+        }
+        free(fat_nodes[i]);
+        fat_nodes[i] = 0;
+    }
 
     r = fat_mount_unlocked(drive);
 
@@ -2531,7 +3712,7 @@ static int fat_count_free(uint32_t *out)
     for (c = 2; c <= fat_clusters + 1; c++)
     {
         if (fat_entry(c, &v) < 0)
-            return -1;
+            return -TOS_EIO;
         if (v == 0)
             free_clusters++;
     }
@@ -2587,43 +3768,124 @@ uint32_t fat_free_kib(void)
 /* --- Public directory and file access --------------------------------------
 *
 *  From here down every entry point is a shell: take the lock, run the body,
-*  give the lock back. The bodies are what the functions used to be, unchanged
-*  apart from their names, and none of them has to release anything on the way
+*  give the lock back. None of the bodies has to release anything on the way
 *  out of its twenty-odd error returns - which is precisely why the split is
 *  the shape it is. See fat_lock_acquire(). */
 
-static int fat_readdir_unlocked(const char *path, int index, fat_dirent *out)
+/* The cursor a node's file I/O walks with, defined with the write half
+*  because growing a chain is the harder of the two things it does. */
+static int fat_file_cluster(fat_node *f, uint32_t idx, int allocate,
+                            uint32_t *out);
+
+/* Where the legacy directory reader got to.
+*
+*  fat_readdir() hands out entry number INDEX of a directory, so a listing
+*  is a loop over 0, 1, 2 ... and each call used to scan from the front to
+*  count its way there: a directory of n names cost n * n / 2 entries to
+*  list. The common case is exactly that loop, so the place after the last
+*  answer is kept - which directory, which index, the entry after it and the
+*  cursor there - and a call asking for the next index of the same directory
+*  goes on from there. Anything else starts at the front again, as does any
+*  call after a sector was written (fat_gen), which may have moved what the
+*  place pointed at. */
+static struct
+{
+    int      valid;
+    uint32_t gen;
+    fat_dir  d;
+    int      index;         /* the index last handed out                     */
+    uint32_t next;          /* the entry number after it                     */
+    uint32_t ci;            /* the directory cursor there                    */
+    uint32_t cc;
+} fat_rd;
+
+static int fat_same_dir(const fat_dir *a, const fat_dir *b)
+{
+    return a->is_root == b->is_root && a->cluster == b->cluster;
+}
+
+static int fat_readdir_unlocked(const char *path, int index, fat_dirent *out,
+                                char *name, uint32_t max)
 {
     fat_dir d;
+    fat_scan s;
+    fat_found f;
+    int seen;
     int r;
 
     if (!fat_is_mounted)
-    {
-        fat_err = "no volume mounted";
-        return -1;
-    }
+        return fat_fail(TOS_ENODEV, "no volume mounted");
     if (out == 0 || index < 0)
-    {
-        fat_err = "invalid argument";
-        return -1;
-    }
+        return fat_fail(TOS_EINVAL, "invalid argument");
 
     fat_err = "";
     r = fat_dir_of(path, &d);
-    if (r != 0)
-        return (r > 0) ? -1 : r;    /* a missing directory is an error here */
+    if (r < 0)
+        return r;
 
-    return fat_dir_nth(&d, index, out);
+    if (fat_rd.valid && fat_rd.gen == fat_gen && fat_same_dir(&fat_rd.d, &d)
+        && index == fat_rd.index + 1)
+    {
+        fat_scan_init(&s, &d, fat_rd.next);
+        s.cur.ci = fat_rd.ci;
+        s.cur.cc = fat_rd.cc;
+        seen = index;
+    }
+    else
+    {
+        fat_scan_init(&s, &d, 0);
+        seen = 0;
+    }
+    fat_rd.valid = 0;
+
+    for (;;)
+    {
+        r = fat_scan_next(&s, &f);
+        if (r != 0)
+            return r;
+
+        if (seen == index)
+        {
+            fat_fill_dirent(&f, out);
+            fat_show_name(&f, name, max);
+
+            fat_rd.valid = 1;
+            fat_rd.gen = fat_gen;
+            fat_rd.d = d;
+            fat_rd.index = index;
+            fat_rd.next = s.n;
+            fat_rd.ci = s.cur.ci;
+            fat_rd.cc = s.cur.cc;
+            return 0;
+        }
+        seen++;
+    }
 }
 
 int fat_readdir(const char *path, int index, fat_dirent *out)
 {
     int r;
 
-    if (fat_lock_acquire() < 0)
-        return -1;
+    r = fat_lock_acquire();
+    if (r < 0)
+        return r;
 
-    r = fat_readdir_unlocked(path, index, out);
+    r = fat_readdir_unlocked(path, index, out, 0, 0);
+
+    fat_lock_release();
+    return r;
+}
+
+int fat_readdir_name(const char *path, int index, fat_dirent *out,
+                     char *name, uint32_t max)
+{
+    int r;
+
+    r = fat_lock_acquire();
+    if (r < 0)
+        return r;
+
+    r = fat_readdir_unlocked(path, index, out, name, max);
 
     fat_lock_release();
     return r;
@@ -2631,32 +3893,29 @@ int fat_readdir(const char *path, int index, fat_dirent *out)
 
 static int fat_size_unlocked(const char *path, uint32_t *size)
 {
-    fat_dirent de;
-    int is_root;
+    fat_dir d;
+    fat_found f;
+    fat_node *n;
     int r;
 
     if (!fat_is_mounted)
-    {
-        fat_err = "no volume mounted";
-        return -1;
-    }
+        return fat_fail(TOS_ENODEV, "no volume mounted");
     if (size == 0)
-    {
-        fat_err = "invalid argument";
-        return -1;
-    }
+        return fat_fail(TOS_EINVAL, "invalid argument");
 
     fat_err = "";
-    r = fat_resolve(path, &de, &is_root);
-    if (r != 0)
-        return -1;
-    if (is_root || de.is_dir)
-    {
-        fat_err = "is a directory";
-        return -1;
-    }
+    r = fat_lookup(path, &d, &f);
+    if (r < 0)
+        return r;
+    if (r == 2)
+        return fat_fail(TOS_ENOENT, "no such file or directory");
+    if (r == 1 || (f.e[DIR_Attr] & ATTR_DIRECTORY))
+        return fat_fail(TOS_EISDIR, "is a directory");
 
-    *size = de.size;
+    /* The entry and an open node agree - every write commits - but the
+    *  node is what a write in progress elsewhere has just updated. */
+    n = fat_node_find(f.lba, f.within);
+    *size = (n != 0) ? n->size : rd32(f.e, DIR_FileSize);
     return 0;
 }
 
@@ -2664,8 +3923,9 @@ int fat_size(const char *path, uint32_t *size)
 {
     int r;
 
-    if (fat_lock_acquire() < 0)
-        return -1;
+    r = fat_lock_acquire();
+    if (r < 0)
+        return r;
 
     r = fat_size_unlocked(path, size);
 
@@ -2673,43 +3933,32 @@ int fat_size(const char *path, uint32_t *size)
     return r;
 }
 
-static int fat_read_unlocked(const char *path, uint32_t offset, uint32_t len,
-                             void *buf)
+/* Reads at most len bytes from offset of the file behind n into buf.
+*
+*  One pass, one sector at a time, advancing the chain as it goes through the
+*  node's cursor: a read that starts where the last one ended costs no walk
+*  at all, and a long file costs one FAT lookup per cluster rather than one
+*  per sector - or, as it was before nodes, a walk from the front per call. */
+static int fat_node_read_unlocked(fat_node *n, uint32_t offset, uint32_t len,
+                                  void *buf)
 {
-    fat_dirent de;
     uint32_t cluster;
     uint32_t cluster_bytes;
+    uint32_t idx;
     uint32_t pos;                   /* byte offset inside the cluster */
     uint32_t done = 0;
     uint32_t chunk;
-    int is_root;
     int r;
 
-    if (!fat_is_mounted)
-    {
-        fat_err = "no volume mounted";
-        return -1;
-    }
+    if (n->attr & ATTR_DIRECTORY)
+        return fat_fail(TOS_EISDIR, "is a directory");
     if (buf == 0)
-    {
-        fat_err = "invalid argument";
-        return -1;
-    }
+        return fat_fail(TOS_EINVAL, "invalid argument");
 
-    fat_err = "";
-    r = fat_resolve(path, &de, &is_root);
-    if (r != 0)
-        return -1;
-    if (is_root || de.is_dir)
-    {
-        fat_err = "is a directory";
-        return -1;
-    }
-
-    if (offset >= de.size)
+    if (offset >= n->size)
         return 0;                   /* nothing left, a short read of zero */
-    if (len > de.size - offset)
-        len = de.size - offset;
+    if (len > n->size - offset)
+        len = n->size - offset;
     if (len == 0)
         return 0;
     /* The return type is int, so a single call can never report more than
@@ -2717,35 +3966,27 @@ static int fat_read_unlocked(const char *path, uint32_t offset, uint32_t len,
     if (len > 0x7FFFFFFFUL)
         len = 0x7FFFFFFFUL;
 
-    if (de.first_cluster == 0)
-    {
-        fat_err = "file has a size but no cluster";
-        return -1;
-    }
+    if (n->first == 0)
+        return fat_fail(TOS_EIO, "file has a size but no cluster");
 
     cluster_bytes = fat_spc * (uint32_t)BLK_SECTOR_SIZE;
-    cluster = de.first_cluster;
-
-    /* Skip whole clusters to reach the offset. fat_walk() carries the cycle
-    *  guard; a chain that ends before the offset means the directory entry
-    *  claims a size the chain does not back up. */
-    r = fat_walk(&cluster, offset / cluster_bytes);
-    if (r != 0)
-    {
-        if (r > 0)
-            fat_err = "cluster chain shorter than the file size";
-        return -1;
-    }
+    idx = offset / cluster_bytes;
     pos = offset % cluster_bytes;
 
-    /* One pass, one sector at a time, advancing the chain as it goes - the
-    *  chain is never re-walked from the front, so a long file costs one FAT
-    *  lookup per cluster rather than one per sector. */
+    /* A chain that ends before the offset means the directory entry claims
+    *  a size the chain does not back up. */
+    r = fat_file_cluster(n, idx, 0, &cluster);
+    if (r > 0)
+        return fat_fail(TOS_EIO, "cluster chain shorter than the file size");
+    if (r < 0)
+        return r;
+
     while (done < len)
     {
-        if (fat_get_data_sector(fat_cluster_lba(cluster)
-                                + pos / BLK_SECTOR_SIZE) < 0)
-            return -1;
+        r = fat_get_data_sector(fat_cluster_lba(cluster)
+                                + pos / BLK_SECTOR_SIZE);
+        if (r < 0)
+            return r;
 
         chunk = BLK_SECTOR_SIZE - (pos % BLK_SECTOR_SIZE);
         if (chunk > len - done)
@@ -2758,18 +3999,45 @@ static int fat_read_unlocked(const char *path, uint32_t offset, uint32_t len,
 
         if (pos >= cluster_bytes && done < len)
         {
-            r = fat_next_cluster(cluster, &cluster);
-            if (r != 0)
-            {
-                if (r > 0)
-                    fat_err = "cluster chain shorter than the file size";
-                return -1;
-            }
+            idx++;
+            r = fat_file_cluster(n, idx, 0, &cluster);
+            if (r > 0)
+                return fat_fail(TOS_EIO,
+                                "cluster chain shorter than the file size");
+            if (r < 0)
+                return r;
             pos = 0;
         }
     }
 
     return (int)done;
+}
+
+static int fat_read_unlocked(const char *path, uint32_t offset, uint32_t len,
+                             void *buf)
+{
+    fat_dir d;
+    fat_found f;
+    fat_node tmp;
+    fat_node *n;
+    int r;
+
+    if (!fat_is_mounted)
+        return fat_fail(TOS_ENODEV, "no volume mounted");
+
+    fat_err = "";
+    r = fat_lookup(path, &d, &f);
+    if (r < 0)
+        return r;
+    if (r == 2)
+        return fat_fail(TOS_ENOENT, "no such file or directory");
+    if (r == 1)
+        return fat_fail(TOS_EISDIR, "is a directory");
+
+    n = fat_node_use(&f, &tmp);
+    r = fat_node_read_unlocked(n, offset, len, buf);
+    fat_node_done(n, &tmp);
+    return r;
 }
 
 /* The whole read is one hold of the lock, from the path resolution to the
@@ -2785,13 +4053,291 @@ int fat_read(const char *path, uint32_t offset, uint32_t len, void *buf)
 {
     int r;
 
-    if (fat_lock_acquire() < 0)
-        return -1;
+    r = fat_lock_acquire();
+    if (r < 0)
+        return r;
 
     r = fat_read_unlocked(path, offset, len, buf);
 
     fat_lock_release();
     return r;
+}
+
+/* --- What stat() reports ----------------------------------------------------
+*
+*  FAT keeps local time, packed: a date of seven bits of year since 1980,
+*  four of month and five of day, and a time with the seconds halved. stat()
+*  wants seconds since 1970 UTC, and clock_local_to_epoch() in timer.c is the
+*  inverse of the conversion the clock does when it is read, so a file stamped
+*  a moment ago reports the same second the clock does. A zero date is a
+*  field nobody filled in, and reads as 0. */
+static int64_t fat_epoch(uint32_t date, uint32_t time)
+{
+    if (date == 0)
+        return 0;
+
+    return clock_local_to_epoch(1980 + (date >> 9), (date >> 5) & 0x0F,
+                                date & 0x1F, time >> 11, (time >> 5) & 0x3F,
+                                (time & 0x1F) * 2);
+}
+
+/* The number of clusters in the chain from c, into *count. */
+static int fat_chain_length(uint32_t c, uint32_t *count)
+{
+    uint32_t n = 0;
+    int r;
+
+    *count = 0;
+    while (fat_cluster_valid(c))
+    {
+        if (++n > fat_clusters)
+            return fat_fail(TOS_EIO, "cyclic cluster chain");
+        r = fat_next_cluster(c, &c);
+        if (r < 0)
+            return r;
+        if (r > 0)
+            break;
+    }
+    *count = n;
+    return 0;
+}
+
+/* What stat() says about the file behind n.
+*
+*  ctime is the CREATION time. FAT keeps no "status changed" time at all, and
+*  of the three it does keep, the creation time - with its hundredths - is
+*  the one that would otherwise be lost; a file whose attributes cannot
+*  change without its contents changing has no status change to report
+*  apart from its contents anyway. atime is a date only, so it reads as that
+*  day's midnight. */
+static int fat_node_stat_unlocked(fat_node *n, fat_stat *st)
+{
+    uint32_t cluster_bytes;
+    uint32_t clusters;
+    int r;
+
+    memset(st, 0, sizeof(*st));
+
+    cluster_bytes = fat_spc * (uint32_t)BLK_SECTOR_SIZE;
+
+    st->ino = fat_ino(n->lba, n->within);
+    st->is_dir = (n->attr & ATTR_DIRECTORY) ? 1 : 0;
+    st->read_only = (n->attr & ATTR_READ_ONLY) ? 1 : 0;
+    st->blksize = cluster_bytes;
+
+    if (st->is_dir)
+    {
+        /* A directory's entry says size 0; its size is its chain, or on
+        *  FAT12/16 the fixed root area. */
+        if (n->lba == 0 && fat_bits != 32)
+        {
+            st->size = fat_root_sectors * (uint32_t)BLK_SECTOR_SIZE;
+            st->blocks = fat_root_sectors;
+        }
+        else
+        {
+            r = fat_chain_length(n->first, &clusters);
+            if (r < 0)
+                return r;
+            st->size = clusters * cluster_bytes;
+            st->blocks = clusters * fat_spc;
+        }
+    }
+    else
+    {
+        st->size = n->size;
+        clusters = n->size / cluster_bytes + ((n->size % cluster_bytes) ? 1 : 0);
+        st->blocks = clusters * fat_spc;
+    }
+
+    st->mtime = fat_epoch(n->wrt_date, n->wrt_time);
+    st->atime = fat_epoch(n->acc_date, 0);
+    st->ctime = fat_epoch(n->crt_date, n->crt_time);
+    if (st->ctime != 0 && n->crt_tenth < 200)
+    {
+        st->ctime += n->crt_tenth / 100;
+        st->ctime_nsec = (uint32_t)(n->crt_tenth % 100) * 10000000UL;
+    }
+    else if (st->ctime == 0)
+    {
+        st->ctime = st->mtime;
+    }
+    return 0;
+}
+
+static int fat_stat_unlocked(const char *path, fat_stat *st)
+{
+    fat_dir d;
+    fat_found f;
+    fat_node tmp;
+    fat_node *n;
+    int r;
+
+    if (!fat_is_mounted)
+        return fat_fail(TOS_ENODEV, "no volume mounted");
+    if (st == 0)
+        return fat_fail(TOS_EINVAL, "invalid argument");
+
+    fat_err = "";
+    r = fat_lookup(path, &d, &f);
+    if (r < 0)
+        return r;
+    if (r == 2)
+        return fat_fail(TOS_ENOENT, "no such file or directory");
+
+    if (r == 1)
+    {
+        fat_node_load_root(&tmp);
+        return fat_node_stat_unlocked(&tmp, st);
+    }
+
+    n = fat_node_use(&f, &tmp);
+    r = fat_node_stat_unlocked(n, st);
+    fat_node_done(n, &tmp);
+    return r;
+}
+
+int fat_stat_path(const char *path, fat_stat *st)
+{
+    int r;
+
+    r = fat_lock_acquire();
+    if (r < 0)
+        return r;
+
+    r = fat_stat_unlocked(path, st);
+
+    fat_lock_release();
+    return r;
+}
+
+/* --- Open nodes, the read side ------------------------------------------- */
+
+int fat_node_read(fat_node *n, uint32_t offset, uint32_t len, void *buf)
+{
+    int r;
+
+    r = fat_lock_acquire();
+    if (r < 0)
+        return r;
+
+    r = fat_node_read_unlocked(n, offset, len, buf);
+
+    fat_lock_release();
+    return r;
+}
+
+int fat_node_stat(fat_node *n, fat_stat *st)
+{
+    int r;
+
+    r = fat_lock_acquire();
+    if (r < 0)
+        return r;
+
+    r = fat_node_stat_unlocked(n, st);
+
+    fat_lock_release();
+    return r;
+}
+
+/* The next name in the directory behind n at or after entry number *pos.
+*  "." and ".." are left out - see fat.h. The node's cursor is the directory
+*  cursor, so a listing front to back walks the chain once. */
+int fat_node_readdir(fat_node *n, uint32_t *pos, fat_dirent *out, char *name,
+                     uint32_t max)
+{
+    fat_dir d;
+    fat_scan s;
+    fat_found f;
+    int r;
+
+    r = fat_lock_acquire();
+    if (r < 0)
+        return r;
+
+    if (!(n->attr & ATTR_DIRECTORY))
+    {
+        r = fat_fail(TOS_ENOTDIR, "not a directory");
+        fat_lock_release();
+        return r;
+    }
+
+    fat_dir_at(&d, n->first);
+    fat_scan_init(&s, &d, *pos);
+    if (!d.is_root && n->cur_cluster != 0)
+    {
+        s.cur.ci = n->cur_index;
+        s.cur.cc = n->cur_cluster;
+    }
+
+    for (;;)
+    {
+        r = fat_scan_next(&s, &f);
+        if (r != 0)
+            break;
+        if (fat_is_dot_entry(f.e))
+            continue;
+
+        fat_fill_dirent(&f, out);
+        fat_show_name(&f, name, max);
+        *pos = s.n;
+        break;
+    }
+
+    if (!d.is_root)
+    {
+        n->cur_index = s.cur.ci;
+        n->cur_cluster = s.cur.cc;
+    }
+
+    fat_lock_release();
+    return r;
+}
+
+/* Read without the lock, like the volume statics further up: one aligned
+*  word that only a call holding the lock changes, so the worst a caller can
+*  get is the size from a moment ago - which lseek(SEEK_END) cannot tell
+*  from a write that landed a moment later. */
+uint32_t fat_node_size(fat_node *n)
+{
+    return n->size;
+}
+
+int fat_node_is_dir(fat_node *n)
+{
+    return (n->attr & ATTR_DIRECTORY) ? 1 : 0;
+}
+
+/* Gives a reference back.
+*
+*  This is the one call here that MUST NOT FAIL: it is what release() of a
+*  descriptor runs, from the program's own close() or from the reaper after
+*  the program is gone, and neither has anybody to tell. So when the lock
+*  cannot be had - fifteen seconds of a stuck device - the reference is
+*  dropped anyway, with interrupts off, and the node stays in its slot with
+*  no references. Nobody is using it then: a caller working on a node holds
+*  a reference for as long as it does, the path-based calls included (see
+*  fat_node_use()). The next holder of the lock that looks through the
+*  table frees it - see fat_node_find(). */
+void fat_node_put(fat_node *n)
+{
+    unsigned long flags;
+
+    if (n == 0)
+        return;
+
+    if (fat_lock_acquire() < 0)
+    {
+        flags = fat_irq_save();
+        n->refs--;
+        fat_irq_restore(flags);
+        return;
+    }
+
+    fat_node_unref(n);
+
+    fat_lock_release();
 }
 
 /* Deliberately not locked, and it is the one entry point where that is a
@@ -2804,11 +4350,10 @@ int fat_read(const char *path, uint32_t offset, uint32_t len, void *buf)
 *  tasks means - and taking the lock here would not fix it: the overwrite
 *  happens inside the other task's own critical section, not next to it.
 *
-*  Fixing it properly needs the message to travel with the call, i.e. an out
-*  parameter or a per-task slot, and both change what fat.h promises. What is
-*  here instead is that the message is only ever wrong about WHICH failure it
-*  describes, never wrong about the volume: every string is either a constant
-*  or fat_msg, which names the device it is about.
+*  The errno every call returns is the part that travels with the call, and
+*  it is what a program acts on. What is here is only ever wrong about WHICH
+*  failure it describes, never wrong about the volume: every string is either
+*  a constant or fat_msg, which names the device it is about.
 *
 *  Blocking here would also be wrong on its own terms. This is what a caller
 *  reaches for immediately after something failed, and making it wait behind
@@ -2912,8 +4457,7 @@ static int fat_write_ready(void)
 {
     if (!fat_is_mounted)
     {
-        fat_err = "no volume mounted";
-        return -1;
+        return fat_fail(TOS_ENODEV, "no volume mounted");
     }
     if (!fat_writable_unlocked())
     {
@@ -2924,7 +4468,7 @@ static int fat_write_ready(void)
         *  was just asked of the device, so whatever is in there belongs to
         *  some older request and would be a guess dressed up as a reason. */
         fat_dev_err("the mounted volume cannot be written to", 0);
-        return -1;
+        return -TOS_EROFS;
     }
     fat_err = "";
     return 0;
@@ -2949,8 +4493,15 @@ static int fat_write_ready(void)
 *  1980 is unreachable in practice and the low end of the check only guards
 *  against that changing.
 *
-*  Returns 1 and fills *date and *time, or 0 when the clock is not usable. */
-static int fat_now(uint32_t *date, uint32_t *time)
+*  The creation time has one field more, DIR_CrtTimeTenth, which counts
+*  hundredths of a second from 0 to 199 and so carries the odd second the
+*  halved seconds field cannot. The clock here has whole seconds only, so it
+*  is 100 on an odd second and 0 on an even one - which makes the creation
+*  time exact to the second, as far as this clock is exact at all.
+*
+*  Returns 1 and fills *date, *time and *tenth, or 0 when the clock is not
+*  usable. */
+static int fat_now(uint32_t *date, uint32_t *time, uint32_t *tenth)
 {
     datetime t;
 
@@ -2967,6 +4518,7 @@ static int fat_now(uint32_t *date, uint32_t *time)
 
     *date = ((t.years - 1980) << 9) | (t.months << 5) | t.days;
     *time = (t.hours << 11) | (t.minutes << 5) | (t.seconds / 2);
+    *tenth = (t.seconds % 2) ? 100 : 0;
     return 1;
 }
 
@@ -2991,8 +4543,7 @@ static int fat_zero_cluster(uint32_t c)
 
     if (!fat_cluster_valid(c))
     {
-        fat_err = "refusing to zero a cluster that is not one";
-        return -1;
+        return fat_fail(TOS_EIO, "refusing to zero a cluster that is not one");
     }
 
     lba = fat_cluster_lba(c);
@@ -3002,7 +4553,7 @@ static int fat_zero_cluster(uint32_t c)
     {
         fat_claim_data(lba + i);
         if (fat_put_data_sector() < 0)
-            return -1;
+            return -TOS_EIO;
     }
     return 0;
 }
@@ -3038,7 +4589,7 @@ static int fat_alloc_cluster(uint32_t *out)
     for (scanned = 0; scanned < fat_clusters; scanned++)
     {
         if (fat_entry(c, &v) < 0)
-            return -1;
+            return -TOS_EIO;
 
         if (v == 0)
         {
@@ -3051,7 +4602,7 @@ static int fat_alloc_cluster(uint32_t *out)
                 *  than no count: the next question pays for a scan. */
                 fat_free_known = 0;
                 fat_fsinfo_dirty = 1;
-                return -1;
+                return -TOS_EIO;
             }
 
             fat_alloc_hint = (c + 1 > fat_clusters + 1) ? 2 : c + 1;
@@ -3106,14 +4657,13 @@ static int fat_free_chain(uint32_t c)
     {
         if (steps > fat_clusters)
         {
-            fat_err = "cyclic cluster chain";
-            return -1;
+            return fat_fail(TOS_EIO, "cyclic cluster chain");
         }
         steps++;
 
         r = fat_next_cluster(c, &next);
         if (r < 0)
-            return -1;              /* corrupt or unreadable: stop here */
+            return -TOS_EIO;              /* corrupt or unreadable: stop here */
 
         if (fat_set_entry(c, 0) < 0)
         {
@@ -3122,7 +4672,7 @@ static int fat_free_chain(uint32_t c)
             *  cluster is free, so it stops claiming to know the count. */
             fat_free_known = 0;
             fat_fsinfo_dirty = 1;
-            return -1;
+            return -TOS_EIO;
         }
 
         /* And the mirror image of the disproof in fat_alloc_cluster(): a
@@ -3160,22 +4710,20 @@ static int fat_chain_last(uint32_t c, uint32_t *out)
 
     if (!fat_cluster_valid(c))
     {
-        fat_err = "invalid start cluster";
-        return -1;
+        return fat_fail(TOS_EIO, "invalid start cluster");
     }
 
     for (;;)
     {
         if (steps > fat_clusters)
         {
-            fat_err = "cyclic cluster chain";
-            return -1;
+            return fat_fail(TOS_EIO, "cyclic cluster chain");
         }
         steps++;
 
         r = fat_next_cluster(c, &next);
         if (r < 0)
-            return -1;
+            return -TOS_EIO;
         if (r > 0)
         {
             *out = c;
@@ -3185,371 +4733,507 @@ static int fat_chain_last(uint32_t c, uint32_t *out)
     }
 }
 
-/* --- 8.3 names, the other way round ----------------------------------------
-*
-*  Is this byte allowed in an 8.3 name? The forbidden set is the one FAT has
-*  always had: the control characters, the space (which is padding, not a
-*  character), the shell and path punctuation, and 0x7F.
-*
-*  Bytes from 0x80 up are allowed through unchanged, because fat_name_of()
-*  already passes them through in the other direction - they are code page
-*  characters, and refusing them here would make a file the read path can
-*  display impossible to create. */
-static int fat_name_char_ok(uint8_t c)
-{
-    if (c < 0x20 || c == 0x7F)
-        return 0;
-    if (c >= 0x80)
-        return 1;
-
-    switch (c)
-    {
-    case ' ':  case '"':  case '*':  case '+':  case ',':
-    case '.':  case '/':  case ':':  case ';':  case '<':
-    case '=':  case '>':  case '?':  case '[':  case '\\':
-    case ']':  case '|':
-        return 0;
-    default:
-        return 1;
-    }
-}
-
-/* Turns a printable name into the eleven padded bytes of a directory entry.
-*  out must hold 11 bytes. Returns 0, or negative with fat_err set.
-*
-*  This is the exact inverse of fat_name_of(), and it has to be, or a file
-*  this driver creates is invisible to the driver's own read path. The three
-*  places that pin it down:
-*
-*    - fat_name_of() strips trailing spaces from base and extension, so the
-*      entry is space padded here.
-*    - fat_name_of() only ever emits a dot when the extension is non empty,
-*      so "FOO." is refused: it would come back as "FOO" and the caller
-*      would not be able to name its own file again.
-*    - fat_name_of() maps a leading 0x05 back to 0xE5, so a name starting
-*      with 0xE5 is stored as 0x05 here. Without that substitution the entry
-*      would be indistinguishable from a deleted one and would vanish on the
-*      next directory scan.
-*
-*  Anything that does not fit is REFUSED rather than mangled or truncated. A
-*  file the caller cannot name again is worse than a file that was not
-*  created, and a silently truncated name is exactly that file. "." and ".."
-*  fall out of the empty base rule and are refused with everything else,
-*  which is deliberate: creating an entry called ".." in a directory would
-*  redirect its parent link. */
-static int fat_make_83(const char *name, uint8_t *out)
-{
-    const char *p = name;
-    uint32_t i;
-    int n;
-
-    for (i = 0; i < 11; i++)
-        out[i] = ' ';
-
-    if (name == 0 || *name == '\0')
-    {
-        fat_err = "empty file name";
-        return -1;
-    }
-
-    n = 0;
-    while (*p != '\0' && *p != '.')
-    {
-        if (n >= 8)
-        {
-            fat_err = "name is longer than eight characters";
-            return -1;
-        }
-        if (!fat_name_char_ok((uint8_t)*p))
-        {
-            fat_err = "name contains a character FAT does not allow";
-            return -1;
-        }
-        out[n] = (uint8_t)fat_upper(*p);
-        n++;
-        p++;
-    }
-
-    if (n == 0)
-    {
-        fat_err = "name has no part before the dot";
-        return -1;
-    }
-
-    if (*p == '.')
-    {
-        p++;
-        n = 0;
-        while (*p != '\0')
-        {
-            if (*p == '.')
-            {
-                fat_err = "name has more than one dot";
-                return -1;
-            }
-            if (n >= 3)
-            {
-                fat_err = "extension is longer than three characters";
-                return -1;
-            }
-            if (!fat_name_char_ok((uint8_t)*p))
-            {
-                fat_err = "name contains a character FAT does not allow";
-                return -1;
-            }
-            out[8 + n] = (uint8_t)fat_upper(*p);
-            n++;
-            p++;
-        }
-
-        if (n == 0)
-        {
-            fat_err = "name ends in a dot";
-            return -1;
-        }
-    }
-
-    if (out[0] == DIRENT_DELETED)
-        out[0] = DIRENT_E5;
-
-    return 0;
-}
-
-/* --- Paths, split at the last component ------------------------------------
-*
-*  Creating, deleting and writing all need the directory a name lives in,
-*  which fat_resolve() does not hand back - it resolves the name itself.
-*  This walks every component but the last, leaving *dir on the containing
-*  directory and last holding the final component.
-*
-*  One component is always held back rather than looked up, which is what
-*  makes the final one exempt: a file that does not exist yet must not be a
-*  lookup failure here. Returns 0, or negative. */
-static int fat_resolve_parent(const char *path, fat_dir *dir, char *last)
-{
-    char comp[FAT_NAME_MAX];
-    fat_dirent de;
-    const char *p = path;
-    int have = 0;
-    int r;
-
-    if (path == 0)
-    {
-        fat_err = "no path given";
-        return -1;
-    }
-
-    fat_dir_root(dir);
-
-    for (;;)
-    {
-        r = fat_path_next(&p, comp);
-        if (r < 0)
-        {
-            fat_err = "path component is not a valid 8.3 name";
-            return -1;
-        }
-        if (r == 0)
-            break;
-
-        if (have)
-        {
-            /* The component held back turned out to be an intermediate one
-            *  after all: it has to exist and it has to be a directory. */
-            r = fat_dir_lookup(dir, last, &de);
-            if (r != 0)
-            {
-                if (r > 0)
-                    fat_err = "no such file or directory";
-                return -1;
-            }
-            if (!de.is_dir)
-            {
-                fat_err = "path component is not a directory";
-                return -1;
-            }
-            /* ".." in a first level subdirectory carries cluster 0, which
-            *  is FAT's way of saying "the root" - see fat_dir_at(). */
-            fat_dir_at(dir, de.first_cluster);
-        }
-
-        strcpy(last, comp);
-        have = 1;
-    }
-
-    if (!have)
-    {
-        fat_err = "path names the root directory, not a file";
-        return -1;
-    }
-    return 0;
-}
 
 /* --- Directory slots -------------------------------------------------------
 *
-*  Finds a slot for a new entry.
+*  A name takes one entry, or one plus a long name's - up to 21 - and they
+*  have to be CONSECUTIVE: the long entries are found by walking back from
+*  the 8.3 entry. So space in a directory is looked for as a run.
 *
-*  A free slot is one that was never used (first byte 0x00) or one freed
+*  A free entry is one that was never used (first byte 0x00) or one freed
 *  earlier (0xE5), and the difference is not cosmetic: 0x00 means this entry
-*  AND EVERY ENTRY AFTER IT is unused, so a scan stops there. That is why
-*  the loop below can stop at the first 0x00 without looking further, and
-*  also why writing an entry into a 0x00 slot needs no terminator behind it:
-*  the slot after it was already 0x00 by the same rule, and on a volume
-*  where that is not true the directory was already broken before this
-*  driver touched it.
+*  AND EVERY ENTRY AFTER IT is unused, so everything from the first 0x00 on
+*  counts as free whatever it holds, and a run that reaches it can go on to
+*  the end of the directory. A run is never started PAST the first 0x00
+*  either, because a reader stops there and would never see it. Writing into
+*  0x00 slots needs no terminator behind them: the slot after was already
+*  0x00 by the same rule, and on a volume where that is not true the
+*  directory was already broken before this driver touched it.
 *
-*  A full root directory is a hard error ON FAT12/16 - there the root is a
-*  fixed run of sectors and cannot grow, and the count of them was fixed when
-*  the volume was formatted. A full subdirectory is a chain like any other and
-*  is extended by one zeroed cluster, whose 32 byte entries are all 0x00 and
-*  therefore exactly a valid empty tail.
+*  A directory that has no run long enough grows, by zeroed clusters whose
+*  32 byte entries are all 0x00 and therefore exactly a valid empty tail.
+*  Not the root of FAT12/16, which is a fixed run of sectors whose count was
+*  set when the volume was formatted: a full one there is ENOSPC. On FAT32
+*  the root is a chain like any other and grows; nothing here tests the
+*  format to decide that, because d->is_root is only ever set for the fixed
+*  area.
 *
-*  On FAT32 the root is one of those chains, so it takes the second path and
-*  grows. Nothing here tests for the format to decide that: d->is_root is only
-*  ever set for the fixed area, so the volumes that do not have one never
-*  reach the error at all. */
-static int fat_dir_free_slot(const fat_dir *d, fat_slot *slot)
+*  65536 entries is the most any directory may have - the specification's
+*  limit, and every driver's, because a directory index is sixteen bits in
+*  places - and that is ENOSPC as well. */
+#define FAT_DIR_MAX_ENTRIES  65536UL
+
+/* The entry number nothing is at: "leave nothing out" for fat_short_name(). */
+#define FAT_NO_SLOT          0xFFFFFFFFUL
+
+/* Extends the directory d by enough zeroed clusters for need more entries. */
+static int fat_dir_grow(const fat_dir *d, uint32_t need)
 {
-    uint32_t lba, within;
-    uint32_t n = 0;
-    uint32_t last, nc;
-    uint8_t first;
+    uint32_t per_cluster = fat_spc * DIR_PER_SECTOR;
+    uint32_t last;
+    uint32_t nc;
     int r;
+
+    if (d->is_root)
+        return fat_fail(TOS_ENOSPC, "the root directory is full");
+
+    r = fat_chain_last(d->cluster, &last);
+    if (r < 0)
+        return r;
+
+    while (need > 0)
+    {
+        r = fat_alloc_cluster(&nc);
+        if (r > 0)
+            return fat_fail(TOS_ENOSPC, "no room left to extend the directory");
+        if (r < 0)
+            return r;
+
+        r = fat_zero_cluster(nc);
+        if (r < 0)
+            return r;
+
+        /* Linked only once it holds zeros. The other order would splice a
+        *  cluster of stale bytes into a directory, and stale bytes in a
+        *  directory are entries.
+        *
+        *  "Holds zeros" has to mean the medium holds them. The barrier also
+        *  carries the mark-as-used from fat_alloc_cluster() over ahead of
+        *  the link, which is the same rule one step earlier: a link that
+        *  lands without the mark leaves a cluster inside a chain that reads
+        *  as free, and the next allocation hands it to somebody else.
+        *
+        *  Failing here leaves nc taken and unreferenced - a leak, reclaimed
+        *  by fsck - and the directory as long as it was. */
+        r = fat_sync("the device would not confirm the new directory cluster"
+                     " before it is linked");
+        if (r < 0)
+            return r;
+        r = fat_set_entry(last, nc);
+        if (r < 0)
+            return r;
+
+        last = nc;
+        need = (need > per_cluster) ? need - per_cluster : 0;
+    }
+    return 0;
+}
+
+/* Finds count consecutive free entries in d, growing it when it must. Returns
+*  0 with *start set, or negative. */
+static int fat_dir_find_run(const fat_dir *d, uint32_t count, uint32_t *start)
+{
+    fat_dcur c;
+    uint32_t n = 0;
+    uint32_t run = 0;
+    uint32_t first = 0;
+    uint32_t lba;
+    uint32_t within;
+    uint8_t lead;
+    int tail = 0;
+    int is_free;
+    int r;
+
+    fat_dcur_init(&c, d);
 
     for (;;)
     {
-        r = fat_dir_locate(d, n, &lba, &within);
+        r = fat_dcur_locate(&c, n, &lba, &within);
         if (r < 0)
-            return -1;
+            return r;
         if (r > 0)
             break;                  /* ran out of directory */
 
-        if (fat_get_data_sector(lba) < 0)
-            return -1;
-
-        first = dat_buf[within * DIR_ENTRY_SIZE];
-        if (first == DIRENT_FREE || first == DIRENT_DELETED)
+        is_free = tail;
+        if (!tail)
         {
-            slot->lba = lba;
-            slot->within = within;
-            return 0;
+            r = fat_get_data_sector(lba);
+            if (r < 0)
+                return r;
+            lead = dat_buf[within * DIR_ENTRY_SIZE];
+            if (lead == DIRENT_FREE)
+                tail = 1;
+            is_free = (lead == DIRENT_FREE || lead == DIRENT_DELETED);
+        }
+
+        if (is_free)
+        {
+            if (run == 0)
+                first = n;
+            if (++run == count)
+            {
+                *start = first;
+                return 0;
+            }
+        }
+        else
+        {
+            run = 0;
         }
         n++;
     }
 
-    if (d->is_root)
-    {
-        fat_err = "the root directory is full";
-        return -1;
-    }
+    if (run == 0)
+        first = n;
+    if (first + count > FAT_DIR_MAX_ENTRIES)
+        return fat_fail(TOS_ENOSPC, "the directory is full");
 
-    r = fat_chain_last(d->cluster, &last);
+    r = fat_dir_grow(d, count - run);
     if (r < 0)
-        return -1;
+        return r;
 
-    r = fat_alloc_cluster(&nc);
-    if (r != 0)
-    {
-        if (r > 0)
-            fat_err = "no room left to extend the directory";
-        return -1;
-    }
-    if (fat_zero_cluster(nc) < 0)
-        return -1;
-    /* Linked only once it holds zeros. The other order would splice a
-    *  cluster of stale bytes into a directory, and stale bytes in a
-    *  directory are entries.
-    *
-    *  "Holds zeros" has to mean the medium holds them. The barrier also
-    *  carries the mark-as-used from fat_alloc_cluster() over ahead of the
-    *  link, which is the same rule one step earlier: a link that lands
-    *  without the mark leaves a cluster inside a chain that reads as free,
-    *  and the next allocation hands it to somebody else. Both writes are
-    *  before this point and one barrier orders them both.
-    *
-    *  Failing here leaves nc taken and unreferenced - a leak, reclaimed by
-    *  fsck - and the directory exactly one cluster shorter than it wanted to
-    *  be, which is the state it was in when this function was entered. */
-    if (fat_sync("the device would not confirm the new directory cluster"
-                 " before it is linked") < 0)
-        return -1;
-    if (fat_set_entry(last, nc) < 0)
-        return -1;
-
-    slot->lba = fat_cluster_lba(nc);
-    slot->within = 0;
+    *start = first;
     return 0;
+}
+
+/* Builds long name entry number ord (1 for the first thirteen characters)
+*  of the name in fat_want into p. last marks the entry that holds the end of
+*  the name, which is the one written FIRST, in front of the others. After
+*  the name comes one 0x0000 if there is room, and 0xFFFF in every
+*  character after that - the specification's padding, which fsck checks. */
+static void fat_lfn_build(uint8_t *p, uint32_t ord, int last, uint8_t sum)
+{
+    uint32_t at = (ord - 1) * LFN_CHARS;
+    uint32_t k;
+    uint32_t ch;
+
+    memset(p, 0, DIR_ENTRY_SIZE);
+    p[LDIR_Ord] = (uint8_t)(ord | (last ? LFN_LAST : 0));
+    p[LDIR_Attr] = ATTR_LONG_NAME;
+    p[LDIR_Type] = 0;
+    p[LDIR_Chksum] = sum;
+
+    for (k = 0; k < LFN_CHARS; k++)
+    {
+        if (at + k < fat_want_len)
+            ch = fat_want[at + k];
+        else if (at + k == fat_want_len)
+            ch = 0x0000;
+        else
+            ch = 0xFFFF;
+        wr16(p, fat_lfn_off[k], ch);
+    }
+}
+
+/* Writes a name into entries start .. start + count - 1 of d: the long
+*  entries of fat_want first, when count says there are any, and the 8.3
+*  entry e last, at start + count - 1. Where that lands is handed back in
+*  *lba and *within, which is the new name's place and key.
+*
+*  Rule 5. The entries are written a sector at a time, in order, so the 8.3
+*  entry is in the last write; when long entries went out in an earlier
+*  sector, a barrier comes before it. A torn write then leaves long entries
+*  with no 8.3 entry behind them, which every reader drops. */
+static int fat_dir_put_name(const fat_dir *d, uint32_t start, uint32_t count,
+                            const uint8_t *e, uint32_t *lba_out,
+                            uint32_t *within_out)
+{
+    fat_dcur c;
+    uint32_t i;
+    uint32_t lba;
+    uint32_t within;
+    uint32_t cur = 0;
+    int have = 0;
+    int wrote = 0;
+    uint8_t sum;
+    uint8_t *p;
+    int r;
+
+    sum = fat_lfn_sum(e);
+    fat_dcur_init(&c, d);
+
+    for (i = 0; i < count; i++)
+    {
+        r = fat_dcur_locate(&c, start + i, &lba, &within);
+        if (r > 0)
+            return fat_fail(TOS_EIO, "directory ended inside a run of free entries");
+        if (r < 0)
+            return r;
+
+        if (!have || lba != cur)
+        {
+            if (have)
+            {
+                r = fat_put_data_sector();
+                if (r < 0)
+                    return r;
+                wrote = 1;
+            }
+            r = fat_get_data_sector(lba);
+            if (r < 0)
+                return r;
+            cur = lba;
+            have = 1;
+        }
+
+        p = dat_buf + within * DIR_ENTRY_SIZE;
+
+        if (i + 1 < count)
+        {
+            fat_lfn_build(p, count - 1 - i, i == 0, sum);
+            continue;
+        }
+
+        if (wrote)
+        {
+            r = fat_sync("the device would not confirm the long name before"
+                         " the entry it belongs to");
+            if (r < 0)
+                return r;
+        }
+        memcpy(p, e, DIR_ENTRY_SIZE);
+        *lba_out = lba;
+        *within_out = within;
+    }
+
+    return fat_put_data_sector();
+}
+
+/* Marks entries from .. to - 1 of d deleted, a sector at a time. Only the
+*  first byte changes, which is what FAT has always done and what makes an
+*  undelete possible at all. Entries in the sector skip_lba are left alone:
+*  the caller has already dealt with that one. */
+static int fat_dir_mark_free(const fat_dir *d, uint32_t from, uint32_t to,
+                             uint32_t skip_lba)
+{
+    fat_dcur c;
+    uint32_t n;
+    uint32_t lba;
+    uint32_t within;
+    uint32_t cur = 0;
+    int have = 0;
+    int r;
+
+    fat_dcur_init(&c, d);
+
+    for (n = from; n < to; n++)
+    {
+        r = fat_dcur_locate(&c, n, &lba, &within);
+        if (r > 0)
+            return fat_fail(TOS_EIO, "directory ended inside a name");
+        if (r < 0)
+            return r;
+        if (lba == skip_lba)
+            continue;
+
+        if (!have || lba != cur)
+        {
+            if (have)
+            {
+                r = fat_put_data_sector();
+                if (r < 0)
+                    return r;
+            }
+            r = fat_get_data_sector(lba);
+            if (r < 0)
+                return r;
+            cur = lba;
+            have = 1;
+        }
+        dat_buf[within * DIR_ENTRY_SIZE] = DIRENT_DELETED;
+    }
+
+    return have ? fat_put_data_sector() : 0;
+}
+
+/* Removes a name: the 8.3 entry at slot and its long entries from first on.
+*
+*  Rule 5 backwards: the sector holding the 8.3 entry is written first - with
+*  any long entries that share it - and the rest of the long entries after
+*  it. A torn removal leaves long entries in front of a deleted 8.3 entry,
+*  whose checksum no longer matches anything, so they are orphans every
+*  reader drops; never a long name pointing at a live entry it no longer
+*  names. */
+static int fat_dir_drop_name(const fat_dir *d, uint32_t first, uint32_t slot)
+{
+    fat_dcur c;
+    uint32_t n;
+    uint32_t lba0;
+    uint32_t lba;
+    uint32_t within;
+    int r;
+
+    fat_dcur_init(&c, d);
+
+    r = fat_dcur_locate(&c, slot, &lba0, &within);
+    if (r > 0)
+        return fat_fail(TOS_EIO, "directory ended inside a name");
+    if (r < 0)
+        return r;
+
+    r = fat_get_data_sector(lba0);
+    if (r < 0)
+        return r;
+
+    /* fat_dcur_locate() only ever touches the FAT cache, so dat_buf still
+    *  holds lba0 through the loop. */
+    for (n = first; n <= slot; n++)
+    {
+        r = fat_dcur_locate(&c, n, &lba, &within);
+        if (r != 0)
+            return (r > 0) ? fat_fail(TOS_EIO, "directory ended inside a name")
+                           : r;
+        if (lba == lba0)
+            dat_buf[within * DIR_ENTRY_SIZE] = DIRENT_DELETED;
+    }
+
+    r = fat_put_data_sector();
+    if (r < 0)
+        return r;
+
+    if (first == slot)
+        return 0;
+    return fat_dir_mark_free(d, first, slot, lba0);
+}
+
+/* Picks the numeric tail for the basis in b, so that the result is unlike
+*  every 8.3 name in d but the one at entry skip. need says a tail is
+*  required at all; without one the basis is used as it is, unless an entry
+*  already has it.
+*
+*  ~1 to ~999999, the lowest free one, the way Windows numbers them. Each
+*  pass over the directory looks at 64 numbers at once, keeping a bit for
+*  every BASIS~n it finds - one pass for nearly every name ever created,
+*  rather than one pass per number tried. */
+static int fat_pick_tail(const fat_dir *d, uint8_t *b, int need, uint32_t skip)
+{
+    fat_scan s;
+    fat_found f;
+    uint8_t cand[11];
+    uint8_t used[8];
+    uint32_t base = 1;
+    uint32_t n;
+    uint32_t k;
+    int exact;
+    int r;
+
+    for (;;)
+    {
+        memset(used, 0, sizeof(used));
+        exact = 0;
+
+        fat_scan_init(&s, d, 0);
+        while ((r = fat_scan_next(&s, &f)) == 0)
+        {
+            if (f.slot == skip)
+                continue;
+            if (!need && fat_bytes_eq(f.e, b, 11))
+                exact = 1;
+
+            n = fat_tail_of(f.e, b);
+            if (n >= base && n < base + 64)
+            {
+                fat_tail_make(b, n, cand);
+                if (fat_bytes_eq(cand, f.e, 11))
+                    used[(n - base) / 8] |= (uint8_t)(1 << ((n - base) % 8));
+            }
+        }
+        if (r < 0)
+            return r;
+
+        if (!need && !exact)
+            return 0;
+        need = 1;
+
+        for (k = 0; k < 64; k++)
+        {
+            if (!(used[k / 8] & (1 << (k % 8))))
+            {
+                fat_tail_make(b, base + k, cand);
+                memcpy(b, cand, 11);
+                return 0;
+            }
+        }
+
+        base += 64;
+        if (base > 999999UL)
+            return fat_fail(TOS_ENOSPC, "no free BASIS~N name is left");
+    }
+}
+
+/* Gives the 8.3 entry e the 8.3 name for fat_want, with its DIR_NTRes, and
+*  says in *lfn whether long entries have to go with it. skip is the entry
+*  number to leave out of the uniqueness test - the entry being renamed,
+*  which may keep its own 8.3 name - or FAT_NO_SLOT.
+*
+*  A name that is 8.3 as it stands needs no test: if any entry had that 8.3
+*  name, the lookup that found the name free would have found that entry. */
+static int fat_short_name(const fat_dir *d, uint8_t *e, int *lfn,
+                          uint32_t skip)
+{
+    uint8_t ntres;
+    int need;
+
+    if (fat_want_is_83(e, &ntres))
+    {
+        e[DIR_NTRes] = ntres;
+        *lfn = 0;
+        return 0;
+    }
+
+    e[DIR_NTRes] = 0;
+    *lfn = 1;
+    need = fat_basis(e);
+    return fat_pick_tail(d, e, need, skip);
+}
+
+/* How many entries the name in fat_want takes, given whether it needs long
+*  ones. */
+static uint32_t fat_name_entries(int lfn)
+{
+    return lfn ? (fat_want_len + LFN_CHARS - 1) / LFN_CHARS + 1 : 1;
+}
+
+/* Everything a new name needs before anything is written: its 8.3 form in
+*  e, the number of entries, and a run in d to put them in. Done first, so
+*  that a name that cannot be stored - a full root directory, a full volume
+*  - fails before a cluster has been taken for it. */
+static int fat_name_prepare(const fat_dir *d, uint8_t *e, uint32_t skip,
+                            uint32_t *start, uint32_t *count)
+{
+    int lfn;
+    int r;
+
+    r = fat_short_name(d, e, &lfn, skip);
+    if (r < 0)
+        return r;
+
+    *count = fat_name_entries(lfn);
+    return fat_dir_find_run(d, *count, start);
+}
+
+/* A fresh 8.3 entry with attribute attr, no cluster, size 0 and all three
+*  time stamps set to now. The name is filled in by fat_name_prepare(). */
+static void fat_entry_new(uint8_t *e, uint8_t attr)
+{
+    uint32_t date = 0;
+    uint32_t time = 0;
+    uint32_t tenth = 0;
+
+    memset(e, 0, DIR_ENTRY_SIZE);
+    memset(e, ' ', 11);
+    e[DIR_Attr] = attr;
+
+    if (fat_now(&date, &time, &tenth))
+    {
+        e[DIR_CrtTimeTenth] = (uint8_t)tenth;
+        wr16(e, DIR_CrtTime, time);
+        wr16(e, DIR_CrtDate, date);
+        wr16(e, DIR_LstAccDate, date);
+        wr16(e, DIR_WrtTime, time);
+        wr16(e, DIR_WrtDate, date);
+    }
 }
 
 /* --- Files -----------------------------------------------------------------
 *
-*  Everything a write needs to know about a file: where its directory entry
-*  is, what the entry currently says, and a cursor into its chain so that
-*  writing sequentially does not re-walk the chain from the front for every
-*  cluster. */
-typedef struct
-{
-    fat_slot slot;
-    uint32_t first;         /* first cluster, 0 when the file has none      */
-    uint32_t size;
-    uint8_t  attr;
-    uint32_t cur_index;     /* cursor: chain index ...                      */
-    uint32_t cur_cluster;   /* ... and the cluster that sits there          */
-} fat_file;
+*  Everything a write needs to know about a file is its node: where its
+*  directory entry is, what the entry currently says, and a cursor into its
+*  chain so that writing sequentially does not re-walk the chain from the
+*  front for every cluster. */
 
-/* Opens an existing file for writing. Refuses a directory, refuses a read
-*  only file, and refuses an entry whose size and chain contradict each
-*  other rather than trying to make sense of it. */
-static int fat_open(const char *path, fat_file *f)
-{
-    fat_dir dir;
-    char last[FAT_NAME_MAX];
-    uint8_t e[DIR_ENTRY_SIZE];
-    int r;
-
-    if (fat_resolve_parent(path, &dir, last) < 0)
-        return -1;
-
-    r = fat_dir_find(&dir, last, e, &f->slot);
-    if (r != 0)
-    {
-        if (r > 0)
-            fat_err = "no such file or directory";
-        return -1;
-    }
-
-    if (e[DIR_Attr] & ATTR_DIRECTORY)
-    {
-        fat_err = "is a directory";
-        return -1;
-    }
-    if (e[DIR_Attr] & ATTR_READ_ONLY)
-    {
-        fat_err = "file is read only";
-        return -1;
-    }
-
-    f->first = fat_first_cluster(e);
-    f->size = rd32(e, DIR_FileSize);
-    f->attr = e[DIR_Attr];
-    f->cur_index = 0;
-    f->cur_cluster = f->first;
-
-    if (f->size != 0 && f->first == 0)
-    {
-        fat_err = "file has a size but no cluster";
-        return -1;
-    }
-    if (f->first != 0 && !fat_cluster_valid(f->first))
-    {
-        fat_err = "file starts at a cluster that does not exist";
-        return -1;
-    }
-
-    return 0;
-}
-
-/* Writes the file's size and first cluster back into its directory entry.
+/* Writes the node's size, first cluster, attributes and the time back into
+*  its directory entry.
 *
 *  THIS IS THE COMMIT POINT. It is one sector write, and until it lands
 *  nothing a caller can see has changed: the chain may have grown, clusters
@@ -3571,59 +5255,49 @@ static int fat_open(const char *path, fat_file *f)
 *  device and not about a particular sector. That is the whole reason this
 *  costs one round trip per file operation rather than one per sector.
 *
-*  It sits inside this function rather than at its two callers so that a third
-*  caller cannot be added without it. Growing is the only direction that needs
-*  it; the shrinking paths commit first and then have their own barrier on the
-*  other side, before anything is released. Those therefore pay one round trip
-*  with nothing outstanding to order, which is the price of the barrier being
-*  a property of the commit point rather than a flag a caller passes - and a
-*  flag is exactly the kind of thing a later caller forgets to set.
-*
-*  Failing means not committing, which leaves the file exactly as it was plus
-*  whatever clusters the attempt took - unreferenced, reclaimable, and the
-*  failure mode this file leans towards everywhere else. */
-static int fat_commit(fat_file *f)
+*  Failing means not committing, which leaves the file on the disk exactly as
+*  it was plus whatever clusters the attempt took - unreferenced,
+*  reclaimable. The node may then be AHEAD of the disk: it already says the
+*  new size. That is the safe direction - the chain holds the bytes the node
+*  describes - and the next commit that works writes it out. */
+static int fat_commit(fat_node *f)
 {
     uint8_t *e;
     uint32_t date = 0;
     uint32_t time = 0;
+    uint32_t tenth = 0;
+    int r;
 
-    if (fat_sync("the device would not confirm the data and the chain"
-                 " before the directory entry") < 0)
-        return -1;
+    if (f->lba == 0)
+        return fat_fail(TOS_EISDIR, "the root directory has no entry");
 
-    if (fat_get_data_sector(f->slot.lba) < 0)
-        return -1;
+    r = fat_sync("the device would not confirm the data and the chain"
+                 " before the directory entry");
+    if (r < 0)
+        return r;
 
-    e = dat_buf + f->slot.within * DIR_ENTRY_SIZE;
+    r = fat_get_data_sector(f->lba);
+    if (r < 0)
+        return r;
 
-    wr16(e, DIR_FstClusLO, f->first & 0xFFFF);
+    e = dat_buf + f->within * DIR_ENTRY_SIZE;
+
+    fat_set_first_cluster(e, f->first);
     wr32(e, DIR_FileSize, f->size);
-
-    /* The other half of the cluster number, and it is written on every
-    *  format rather than only on FAT32 - with a different value and for a
-    *  different reason.
-    *
-    *  On FAT32 it is the top twelve bits of the first cluster, and a driver
-    *  that left it alone would produce a file whose chain starts somewhere in
-    *  the first 65536 clusters whatever the file actually uses.
-    *
-    *  On FAT12/16 it is reserved and must be zero. Nothing here reads it -
-    *  fat_first_cluster() ignores it below FAT32 precisely because it cannot
-    *  be trusted there - but a non zero value would make a FAT32 aware tool
-    *  follow a cluster number this volume does not have, so it is written as
-    *  zero rather than merely not written. */
-    wr16(e, DIR_FstClusHI, (fat_bits == 32) ? ((f->first >> 16) & 0xFFFF) : 0);
 
     /* The archive bit means "changed since the last backup", and this is
     *  precisely that change. */
-    e[DIR_Attr] = (uint8_t)(f->attr | ATTR_ARCHIVE);
+    f->attr = (uint8_t)(f->attr | ATTR_ARCHIVE);
+    e[DIR_Attr] = f->attr;
 
-    if (fat_now(&date, &time))
+    if (fat_now(&date, &time, &tenth))
     {
         wr16(e, DIR_WrtTime, time);
         wr16(e, DIR_WrtDate, date);
         wr16(e, DIR_LstAccDate, date);
+        f->wrt_time = (uint16_t)time;
+        f->wrt_date = (uint16_t)date;
+        f->acc_date = (uint16_t)date;
     }
 
     return fat_put_data_sector();
@@ -3633,10 +5307,10 @@ static int fat_commit(fat_file *f)
 *  Returns 0 with *out set, 1 when the chain does not reach that far and
 *  either allocation was not asked for or the volume is full, or negative.
 *
-*  The cursor turns sequential writing into one FAT lookup per cluster
-*  instead of one per cluster squared; it is only ever a cache of a walk
-*  this function could redo from f->first, and any doubt resets it. */
-static int fat_file_cluster(fat_file *f, uint32_t idx, int allocate,
+*  The cursor turns sequential I/O into one FAT lookup per cluster instead
+*  of one per cluster squared; it is only ever a cache of a walk this
+*  function could redo from f->first, and any doubt resets it. */
+static int fat_file_cluster(fat_node *f, uint32_t idx, int allocate,
                             uint32_t *out)
 {
     uint32_t c, nc, next;
@@ -3650,8 +5324,9 @@ static int fat_file_cluster(fat_file *f, uint32_t idx, int allocate,
         r = fat_alloc_cluster(&nc);
         if (r != 0)
             return r;
-        if (fat_zero_cluster(nc) < 0)
-            return -1;
+        r = fat_zero_cluster(nc);
+        if (r < 0)
+            return r;
 
         /* No link to write: the file had no chain, so the new cluster IS
         *  the chain. It becomes reachable only when fat_commit() puts it in
@@ -3672,14 +5347,11 @@ static int fat_file_cluster(fat_file *f, uint32_t idx, int allocate,
     while (f->cur_index < idx)
     {
         if (f->cur_index > fat_clusters)
-        {
-            fat_err = "cyclic cluster chain";
-            return -1;
-        }
+            return fat_fail(TOS_EIO, "cyclic cluster chain");
 
         r = fat_next_cluster(c, &next);
         if (r < 0)
-            return -1;
+            return r;
 
         if (r > 0)
         {
@@ -3689,8 +5361,9 @@ static int fat_file_cluster(fat_file *f, uint32_t idx, int allocate,
             r = fat_alloc_cluster(&nc);
             if (r != 0)
                 return r;
-            if (fat_zero_cluster(nc) < 0)
-                return -1;
+            r = fat_zero_cluster(nc);
+            if (r < 0)
+                return r;
             /* Linked last, and only once the cluster holds zeros: until
             *  this store the chain still ends at c, so a crash leaks nc
             *  rather than extending the file with whatever nc used to
@@ -3706,11 +5379,13 @@ static int fat_file_cluster(fat_file *f, uint32_t idx, int allocate,
             *
             *  Failing leaves nc taken and referenced by nobody: a leak, and
             *  the file at the length it already had. */
-            if (fat_sync("the device would not confirm the zeroed cluster"
-                         " before it is linked into the chain") < 0)
-                return -1;
-            if (fat_set_entry(c, nc) < 0)
-                return -1;
+            r = fat_sync("the device would not confirm the zeroed cluster"
+                         " before it is linked into the chain");
+            if (r < 0)
+                return r;
+            r = fat_set_entry(c, nc);
+            if (r < 0)
+                return r;
             next = nc;
         }
 
@@ -3727,19 +5402,22 @@ static int fat_file_cluster(fat_file *f, uint32_t idx, int allocate,
 *  goes. src == 0 writes zeros, which is how a gap is filled.
 *
 *  Returns the number of bytes that actually landed. A short result means
-*  the volume filled up or a sector write failed; either way the bytes
-*  reported are on the disk and the ones after them are not, which is what
-*  lets the caller commit a size that describes exactly the truth.
+*  the volume filled up or a sector write failed, and *err says which; either
+*  way the bytes reported are on the disk and the ones after them are not,
+*  which is what lets the caller commit a size that describes exactly the
+*  truth.
 *
 *  Deliberately does NOT touch the directory entry. Every caller commits,
 *  once, when it knows the final size. */
-static uint32_t fat_put(fat_file *f, uint32_t pos, uint32_t len,
-                        const uint8_t *src)
+static uint32_t fat_put(fat_node *f, uint32_t pos, uint32_t len,
+                        const uint8_t *src, int *err)
 {
     uint32_t cluster_bytes = fat_spc * (uint32_t)BLK_SECTOR_SIZE;
     uint32_t done = 0;
     uint32_t idx, off, lba, in, chunk, cluster;
     int r;
+
+    *err = 0;
 
     while (done < len)
     {
@@ -3748,13 +5426,18 @@ static uint32_t fat_put(fat_file *f, uint32_t pos, uint32_t len,
 
         if (idx >= fat_clusters)
         {
-            fat_err = "file would be longer than the volume";
+            *err = fat_fail(TOS_EFBIG, "file would be longer than the volume");
             break;
         }
 
         r = fat_file_cluster(f, idx, 1, &cluster);
         if (r != 0)
-            break;                  /* full or broken; fat_err is set */
+        {
+            *err = (r > 0) ? fat_fail(TOS_ENOSPC,
+                                      "no free clusters left on the volume")
+                           : r;
+            break;
+        }
 
         lba = fat_cluster_lba(cluster) + off / BLK_SECTOR_SIZE;
         in = off % BLK_SECTOR_SIZE;
@@ -3769,9 +5452,14 @@ static uint32_t fat_put(fat_file *f, uint32_t pos, uint32_t len,
             *  the memcpy/memset below covers all 512 bytes. */
             fat_claim_data(lba);
         }
-        else if (fat_get_data_sector(lba) < 0)
+        else
         {
-            break;
+            r = fat_get_data_sector(lba);
+            if (r < 0)
+            {
+                *err = r;
+                break;
+            }
         }
 
         if (src != 0)
@@ -3779,8 +5467,12 @@ static uint32_t fat_put(fat_file *f, uint32_t pos, uint32_t len,
         else
             memset(dat_buf + in, 0, chunk);
 
-        if (fat_put_data_sector() < 0)
+        r = fat_put_data_sector();
+        if (r < 0)
+        {
+            *err = r;
             break;
+        }
 
         done += chunk;
     }
@@ -3788,115 +5480,7 @@ static uint32_t fat_put(fat_file *f, uint32_t pos, uint32_t len,
     return done;
 }
 
-/* --- The public write half -------------------------------------------------
-*
-*  Same shape as the read half: a shell that locks, a body that does the work
-*  and returns from wherever it likes. On this side the lock is doing more
-*  than keeping the sector caches straight - it is what makes an operation
-*  atomic against the rest of the machine. Two tasks interleaving
-*  fat_alloc_cluster() would each scan the FAT, each find the same free entry
-*  and each take it, which is a cross link built without a crash and without a
-*  single bug in the ordering the file spends four rules on. */
-
-static int fat_create_unlocked(const char *path)
-{
-    fat_dir dir;
-    fat_slot slot;
-    char last[FAT_NAME_MAX];
-    uint8_t name83[11];
-    uint8_t e[DIR_ENTRY_SIZE];
-    uint32_t date = 0;
-    uint32_t time = 0;
-    int r;
-
-    if (fat_write_ready() < 0)
-        return -1;
-
-    if (fat_resolve_parent(path, &dir, last) < 0)
-        return -1;
-
-    /* The name is converted BEFORE anything is looked up or written, so a
-    *  name that cannot be stored costs no disk access at all and cannot
-    *  half create anything. */
-    if (fat_make_83(last, name83) < 0)
-        return -1;
-
-    r = fat_dir_find(&dir, last, e, 0);
-    if (r < 0)
-        return -1;
-    if (r == 0)
-    {
-        fat_err = "file already exists";
-        return -1;
-    }
-
-    if (fat_dir_free_slot(&dir, &slot) < 0)
-        return -1;
-
-    /* Built whole in memory and stored with a single sector write: there is
-    *  no moment at which half an entry is on the disk. */
-    memset(e, 0, DIR_ENTRY_SIZE);
-    memcpy(e, name83, 11);
-    e[DIR_Attr] = ATTR_ARCHIVE;
-
-    /* First cluster 0 and size 0. An empty file owns no clusters - that is
-    *  what every FAT driver writes, and what fat_read() here already
-    *  understands. Allocating one up front would make an empty file cost a
-    *  cluster and would need a second write to undo. */
-    if (fat_now(&date, &time))
-    {
-        wr16(e, DIR_CrtTime, time);
-        wr16(e, DIR_CrtDate, date);
-        wr16(e, DIR_LstAccDate, date);
-        wr16(e, DIR_WrtTime, time);
-        wr16(e, DIR_WrtDate, date);
-    }
-
-    if (fat_get_data_sector(slot.lba) < 0)
-        return -1;
-    memcpy(dat_buf + slot.within * DIR_ENTRY_SIZE, e, DIR_ENTRY_SIZE);
-
-    /* No barrier after this one, and that is deliberate: the entry write is
-    *  the last thing the operation does, so there is no later write whose
-    *  ordering against it could matter. If the directory had to be extended
-    *  to hold it, the link that made the new cluster reachable was already
-    *  ordered behind the zeros in fat_dir_free_slot(); the entry landing
-    *  without that link leaves nothing anybody can reach, and the link
-    *  landing without the entry leaves an empty slot. Neither is a state that
-    *  needs repairing.
-    *
-    *  What is therefore NOT promised is durability: fat_create() returning 0
-    *  means the entry was issued, not that the flash has it. That is the same
-    *  promise every write call here makes, and making it stronger would cost
-    *  a round trip on every operation to buy something no ordering rule asks
-    *  for. */
-    return fat_put_data_sector();
-}
-
-int fat_create(const char *path)
-{
-    int r;
-
-    if (fat_lock_acquire() < 0)
-        return -1;
-
-    r = fat_create_unlocked(path);
-
-    /* Still inside the lock, and in the SHELL rather than in the body.
-    *  There are four of these and between them thirty-odd ways out of a
-    *  body, several of which change the free count on their way to
-    *  reporting a failure; putting the write-back at the one point every
-    *  one of them passes through is the same argument that made the shells
-    *  the only thing that ever unlocks. It does nothing at all unless
-    *  something moved, and it cannot change what this call returns - see
-    *  fat_fsinfo_store(). */
-    fat_fsinfo_store();
-
-    fat_lock_release();
-    return r;
-}
-
-/* Writes len bytes at offset.
+/* Writes len bytes at offset into the file behind n.
 *
 *  Order of operations, which is the whole of the crash safety here:
 *
@@ -3913,23 +5497,24 @@ int fat_create(const char *path)
 *  unreferenced clusters that fsck reclaims. A power cut during step 3
 *  leaves either the old entry or the new one - it is a single sector.
 *
-*  A short return is not an error to hide: it is the contract, and the
+*  Returns the bytes written and committed; *err says why a count is short
+*  (0 when it is not). A short count is not an error to hide: the
 *  filesystem is consistent at every one of its values because the size
-*  committed in step 3 is computed from what step 1 and 2 reported. */
-static int fat_write_unlocked(const char *path, uint32_t offset, uint32_t len,
-                              const void *buf)
+*  committed in step 3 is computed from what steps 1 and 2 reported.
+*  Negative only when nothing could be committed. */
+static int fat_node_write_unlocked(fat_node *n, uint32_t offset, uint32_t len,
+                                   const void *buf, int *err)
 {
-    fat_file f;
     uint32_t gap, got, wrote;
     uint32_t was;
+    int r;
 
-    if (fat_write_ready() < 0)
-        return -1;
+    *err = 0;
+
+    if (n->attr & ATTR_DIRECTORY)
+        return fat_fail(TOS_EISDIR, "is a directory");
     if (buf == 0)
-    {
-        fat_err = "invalid argument";
-        return -1;
-    }
+        return fat_fail(TOS_EINVAL, "invalid argument");
 
     /* The return type is int, so a single call can never report more than
     *  this many bytes even if the caller asks for more. */
@@ -3939,72 +5524,56 @@ static int fat_write_unlocked(const char *path, uint32_t offset, uint32_t len,
     /* A FAT size is a 32 bit byte count. Refusing the overflow here means
     *  nothing below has to wonder whether pos + done wrapped. */
     if (offset > 0xFFFFFFFFUL - len)
-    {
-        fat_err = "write runs past the largest size FAT can record";
-        return -1;
-    }
-
-    if (fat_open(path, &f) < 0)
-        return -1;
+        return fat_fail(TOS_EFBIG,
+                        "write runs past the largest size FAT can record");
 
     if (len == 0)
         return 0;
 
-    was = f.size;
+    was = n->size;
 
-    if (offset > f.size)
+    if (offset > n->size)
     {
-        gap = offset - f.size;
-        got = fat_put(&f, f.size, gap, 0);
+        gap = offset - n->size;
+        got = fat_put(n, n->size, gap, 0, err);
         if (got < gap)
         {
             /* Out of room inside the gap. The file grew by the zeros that
             *  landed and by nothing else, which is a state a caller can
             *  make sense of; none of its data was written, so zero. */
-            f.size += got;
-            if (f.size != was && fat_commit(&f) < 0)
-                return -1;
+            n->size += got;
+            if (n->size != was)
+            {
+                r = fat_commit(n);
+                if (r < 0)
+                    return r;
+            }
             return 0;
         }
-        f.size = offset;
+        n->size = offset;
     }
 
-    wrote = fat_put(&f, offset, len, (const uint8_t *)buf);
+    wrote = fat_put(n, offset, len, (const uint8_t *)buf, err);
 
-    if (offset + wrote > f.size)
-        f.size = offset + wrote;
+    if (offset + wrote > n->size)
+        n->size = offset + wrote;
 
     /* Nothing landed and the file did not grow, so there is nothing to
     *  commit. Writing the entry anyway would age a file that did not
     *  change, and would attach any cluster the failed attempt had already
     *  taken to a file that holds none of its bytes; leaving the entry alone
     *  turns that cluster into a plain unreferenced one instead. */
-    if (wrote == 0 && f.size == was)
+    if (wrote == 0 && n->size == was)
         return 0;
 
-    if (fat_commit(&f) < 0)
-        return -1;
+    r = fat_commit(n);
+    if (r < 0)
+        return r;
 
     return (int)wrote;
 }
 
-int fat_write(const char *path, uint32_t offset, uint32_t len,
-              const void *buf)
-{
-    int r;
-
-    if (fat_lock_acquire() < 0)
-        return -1;
-
-    r = fat_write_unlocked(path, offset, len, buf);
-
-    fat_fsinfo_store();
-
-    fat_lock_release();
-    return r;
-}
-
-/* Sets the file's length.
+/* Sets the length of the file behind n.
 *
 *  The two directions commit in opposite orders, for the same reason:
 *
@@ -4019,34 +5588,33 @@ int fat_write(const char *path, uint32_t offset, uint32_t len,
 *
 *  In both directions the state a crash can leave is the file at its old
 *  extent or at its new smaller one, never something in between. */
-static int fat_truncate_unlocked(const char *path, uint32_t size)
+static int fat_node_truncate_unlocked(fat_node *n, uint32_t size)
 {
-    fat_file f;
     uint32_t cluster_bytes;
     uint32_t keep;
     uint32_t old_first;
     uint32_t last, tail;
     uint32_t got;
+    int err;
     int r;
 
-    if (fat_write_ready() < 0)
-        return -1;
-    if (fat_open(path, &f) < 0)
-        return -1;
+    if (n->attr & ATTR_DIRECTORY)
+        return fat_fail(TOS_EISDIR, "is a directory");
 
-    if (size == f.size)
+    if (size == n->size)
         return 0;
 
-    if (size > f.size)
+    if (size > n->size)
     {
-        got = fat_put(&f, f.size, size - f.size, 0);
+        got = fat_put(n, n->size, size - n->size, 0, &err);
         if (got == 0)
-            return -1;              /* nothing landed; fat_err says why */
-        f.size += got;
-        if (fat_commit(&f) < 0)
-            return -1;
-        if (f.size != size)
-            return -1;              /* short: fat_err says why */
+            return (err < 0) ? err : fat_fail(TOS_EIO, "nothing was written");
+        n->size += got;
+        r = fat_commit(n);
+        if (r < 0)
+            return r;
+        if (n->size != size)
+            return (err < 0) ? err : fat_fail(TOS_ENOSPC, "the volume is full");
         return 0;
     }
 
@@ -4059,13 +5627,18 @@ static int fat_truncate_unlocked(const char *path, uint32_t size)
     if (size % cluster_bytes != 0)
         keep++;
 
-    old_first = f.first;
+    old_first = n->first;
     if (keep == 0)
-        f.first = 0;
-    f.size = size;
+        n->first = 0;
+    n->size = size;
 
-    if (fat_commit(&f) < 0)
-        return -1;
+    /* The cursor may point past the new end; it is only a cache. */
+    n->cur_index = 0;
+    n->cur_cluster = 0;
+
+    r = fat_commit(n);
+    if (r < 0)
+        return r;
 
     if (old_first == 0)
         return 0;                   /* nothing was allocated to begin with */
@@ -4080,9 +5653,10 @@ static int fat_truncate_unlocked(const char *path, uint32_t size)
     *  Failing means releasing nothing at all: the file is short, its chain is
     *  as long as it ever was, and every cluster past the new end is
     *  unreferenced. That is a leak and it is the intended one. */
-    if (fat_sync("the device would not confirm the shortened directory entry"
-                 " before the clusters are released") < 0)
-        return -1;
+    r = fat_sync("the device would not confirm the shortened directory entry"
+                 " before the clusters are released");
+    if (r < 0)
+        return r;
 
     if (keep == 0)
         return fat_free_chain(old_first);
@@ -4092,44 +5666,217 @@ static int fat_truncate_unlocked(const char *path, uint32_t size)
     *  would leave the kept part linking into clusters that already read as
     *  free, and the next allocation would hand one of them to another
     *  file. */
-    f.first = old_first;
-    f.cur_index = 0;
-    f.cur_cluster = old_first;
-
-    r = fat_file_cluster(&f, keep - 1, 0, &last);
+    last = old_first;
+    r = fat_walk(&last, keep - 1);
     if (r < 0)
-        return -1;
+        return r;
     if (r > 0)
         return 0;                   /* chain was already short - nothing to cut */
 
     r = fat_next_cluster(last, &tail);
     if (r < 0)
-        return -1;
+        return r;
     if (r > 0)
         return 0;                   /* already ends there */
 
-    if (fat_set_entry(last, fat_eoc()) < 0)
-        return -1;
+    r = fat_set_entry(last, fat_eoc());
+    if (r < 0)
+        return r;
 
-    /* The other half of the same sentence, and the one the comment above
-    *  already insists on: the new end marker BEFORE the tail is released. If
-    *  the frees land and the marker does not, the kept part of the chain runs
-    *  on into clusters that read as free, and the next allocation splices one
-    *  of them into another file. Failing here leaves the whole tail
-    *  allocated, which is a leak and nothing worse. */
-    if (fat_sync("the device would not confirm the new end-of-chain marker"
-                 " before the tail is released") < 0)
-        return -1;
+    /* The other half of the same sentence: the new end marker BEFORE the
+    *  tail is released. If the frees land and the marker does not, the kept
+    *  part of the chain runs on into clusters that read as free, and the
+    *  next allocation splices one of them into another file. Failing here
+    *  leaves the whole tail allocated, which is a leak and nothing worse. */
+    r = fat_sync("the device would not confirm the new end-of-chain marker"
+                 " before the tail is released");
+    if (r < 0)
+        return r;
 
     return fat_free_chain(tail);
+}
+
+/* Creates the name in fat_want in d as an empty file, its entry built into
+*  e, and hands back where the entry landed.
+*
+*  First cluster 0 and size 0. An empty file owns no clusters - that is what
+*  every FAT driver writes, and what the read path already understands.
+*  Allocating one up front would make an empty file cost a cluster and would
+*  need a second write to undo.
+*
+*  No barrier after the last write, and that is deliberate: the 8.3 entry is
+*  the last thing the operation writes, so there is no later write whose
+*  ordering against it could matter. What is therefore NOT promised is
+*  durability: success means the entry was issued, not that the flash has
+*  it. That is the same promise every write call here makes, and making it
+*  stronger would cost a round trip on every operation to buy something no
+*  ordering rule asks for. */
+static int fat_create_file(const fat_dir *d, uint8_t *e, uint32_t *lba,
+                           uint32_t *within)
+{
+    uint32_t start;
+    uint32_t count;
+    int r;
+
+    r = fat_want_check();
+    if (r < 0)
+        return r;
+
+    fat_entry_new(e, ATTR_ARCHIVE);
+
+    r = fat_name_prepare(d, e, FAT_NO_SLOT, &start, &count);
+    if (r < 0)
+        return r;
+
+    return fat_dir_put_name(d, start, count, e, lba, within);
+}
+
+/* --- The public write half -------------------------------------------------
+*
+*  Same shape as the read half: a shell that locks, a body that does the work
+*  and returns from wherever it likes. On this side the lock is doing more
+*  than keeping the sector caches straight - it is what makes an operation
+*  atomic against the rest of the machine. Two tasks interleaving
+*  fat_alloc_cluster() would each scan the FAT, each find the same free entry
+*  and each take it, which is a cross link built without a crash and without a
+*  single bug in the ordering the file spends seven rules on.
+*
+*  Every shell writes FSInfo back on its way out, still inside the lock.
+*  Between them the bodies have a hundred ways out, several of which change
+*  the free count on their way to reporting a failure; the one point every
+*  one of them passes through is the shell. It does nothing unless something
+*  moved, and it cannot change what the call returns - see
+*  fat_fsinfo_store(). */
+
+static int fat_create_unlocked(const char *path)
+{
+    fat_dir d;
+    fat_found f;
+    uint8_t e[DIR_ENTRY_SIZE];
+    uint32_t lba;
+    uint32_t within;
+    int r;
+
+    r = fat_write_ready();
+    if (r < 0)
+        return r;
+
+    r = fat_lookup(path, &d, &f);
+    if (r < 0)
+        return r;
+    if (r != 2)
+        return fat_fail(TOS_EEXIST, "file already exists");
+
+    return fat_create_file(&d, e, &lba, &within);
+}
+
+int fat_create(const char *path)
+{
+    int r;
+
+    r = fat_lock_acquire();
+    if (r < 0)
+        return r;
+
+    r = fat_create_unlocked(path);
+
+    fat_fsinfo_store();
+
+    fat_lock_release();
+    return r;
+}
+
+/* The file a path-based write call works on: it has to exist, be a file and
+*  not be read only. */
+static int fat_lookup_writable_file(const char *path, fat_dir *d,
+                                    fat_found *f)
+{
+    int r;
+
+    r = fat_lookup(path, d, f);
+    if (r < 0)
+        return r;
+    if (r == 2)
+        return fat_fail(TOS_ENOENT, "no such file or directory");
+    if (r == 1 || (f->e[DIR_Attr] & ATTR_DIRECTORY))
+        return fat_fail(TOS_EISDIR, "is a directory");
+    if (f->e[DIR_Attr] & ATTR_READ_ONLY)
+        return fat_fail(TOS_EACCES, "file is read only");
+    return 0;
+}
+
+static int fat_write_unlocked(const char *path, uint32_t offset, uint32_t len,
+                              const void *buf)
+{
+    fat_dir d;
+    fat_found f;
+    fat_node tmp;
+    fat_node *n;
+    int err;
+    int r;
+
+    r = fat_write_ready();
+    if (r < 0)
+        return r;
+
+    r = fat_lookup_writable_file(path, &d, &f);
+    if (r < 0)
+        return r;
+
+    n = fat_node_use(&f, &tmp);
+    r = fat_node_write_unlocked(n, offset, len, buf, &err);
+    fat_node_done(n, &tmp);
+    return r;
+}
+
+/* fat.h's contract for this one is the old one: the bytes that landed, 0
+*  when none did - the legacy SYS_FWRITE reads that as a full volume. */
+int fat_write(const char *path, uint32_t offset, uint32_t len,
+              const void *buf)
+{
+    int r;
+
+    r = fat_lock_acquire();
+    if (r < 0)
+        return r;
+
+    r = fat_write_unlocked(path, offset, len, buf);
+
+    fat_fsinfo_store();
+
+    fat_lock_release();
+    return r;
+}
+
+static int fat_truncate_unlocked(const char *path, uint32_t size)
+{
+    fat_dir d;
+    fat_found f;
+    fat_node tmp;
+    fat_node *n;
+    int r;
+
+    r = fat_write_ready();
+    if (r < 0)
+        return r;
+
+    r = fat_lookup_writable_file(path, &d, &f);
+    if (r < 0)
+        return r;
+
+    n = fat_node_use(&f, &tmp);
+    r = fat_node_truncate_unlocked(n, size);
+    fat_node_done(n, &tmp);
+    return r;
 }
 
 int fat_truncate(const char *path, uint32_t size)
 {
     int r;
 
-    if (fat_lock_acquire() < 0)
-        return -1;
+    r = fat_lock_acquire();
+    if (r < 0)
+        return r;
 
     r = fat_truncate_unlocked(path, size);
 
@@ -4141,65 +5888,44 @@ int fat_truncate(const char *path, uint32_t size)
 
 /* Removes a file.
 *
-*  The directory entry is marked deleted FIRST, then the chain is released.
-*  A crash in between leaves clusters allocated to a file that no longer
-*  exists - fsck calls them unreferenced, offers to reclaim them, and no
-*  data is lost either way.
+*  The name is removed FIRST, then the chain is released. A crash in between
+*  leaves clusters allocated to a file that no longer exists - fsck calls
+*  them unreferenced, offers to reclaim them, and no data is lost either way.
 *
 *  The other order is the tempting one, because it never leaks. It is also
 *  the one that can destroy a second file: with the chain freed and the
-*  entry still there, the next fat_create() takes those clusters, and now
-*  two directory entries describe the same sectors. Writing either file
-*  corrupts the other, and no repair tool can separate them again - it can
-*  only pick one and lose the rest. A leak is recoverable, a cross link is
-*  not, so the leak is what this chooses.
+*  entry still there, the next create takes those clusters, and now two
+*  directory entries describe the same sectors. Writing either file corrupts
+*  the other, and no repair tool can separate them again - it can only pick
+*  one and lose the rest. A leak is recoverable, a cross link is not, so the
+*  leak is what this chooses.
 *
-*  Only the first byte of the entry changes. The rest, including the first
-*  cluster, stays exactly as it was: that is what FAT has always done, and
-*  it is what makes an undelete possible at all. */
+*  An open file is refused (EBUSY): its node is keyed by the place of the
+*  entry, which the next create may hand to another file. A read only file
+*  is refused too, as DOS and Windows have always refused it. */
 static int fat_delete_unlocked(const char *path)
 {
-    fat_dir dir;
-    fat_slot slot;
-    char last[FAT_NAME_MAX];
-    uint8_t e[DIR_ENTRY_SIZE];
+    fat_dir d;
+    fat_found f;
     uint32_t first;
     int r;
 
-    if (fat_write_ready() < 0)
-        return -1;
+    r = fat_write_ready();
+    if (r < 0)
+        return r;
 
-    if (fat_resolve_parent(path, &dir, last) < 0)
-        return -1;
+    r = fat_lookup_writable_file(path, &d, &f);
+    if (r < 0)
+        return r;
 
-    r = fat_dir_find(&dir, last, e, &slot);
-    if (r != 0)
-    {
-        if (r > 0)
-            fat_err = "no such file or directory";
-        return -1;
-    }
+    if (fat_node_busy(f.lba, f.within))
+        return fat_fail(TOS_EBUSY, "the file is open");
 
-    /* Refused rather than handled: emptying a directory first is the
-    *  caller's business, and there is no fat_rmdir() to pair with this. */
-    if (e[DIR_Attr] & ATTR_DIRECTORY)
-    {
-        fat_err = "is a directory";
-        return -1;
-    }
-    if (e[DIR_Attr] & ATTR_READ_ONLY)
-    {
-        fat_err = "file is read only";
-        return -1;
-    }
+    first = fat_first_cluster(f.e);
 
-    first = fat_first_cluster(e);
-
-    if (fat_get_data_sector(slot.lba) < 0)
-        return -1;
-    dat_buf[slot.within * DIR_ENTRY_SIZE] = DIRENT_DELETED;
-    if (fat_put_data_sector() < 0)
-        return -1;
+    r = fat_dir_drop_name(&d, f.first_slot, f.slot);
+    if (r < 0)
+        return r;
 
     if (first == 0)
         return 0;                   /* an empty file owns no clusters */
@@ -4215,9 +5941,10 @@ static int fat_delete_unlocked(const char *path)
     *  the honest answer - this cannot tell whether the mark landed, and a
     *  caller that retries gets "no such file or directory" and loses
     *  nothing. */
-    if (fat_sync("the device would not confirm the deleted directory entry"
-                 " before the clusters are released") < 0)
-        return -1;
+    r = fat_sync("the device would not confirm the deleted directory entry"
+                 " before the clusters are released");
+    if (r < 0)
+        return r;
 
     return fat_free_chain(first);
 }
@@ -4226,10 +5953,623 @@ int fat_delete(const char *path)
 {
     int r;
 
-    if (fat_lock_acquire() < 0)
-        return -1;
+    r = fat_lock_acquire();
+    if (r < 0)
+        return r;
 
     r = fat_delete_unlocked(path);
+
+    fat_fsinfo_store();
+
+    fat_lock_release();
+    return r;
+}
+
+/* --- Opening ------------------------------------------------------------- */
+
+static int fat_open_unlocked(const char *path, int how, fat_node **out)
+{
+    fat_dir d;
+    fat_found f;
+    uint8_t e[DIR_ENTRY_SIZE];
+    uint32_t lba;
+    uint32_t within;
+    fat_node *n;
+    int writing = (how & FAT_OPEN_WRITE) != 0;
+    int r;
+
+    if (!fat_is_mounted)
+        return fat_fail(TOS_ENODEV, "no volume mounted");
+
+    fat_err = "";
+    r = fat_lookup(path, &d, &f);
+    if (r < 0)
+        return r;
+
+    /* A directory exists, so O_EXCL fails on it; O_CREAT alone asks for a
+    *  FILE that may already be there, and a directory is not one - which is
+    *  EISDIR, as on Linux, rather than quietly opening the directory. */
+    if (r == 1)
+    {
+        if ((how & FAT_OPEN_CREATE) && (how & FAT_OPEN_EXCL))
+            return fat_fail(TOS_EEXIST, "the root directory exists");
+        if (writing || (how & FAT_OPEN_CREATE))
+            return fat_fail(TOS_EISDIR, "is a directory");
+        return fat_node_get(0, 0, 0, out);
+    }
+
+    if (r == 2)
+    {
+        if (!(how & FAT_OPEN_CREATE))
+            return fat_fail(TOS_ENOENT, "no such file or directory");
+        if (how & FAT_OPEN_DIR)
+            return fat_fail(TOS_EINVAL, "open cannot create a directory");
+
+        r = fat_write_ready();
+        if (r < 0)
+            return r;
+        r = fat_create_file(&d, e, &lba, &within);
+        if (r < 0)
+            return r;
+        return fat_node_get(e, lba, within, out);
+    }
+
+    if ((how & FAT_OPEN_CREATE) && (how & FAT_OPEN_EXCL))
+        return fat_fail(TOS_EEXIST, "file already exists");
+
+    if (f.e[DIR_Attr] & ATTR_DIRECTORY)
+    {
+        if (writing || (how & FAT_OPEN_CREATE))
+            return fat_fail(TOS_EISDIR, "is a directory");
+    }
+    else
+    {
+        if (how & FAT_OPEN_DIR)
+            return fat_fail(TOS_ENOTDIR, "not a directory");
+        if (writing)
+        {
+            r = fat_write_ready();
+            if (r < 0)
+                return r;
+            if (f.e[DIR_Attr] & ATTR_READ_ONLY)
+                return fat_fail(TOS_EACCES, "file is read only");
+        }
+    }
+
+    r = fat_node_get(f.e, f.lba, f.within, &n);
+    if (r < 0)
+        return r;
+
+    if (writing && (how & FAT_OPEN_TRUNC) && !(n->attr & ATTR_DIRECTORY))
+    {
+        r = fat_node_truncate_unlocked(n, 0);
+        if (r < 0)
+        {
+            fat_node_unref(n);
+            return r;
+        }
+    }
+
+    *out = n;
+    return 0;
+}
+
+int fat_open_node(const char *path, int how, fat_node **out)
+{
+    int r;
+
+    r = fat_lock_acquire();
+    if (r < 0)
+        return r;
+
+    r = fat_open_unlocked(path, how, out);
+
+    fat_fsinfo_store();
+
+    fat_lock_release();
+    return r;
+}
+
+/* --- Open nodes, the write side ------------------------------------------ */
+
+int fat_node_write(fat_node *n, uint32_t *offset, uint32_t len,
+                   const void *buf, int append)
+{
+    int err = 0;
+    int r;
+
+    r = fat_lock_acquire();
+    if (r < 0)
+        return r;
+
+    r = fat_write_ready();
+    if (r == 0)
+    {
+        /* O_APPEND: the end as it is NOW, with the lock held, so that two
+        *  programs appending to one file never write over each other. */
+        if (append)
+            *offset = n->size;
+
+        r = fat_node_write_unlocked(n, *offset, len, buf, &err);
+
+        /* write() must not answer 0 for a request of more than nothing:
+        *  a caller looping until everything is written would never stop. */
+        if (r == 0 && len > 0 && err < 0)
+            r = err;
+    }
+
+    fat_fsinfo_store();
+
+    fat_lock_release();
+    return r;
+}
+
+int fat_node_truncate(fat_node *n, uint32_t size)
+{
+    int r;
+
+    r = fat_lock_acquire();
+    if (r < 0)
+        return r;
+
+    r = fat_write_ready();
+    if (r == 0)
+        r = fat_node_truncate_unlocked(n, size);
+
+    fat_fsinfo_store();
+
+    fat_lock_release();
+    return r;
+}
+
+int fat_flush(void)
+{
+    int r;
+
+    r = fat_lock_acquire();
+    if (r < 0)
+        return r;
+
+    r = fat_is_mounted ? fat_sync("the device would not confirm the writes")
+                       : fat_fail(TOS_ENODEV, "no volume mounted");
+
+    fat_lock_release();
+    return r;
+}
+
+/* --- Directories ----------------------------------------------------------- */
+
+/* Makes a directory.
+*
+*  Rule 6: the name and its run of entries are found first, so that a name
+*  that cannot be stored costs no cluster. Then the cluster is taken, zeroed,
+*  and given "." (itself) and ".." (the parent, 0 for the root), a barrier,
+*  and only then is the parent's entry written. A crash before that last
+*  write leaves a taken cluster nobody references - a leak - and never an
+*  entry pointing at a cluster without its "." and "..". */
+static int fat_mkdir_unlocked(const char *path)
+{
+    fat_dir d;
+    fat_found f;
+    uint8_t e[DIR_ENTRY_SIZE];
+    uint32_t start;
+    uint32_t count;
+    uint32_t nc;
+    uint32_t lba;
+    uint32_t within;
+    uint8_t *p;
+    int r;
+
+    r = fat_write_ready();
+    if (r < 0)
+        return r;
+
+    r = fat_lookup(path, &d, &f);
+    if (r < 0)
+        return r;
+    if (r != 2)
+        return fat_fail(TOS_EEXIST, "file already exists");
+
+    r = fat_want_check();
+    if (r < 0)
+        return r;
+
+    fat_entry_new(e, ATTR_DIRECTORY);
+
+    r = fat_name_prepare(&d, e, FAT_NO_SLOT, &start, &count);
+    if (r < 0)
+        return r;
+
+    r = fat_alloc_cluster(&nc);
+    if (r > 0)
+        return fat_fail(TOS_ENOSPC, "no free clusters left on the volume");
+    if (r < 0)
+        return r;
+
+    r = fat_zero_cluster(nc);
+    if (r < 0)
+        return r;
+
+    /* The first sector again, with the two entries in it. Claimed rather
+    *  than read, which is legal because every one of its 512 bytes is
+    *  written below - the rule fat_claim_data() states. */
+    memset(dat_buf, 0, BLK_SECTOR_SIZE);
+    fat_claim_data(fat_cluster_lba(nc));
+
+    p = dat_buf;
+    memcpy(p, e, DIR_ENTRY_SIZE);
+    memset(p, ' ', 11);
+    p[0] = '.';
+    p[DIR_NTRes] = 0;
+    fat_set_first_cluster(p, nc);
+
+    p = dat_buf + DIR_ENTRY_SIZE;
+    memcpy(p, e, DIR_ENTRY_SIZE);
+    memset(p, ' ', 11);
+    p[0] = '.';
+    p[1] = '.';
+    p[DIR_NTRes] = 0;
+    fat_set_first_cluster(p, fat_dotdot_value(&d));
+
+    r = fat_put_data_sector();
+    if (r < 0)
+        return r;
+
+    r = fat_sync("the device would not confirm the new directory's cluster"
+                 " before the entry that names it");
+    if (r < 0)
+        return r;
+
+    fat_set_first_cluster(e, nc);
+    return fat_dir_put_name(&d, start, count, e, &lba, &within);
+}
+
+int fat_mkdir(const char *path)
+{
+    int r;
+
+    r = fat_lock_acquire();
+    if (r < 0)
+        return r;
+
+    r = fat_mkdir_unlocked(path);
+
+    fat_fsinfo_store();
+
+    fat_lock_release();
+    return r;
+}
+
+/* Removes an empty directory that nobody has open. Rule 6: the name goes
+*  first, then a barrier, then the cluster chain - a crash in between leaks
+*  the chain and nothing more. */
+static int fat_rmdir_unlocked(const char *path)
+{
+    fat_dir d;
+    fat_dir sub;
+    fat_found f;
+    uint32_t first;
+    int r;
+
+    r = fat_write_ready();
+    if (r < 0)
+        return r;
+
+    r = fat_lookup(path, &d, &f);
+    if (r < 0)
+        return r;
+    if (r == 1)
+        return fat_fail(TOS_EBUSY, "the root directory cannot be removed");
+    if (r == 2)
+        return fat_fail(TOS_ENOENT, "no such file or directory");
+    if (fat_want_is_dot())
+        return fat_fail(TOS_EINVAL, "\".\" and \"..\" cannot be removed");
+    if (!(f.e[DIR_Attr] & ATTR_DIRECTORY))
+        return fat_fail(TOS_ENOTDIR, "not a directory");
+    if (fat_node_busy(f.lba, f.within))
+        return fat_fail(TOS_EBUSY, "the directory is open");
+
+    first = fat_first_cluster(f.e);
+    fat_dir_at(&sub, first);
+
+    r = fat_dir_empty(&sub);
+    if (r < 0)
+        return r;
+    if (r == 0)
+        return fat_fail(TOS_ENOTEMPTY, "the directory is not empty");
+
+    r = fat_dir_drop_name(&d, f.first_slot, f.slot);
+    if (r < 0)
+        return r;
+
+    if (!fat_cluster_valid(first))
+        return 0;
+
+    r = fat_sync("the device would not confirm the removed directory entry"
+                 " before its clusters are released");
+    if (r < 0)
+        return r;
+
+    return fat_free_chain(first);
+}
+
+int fat_rmdir(const char *path)
+{
+    int r;
+
+    r = fat_lock_acquire();
+    if (r < 0)
+        return r;
+
+    r = fat_rmdir_unlocked(path);
+
+    fat_fsinfo_store();
+
+    fat_lock_release();
+    return r;
+}
+
+/* --- Renaming -------------------------------------------------------------- */
+
+/* Points the ".." of the directory starting at cluster c at the directory
+*  d, for a directory that has moved there. */
+static int fat_set_dotdot(uint32_t c, const fat_dir *d)
+{
+    uint8_t *e;
+    uint32_t up;
+    int r;
+
+    /* Checks it is there and is "..", and loads the sector. */
+    r = fat_dotdot_of(c, &up);
+    if (r < 0)
+        return r;
+
+    e = dat_buf + DIR_ENTRY_SIZE;
+    fat_set_first_cluster(e, fat_dotdot_value(d));
+    return fat_put_data_sector();
+}
+
+/* Rule 7, replacing: the name to (nf, in nd) exists and becomes the name of
+*  the file from (of, in od).
+*
+*  The target's own 8.3 entry is re-pointed at the source's chain, with the
+*  source's attributes, times and size - one sector, so it is either still
+*  the old file or already the new one, and the name never goes away. It
+*  keeps its spelling: the long entries in front of it carry a checksum of
+*  its 8.3 name, which therefore must not change. Then the source's name
+*  goes, and last, behind a barrier, the clusters the target used to have. */
+static int fat_rename_replace(const fat_dir *od, const fat_found *of,
+                              const fat_dir *nd, const fat_found *nf,
+                              int is_dir)
+{
+    uint32_t victim;
+    uint8_t *p;
+    int r;
+
+    victim = fat_first_cluster(nf->e);
+
+    r = fat_get_data_sector(nf->lba);
+    if (r < 0)
+        return r;
+    p = dat_buf + nf->within * DIR_ENTRY_SIZE;
+    p[DIR_Attr] = of->e[DIR_Attr];
+    memcpy(p + DIR_CrtTimeTenth, of->e + DIR_CrtTimeTenth,
+           DIR_ENTRY_SIZE - DIR_CrtTimeTenth);
+    r = fat_put_data_sector();
+    if (r < 0)
+        return r;
+
+    if (is_dir && !fat_same_dir(od, nd))
+    {
+        r = fat_sync("the device would not confirm the new name before"
+                     " \"..\" is moved");
+        if (r < 0)
+            return r;
+        r = fat_set_dotdot(fat_first_cluster(of->e), nd);
+        if (r < 0)
+            return r;
+    }
+
+    r = fat_sync("the device would not confirm the new name before the old"
+                 " one is removed");
+    if (r < 0)
+        return r;
+
+    r = fat_dir_drop_name(od, of->first_slot, of->slot);
+    if (r < 0)
+        return r;
+
+    if (!fat_cluster_valid(victim))
+        return 0;
+
+    r = fat_sync("the device would not confirm the renamed entries before"
+                 " the replaced file's clusters are released");
+    if (r < 0)
+        return r;
+
+    return fat_free_chain(victim);
+}
+
+static int fat_rename_unlocked(const char *from, const char *to)
+{
+    fat_dir od;
+    fat_dir nd;
+    fat_found of;
+    fat_found nf;
+    uint8_t e[DIR_ENTRY_SIZE];
+    uint32_t start;
+    uint32_t count;
+    uint32_t lba;
+    uint32_t within;
+    int is_dir;
+    int lfn;
+    int found;
+    int r;
+
+    r = fat_write_ready();
+    if (r < 0)
+        return r;
+
+    r = fat_lookup(from, &od, &of);
+    if (r < 0)
+        return r;
+    if (r == 1)
+        return fat_fail(TOS_EBUSY, "the root directory cannot be renamed");
+    if (r == 2)
+        return fat_fail(TOS_ENOENT, "no such file or directory");
+    if (fat_want_is_dot())
+        return fat_fail(TOS_EINVAL, "\".\" and \"..\" cannot be renamed");
+    if (fat_node_busy(of.lba, of.within))
+        return fat_fail(TOS_EBUSY, "the file is open");
+
+    is_dir = (of.e[DIR_Attr] & ATTR_DIRECTORY) != 0;
+
+    /* From here on fat_want is the NEW name, and found says whether it is
+    *  already there - kept apart from r, which the checks below reuse. */
+    found = fat_lookup(to, &nd, &nf);
+    if (found < 0)
+        return found;
+    if (found == 1)
+        return fat_fail(TOS_EBUSY, "the root directory cannot be replaced");
+    if (fat_want_is_dot())
+        return fat_fail(TOS_EINVAL, "\".\" and \"..\" cannot be renamed");
+
+    if (is_dir)
+    {
+        r = fat_dir_inside(&nd, fat_first_cluster(of.e));
+        if (r < 0)
+            return r;
+        if (r > 0)
+            return fat_fail(TOS_EINVAL,
+                            "a directory cannot move into itself");
+    }
+
+    /* The target exists and is another entry: replace it. The same entry
+    *  found again under the new name is a rename that changes nothing but
+    *  the case of the name, and goes on below as a rename in place. */
+    if (found == 0 && (nf.lba != of.lba || nf.within != of.within))
+    {
+        if (is_dir && !(nf.e[DIR_Attr] & ATTR_DIRECTORY))
+            return fat_fail(TOS_ENOTDIR, "the target is not a directory");
+        if (!is_dir && (nf.e[DIR_Attr] & ATTR_DIRECTORY))
+            return fat_fail(TOS_EISDIR, "the target is a directory");
+        if (nf.e[DIR_Attr] & ATTR_READ_ONLY)
+            return fat_fail(TOS_EACCES, "the target is read only");
+        if (fat_node_busy(nf.lba, nf.within))
+            return fat_fail(TOS_EBUSY, "the target is open");
+
+        if (is_dir)
+        {
+            fat_dir sub;
+
+            fat_dir_at(&sub, fat_first_cluster(nf.e));
+            r = fat_dir_empty(&sub);
+            if (r < 0)
+                return r;
+            if (r == 0)
+                return fat_fail(TOS_ENOTEMPTY, "the target is not empty");
+        }
+
+        return fat_rename_replace(&od, &of, &nd, &nf, is_dir);
+    }
+
+    r = fat_want_check();
+    if (r < 0)
+        return r;
+
+    /* The entry as it is, about to get its new name. */
+    memcpy(e, of.e, DIR_ENTRY_SIZE);
+
+    if (fat_same_dir(&od, &nd))
+    {
+        /* Rule 7 in one directory. The entry itself is left out of the
+        *  uniqueness test - it may keep its 8.3 name. */
+        r = fat_short_name(&nd, e, &lfn, of.slot);
+        if (r < 0)
+            return r;
+        count = fat_name_entries(lfn);
+
+        /* In place, when the new name fits into the slots of the old one
+        *  AND what it takes of them lies in the sector of the 8.3 entry:
+        *  then the new long entries and the rewritten 8.3 entry are one
+        *  sector write, the old name until it lands and the new one after.
+        *  Spread over two sectors, a torn write would leave new long
+        *  entries in front of the old 8.3 entry, and the file with no long
+        *  name at all. Old long entries left in front are marked free
+        *  right after. Until then they are orphans - cut off by the new
+        *  entry marked last, or by a checksum that no longer matches - with
+        *  one exception that is harmless: a new name without long entries
+        *  and with the old 8.3 name still reads as the old long name, which
+        *  is the rename not having happened yet. Directory
+        *  sectors start at multiples of DIR_PER_SECTOR entries, in the
+        *  root and in a cluster alike, so the entry number says which
+        *  sector. */
+        if (count <= of.slot - of.first_slot + 1 &&
+            (of.slot + 1 - count) / DIR_PER_SECTOR == of.slot / DIR_PER_SECTOR)
+        {
+            start = of.slot + 1 - count;
+            r = fat_dir_put_name(&nd, start, count, e, &lba, &within);
+            if (r < 0)
+                return r;
+            if (start > of.first_slot)
+                return fat_dir_mark_free(&nd, of.first_slot, start, 0);
+            return 0;
+        }
+
+        /* Not in place after all: the new name goes into a run of its
+        *  own, next to the old one until that is removed - and the two
+        *  must not share an 8.3 name even for that moment, or a torn
+        *  rename leaves a directory with the same 8.3 name twice. So the
+        *  8.3 name is picked again, this time without leaving the old
+        *  entry out. */
+        r = fat_short_name(&nd, e, &lfn, FAT_NO_SLOT);
+        if (r < 0)
+            return r;
+        r = fat_dir_find_run(&nd, count, &start);
+        if (r < 0)
+            return r;
+    }
+    else
+    {
+        r = fat_name_prepare(&nd, e, FAT_NO_SLOT, &start, &count);
+        if (r < 0)
+            return r;
+    }
+
+    /* Create, barrier, fix "..", barrier, remove: two names for the chain
+    *  during the window, never none. */
+    r = fat_dir_put_name(&nd, start, count, e, &lba, &within);
+    if (r < 0)
+        return r;
+
+    if (is_dir && !fat_same_dir(&od, &nd))
+    {
+        r = fat_sync("the device would not confirm the new name before"
+                     " \"..\" is moved");
+        if (r < 0)
+            return r;
+        r = fat_set_dotdot(fat_first_cluster(of.e), &nd);
+        if (r < 0)
+            return r;
+    }
+
+    r = fat_sync("the device would not confirm the new name before the old"
+                 " one is removed");
+    if (r < 0)
+        return r;
+
+    return fat_dir_drop_name(&od, of.first_slot, of.slot);
+}
+
+int fat_rename(const char *from, const char *to)
+{
+    int r;
+
+    r = fat_lock_acquire();
+    if (r < 0)
+        return r;
+
+    r = fat_rename_unlocked(from, to);
 
     fat_fsinfo_store();
 
