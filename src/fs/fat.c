@@ -162,7 +162,8 @@
 *       only long name entries with no 8.3 entry behind them, whose checksum
 *       matches nothing, and every driver ignores those. Removing a name runs
 *       the other way: the 8.3 entry is marked deleted first, then its long
-*       entries, so a torn removal again leaves only orphans.
+*       entries, with the same barrier between them when they are in
+*       different sectors, so a torn removal again leaves only orphans.
 *
 *    6. mkdir: the new cluster is taken, zeroed and given its "." and ".."
 *       entries, a barrier, and only then is the parent's entry written as
@@ -988,7 +989,8 @@ static int fat_dev_err(const char *what, int with_reason)
 *              the new end marker before the tail - and fat_delete() once
 *
 *  Rules 5 to 7 have theirs where the names and directories are written:
-*  fat_dir_put_name(), fat_mkdir(), fat_rmdir() and fat_rename().
+*  fat_dir_put_name(), fat_dir_drop_name(), fat_mkdir(), fat_rmdir() and
+*  fat_rename().
 *
 *  What that costs, per operation, on a two-FAT volume: a create is nothing
 *  unless the directory has to grow; an append is one per cluster allocated
@@ -1000,6 +1002,10 @@ static int fat_dev_err(const char *what, int with_reason)
 *  chain pays per cluster rather than per sector. Batching those would mean a
 *  dirty flag on fat_buf and a different write path, which is a change to the
 *  ordering rather than to its cost.
+*
+*  A name whose entries straddle two sectors adds one to its create and one
+*  to its removal: rule 5's barrier between the 8.3 entry's sector and the
+*  other one.
 *
 *  FSInfo is not on that list and is not an omission from it. It carries a
 *  cached free count and an allocation hint, both of which every driver -
@@ -4962,11 +4968,22 @@ static int fat_dir_mark_free(const fat_dir *d, uint32_t from, uint32_t to,
 /* Removes a name: the 8.3 entry at slot and its long entries from first on.
 *
 *  Rule 5 backwards: the sector holding the 8.3 entry is written first - with
-*  any long entries that share it - and the rest of the long entries after
-*  it. A torn removal leaves long entries in front of a deleted 8.3 entry,
-*  whose checksum no longer matches anything, so they are orphans every
-*  reader drops; never a long name pointing at a live entry it no longer
-*  names. */
+*  any long entries that share it - then a barrier, and the rest of the long
+*  entries after it. A torn removal leaves long entries in front of a deleted
+*  8.3 entry, whose checksum no longer matches anything, so they are orphans
+*  every reader drops; never a live 8.3 entry behind a long name that is
+*  half gone.
+*
+*  The barrier is what makes "first" true on a stick, which may commit the
+*  two sectors either way round. Without it, the long name's sector could
+*  land and the 8.3 entry's not: no data lost, but the file the user removed
+*  is still there under its 8.3 alias, with a long name half gone. It costs a
+*  flush only for a name whose entries straddle a sector boundary, the same
+*  condition fat_dir_put_name() pays it under for a create, and nothing on
+*  ATA. A failed barrier stops before the second sector: the long entries
+*  left there are orphans if the 8.3 entry's deletion landed and the whole
+*  name if it did not, and the caller -- told of the failure -- releases no
+*  cluster on the strength of it. */
 static int fat_dir_drop_name(const fat_dir *d, uint32_t first, uint32_t slot)
 {
     fat_dcur c;
@@ -4974,6 +4991,7 @@ static int fat_dir_drop_name(const fat_dir *d, uint32_t first, uint32_t slot)
     uint32_t lba0;
     uint32_t lba;
     uint32_t within;
+    int split = 0;
     int r;
 
     fat_dcur_init(&c, d);
@@ -4998,14 +5016,22 @@ static int fat_dir_drop_name(const fat_dir *d, uint32_t first, uint32_t slot)
                            : r;
         if (lba == lba0)
             dat_buf[within * DIR_ENTRY_SIZE] = DIRENT_DELETED;
+        else
+            split = 1;
     }
 
     r = fat_put_data_sector();
     if (r < 0)
         return r;
 
-    if (first == slot)
+    if (!split)
         return 0;
+
+    r = fat_sync("the device would not confirm the deleted entry before"
+                 " its long name");
+    if (r < 0)
+        return r;
+
     return fat_dir_mark_free(d, first, slot, lba0);
 }
 
