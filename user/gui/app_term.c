@@ -34,7 +34,7 @@
 *  the first line ever written; the ring forgets the oldest. A character in
 *  the last column wraps only when the next one comes, so that a line of
 *  exactly eighty characters followed by \n does not leave an empty line
-*  behind it. The window follows the newest line until the scroll bar is
+*  behind it, and \b goes back across a wrap (back()). The window follows the newest line until the scroll bar is
 *  used, and goes back to following on the next key.
 */
 #include "ui.h"
@@ -74,6 +74,7 @@ static const gfx_color palette[16] =
 static const unsigned char ansi_to_vga[8] = { 0, 4, 2, 6, 1, 5, 3, 7 };
 
 static unsigned short grid[TERM_LINES][TERM_COLS];  /* ch | attr << 8      */
+static unsigned char  soft[TERM_LINES];  /* the line goes on in the next one */
 static unsigned long  first;        /* oldest line still kept               */
 static unsigned long  last;         /* newest line                          */
 static unsigned long  cur;          /* the line the cursor is on            */
@@ -147,8 +148,11 @@ static unsigned long screen_top(int rows)
 	return (top < first) ? first : top;
 }
 
-static void new_line(void)
+/* To the start of the next line: soft when the text went on past the last
+*  column, hard for a \n. The difference is what \b needs, below. */
+static void new_line(int wrapped)
 {
+	soft[cur % TERM_LINES] = (unsigned char)wrapped;
 	col = 0;
 	wrap_next = 0;
 
@@ -169,7 +173,7 @@ static void new_line(void)
 static void put(unsigned char ch)
 {
 	if(wrap_next)
-		new_line();
+		new_line(1);
 
 	line_of(cur)[col] = (unsigned short)(ch | (attr << 8));
 	mark(cur);
@@ -190,7 +194,7 @@ static void clear_screen(void)
 
 	cur = last;
 	for(i = 0; i < rows; i++)
-		new_line();
+		new_line(0);
 }
 
 static void sgr(int p)
@@ -236,6 +240,26 @@ static void sequence_end(unsigned char final)
 	}
 }
 
+/* \b, for a shell that does not know the window is 80 columns wide: its
+*  "\b \b" means "the last character I wrote", wherever the wrap put it.
+*  Just after the last column the cursor is still on it, so it stays there;
+*  at the start of a line that the line before ran into, it goes back to
+*  the end of that one. Without either, the window would show a different
+*  line from the one Enter then runs. */
+static void back(void)
+{
+	if(wrap_next)
+		wrap_next = 0;
+	else if(col > 0)
+		col--;
+	else if(cur > first && soft[(cur - 1) % TERM_LINES])
+	{
+		cur--;
+		col = TERM_COLS - 1;
+		mark(cur);
+	}
+}
+
 static void feed(unsigned char ch)
 {
 	if(esc == 1)
@@ -269,9 +293,9 @@ static void feed(unsigned char ch)
 	switch(ch)
 	{
 		case 0x1B: esc = 1; break;
-		case '\n': new_line(); break;
+		case '\n': new_line(0); break;
 		case '\r': col = 0; wrap_next = 0; break;
-		case '\b': if(col > 0) col--; wrap_next = 0; break;
+		case '\b': back(); break;
 		case '\t':
 			col = (col + 8) & ~7;
 			if(col > TERM_COLS - 1)
