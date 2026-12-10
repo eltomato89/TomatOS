@@ -628,6 +628,51 @@ extern char usertext_end[];
 #define DHCP_SECS_PER_HOUR  3600
 #define DHCP_SECS_PER_MIN     60
 
+/* --- dhcp, in the background ----------------------------------------------
+*
+*  The address is asked for at boot, by a task of its own, and then kept: the
+*  lease is renewed at half its length, and a network that did not answer is
+*  asked again later. net_dhcp_task() has the whole of it; these are its
+*  intervals.
+*
+*  The retries grow because the two reasons for silence want opposite things.
+*  A cable plugged in a minute after boot wants the next attempt soon; a
+*  network that has no DHCP server at all wants to be left alone, because
+*  every attempt is four broadcasts and fifteen seconds of a client nobody is
+*  looking at. Doubling from thirty seconds catches the first within a minute
+*  or two and settles the second at one attempt every five minutes, and that
+*  is where it stops growing: a laptop carried to a working network should not
+*  sit out half an hour of back-off before it notices.
+*
+*  A renewal that fails is the other case and is not backed off. The address
+*  still works, the server that granted it is most likely busy or rebooting,
+*  and the half of the lease that is left is all the time there is to reach
+*  it. Once a minute is plenty, and is still nothing on a wire.
+*
+*  NET_DHCP_NAP is the longest any one wait may last. "dhcp" wakes the task
+*  when it is done, so this is not how the shell is noticed; it is what keeps
+*  a lease of weeks from becoming a timeout the millisecond clock cannot hold,
+*  and what turns a wake that went missing into a minute's delay instead of a
+*  task that never looks again. */
+#define NET_DHCP_RETRY_FIRST  30000   /* ms after the first failed exchange   */
+#define NET_DHCP_RETRY_MAX   300000   /* ms, where the back-off stops growing */
+#define NET_DHCP_RENEW_RETRY  60000   /* ms between two failed renewals       */
+#define NET_DHCP_NAP          60000   /* ms one wait may last at most         */
+
+/* The earliest and the latest a renewal may fall due, in seconds after the
+*  lease was granted. In between it is half the lease, which is what RFC 2131
+*  calls T1. The floor keeps a server that hands out leases of a few seconds
+*  from turning this into a loop of exchanges; the ceiling is the clock again
+*  -- timer_get_ticks() can only order two moments less than about 24 days
+*  apart, so a renewal further out than that could not be told from one in
+*  the past. Renewing early is always allowed, so the clamp costs nothing. */
+#define NET_DHCP_T1_MIN          10
+#define NET_DHCP_T1_MAX     2000000
+
+/* What net_dhcp_quiet() returns when "dhcp" took the client over. Not one of
+*  dhcp.h's states, so it cannot be mistaken for one. */
+#define NET_DHCP_TAKEN          (-1)
+
 /* --- dns -----------------------------------------------------------------
 *
 *  The third command in this file that watches a state machine somebody else
@@ -943,6 +988,8 @@ static void net_dhcp_step(int state);
 static const char *net_dhcp_stalled(int reached);
 static void net_dhcp_show_lease(void);
 static void net_dhcp_run(void);
+static int  net_dhcp_quiet(int gen);
+static void net_dhcp_task(void);
 
 static void net_dns_explain_error(void);
 static int  net_dns_resolve(const char *what, const char *name,
@@ -992,8 +1039,26 @@ static int gfx_tests_ok = 0;
 *  from the first one is still configured and still working, and calling that
 *  "set by hand" would be a lie about the one thing this line is for. So the
 *  shell remembers it -- set where a lease is taken, cleared where "ifconfig"
-*  overwrites it with typed numbers. */
+*  overwrites it with typed numbers.
+*
+*  Two tasks write it now. net_dhcp_task() does so only under net_lock() and
+*  only while the shell is not running "dhcp"; the shell does so in
+*  net_dhcp_run(), while the task keeps out, and in "ifconfig", under the
+*  same lock. net_dhcp_quiet() has why that is enough. */
 static int net_address_from_lease = 0;
+
+/* How many times "dhcp" has started or finished an exchange: odd while one
+*  is running, even otherwise. net_dhcp_task() keeps the value it last saw,
+*  and a change is how it learns that the shell has been at the client -- to
+*  drop its own exchange, which the shell's dhcp_start() has just replaced,
+*  and afterwards to adopt whatever the shell's produced.
+*
+*  A count rather than a flag, because the task may be asleep for hours and a
+*  flag that went up and came down again meanwhile would leave nothing to
+*  see. Its address is also the channel the task waits on: dhcpclient() wakes
+*  it when the run is over. Volatile because it is read in a loop that the
+*  compiler cannot see the shell writing from. */
+static volatile int net_dhcp_shell_runs = 0;
 
 /* The pid of the status bar task, so the graphics commands can hold it while
 *  the screen does not belong to the console -- see gfx_statusbar_hold().
@@ -6329,13 +6394,14 @@ static void net_explain_down(void)
 
 	if(net_ip() == 0)
 	{
-		/* Two ways to get one, and the first is now the one to reach for:
-		   "dhcp" asks the network, and the network is the only thing that
-		   actually knows the answer. The typed form stays in the message
-		   because it still works where nothing answers. */
-		printf("  The interface is up but has no address yet. \"dhcp\" asks the\n");
-		printf("  network for one, which is what QEMU's user network answers.\n");
-		printf("  \"ifconfig 10.0.2.15 255.255.255.0 10.0.2.2\" sets the same\n");
+		/* Two ways to get one, and the first has already been tried: the
+		   network is asked at boot and again in the background, so having
+		   none means nothing has answered yet. "dhcp" asks now and, unlike
+		   the background task, shows which step it stalls on. The typed form
+		   stays in the message because it still works where nothing does. */
+		printf("  The interface is up but has no address yet. One is asked for at\n");
+		printf("  boot and again in the background; \"dhcp\" asks now and shows where\n");
+		printf("  it stalls. \"ifconfig 10.0.2.15 255.255.255.0 10.0.2.2\" sets the\n");
 		printf("  three by hand where nothing answers.\n");
 	}
 }
@@ -7581,9 +7647,8 @@ static void net_dhcp_run(void)
 		leased = dhcp_lease_seconds();
 		if(leased != 0 && leased != (uint32_t)DHCP_LEASE_FOREVER)
 		{
-			printf("  Nothing renews it: when the lease runs out the address\n");
-			printf("  stays configured and stops being ours. \"ifconfig\" shows\n");
-			printf("  how much of it is left.\n");
+			printf("  It is renewed in the background at half its length.\n");
+			printf("  \"ifconfig\" shows how much of it is left.\n");
 		}
 		return;
 	}
@@ -7615,6 +7680,270 @@ static void net_dhcp_run(void)
 	}
 }
 
+/* One exchange in the background, driven the way net_dhcp_run() drives one
+*  and silent the whole way: drain, look, poll, wait. Returns the state it
+*  ended in -- BOUND or FAILED, IDLE when "ifconfig" abandoned it -- or
+*  NET_DHCP_TAKEN when "dhcp" was typed meanwhile.
+*
+*  TWO TASKS, ONE CLIENT. dhcp.c holds one exchange and one state, and two
+*  tasks call into it now: this one and the shell. dhcp.c's own use of the
+*  network lock makes every call whole, and that alone is not enough -- two
+*  pollers taking turns at one exchange would each read the other's result as
+*  its own. What keeps them apart is a rule on top of it: the shell's exchange
+*  always wins, and this task never acts on one it did not start.
+*
+*  - Every look this task takes, and the start in net_dhcp_task(), happens
+*    under net_lock() together with the test of net_dhcp_shell_runs. The lock
+*    is recursive, so dhcp_poll() and dhcp_start() taking it again inside is a
+*    depth count and not a deadlock, and nothing in here waits while it is
+*    held -- the wait is net_wait_turn(), outside.
+*  - The shell counts its run BEFORE it calls dhcp_start(), and that start
+*    needs the lock. So either the count moved before this task's test, and
+*    the task leaves the client alone, or the shell's start waits for the task
+*    to let go and comes after whatever the task did. It then replaces the
+*    task's exchange -- a new xid, an emptied mailbox -- never the other way
+*    round, and the task's next look sees the count and stops without a word.
+*  - And should two pollers ever meet on one exchange, nothing is doubled:
+*    dhcp_poll() runs under the lock and re-arms the retransmit timer inside
+*    it, so two of them can never both find the same timeout expired or the
+*    same reply in the mailbox. Sending twice is not what the rule prevents;
+*    printing the wrong result is.
+*
+*  net_address_from_lease is set inside the same locked test, and that is
+*  what makes "ifconfig" safe against this task: it abandons the exchange,
+*  writes its numbers and clears the flag under the same lock, so no lease
+*  can land between those and claim an address that was typed.
+*
+*  There is no backstop like DHCP_WAIT. Nobody is waiting on this loop, and
+*  dhcp_poll() ends every exchange by itself -- four attempts, fifteen seconds
+*  -- so a deadline here could only fire on a client that had stopped counting,
+*  and would hide that rather than mend it. */
+static int net_dhcp_quiet(int gen)
+{
+	uint32_t seen;
+	int state;
+
+	for(;;)
+	{
+		net_queue_drain();
+		seen = net_rx_packets();
+
+		net_lock();
+		state = NET_DHCP_TAKEN;
+		if(gen == net_dhcp_shell_runs)
+		{
+			state = dhcp_poll();
+			if(state == DHCP_STATE_BOUND) net_address_from_lease = 1;
+		}
+		net_unlock();
+
+		if(state != DHCP_STATE_DISCOVER && state != DHCP_STATE_REQUEST)
+			return state;
+
+		net_wait_turn(seen, DHCP_POLL);
+	}
+}
+
+/* The lease, obtained at boot and kept -- "dhcp" without anybody typing it.
+*
+*  A task of its own rather than a step of the boot, because an exchange is a
+*  conversation with something outside the machine: on QEMU it takes a few
+*  milliseconds, on a network without a server it takes fifteen seconds to
+*  give up, and nothing about the rest of the boot or the desktop depends on
+*  which. So nothing waits for it. The task sleeps in task_wait() whenever it
+*  is not talking, and talks only when something is due.
+*
+*  What it says is one line per thing worth knowing and nothing in between:
+*  the address when it is obtained, the reason when there is none, and the
+*  address again only when it has changed or when a line of bad news has to be
+*  taken back. A renewal that gets the same address back is silent, and so is
+*  every retry. Whatever it prints lands in the console's shadow buffer and on
+*  COM1 while the desktop has the screen, and is there when the console comes
+*  back.
+*
+*  The schedule, after an exchange this task ran or one the shell ran:
+*
+*  - BOUND: renew at half the lease, from scratch -- dhcp.c knows only the
+*    four message exchange, and the address stays configured all the way
+*    through it, because net_configure() is called on an ACK and nowhere
+*    else. A lease of 0xFFFFFFFF never needs renewing, and neither does one
+*    whose length the server did not say.
+*  - Not bound but a lease still running: try again in a minute, silently,
+*    until it is renewed or has run out. Running out is said once; the address
+*    stays configured, as it always has, and the back-off below takes over.
+*  - No lease at all: say why once, then try again at 30 s, 1, 2, 4 and from
+*    then on every 5 minutes -- the cable that is plugged in after boot.
+*
+*  Staying out of the way:
+*
+*  - "dhcp" is the user asking now, so it wins outright. The task drops what
+*    it was doing (see net_dhcp_quiet()), waits for the run to end and takes
+*    the result as if it were its own -- a lease to renew, or a failure the
+*    shell has already explained and the task does not explain again.
+*  - Numbers typed with "ifconfig" are the user saying no. From then on the
+*    task renews nothing and asks for nothing until "dhcp" is typed again; a
+*    lease it was renewing simply runs out underneath the typed address.
+*    "ifconfig" abandons an exchange in flight itself, under the lock, so the
+*    task finds the client IDLE and the flag clear and goes quiet.
+*
+*  The wait at the top is the idiom from system.h, with the shell's count as
+*  the condition: tested with interrupts off, so the wake dhcpclient() sends
+*  after a run cannot fall between the test and the block. */
+static void net_dhcp_task(void)
+{
+	char ip_text[NET_IP_TEXT];
+	char server_text[NET_IP_TEXT];
+	unsigned long flags;
+	uint32_t told_ip;
+	uint32_t expires;
+	uint32_t due;
+	uint32_t t1;
+	int32_t left;
+	int gen;
+	int state;
+	int shell;
+	int idle;
+	int held;
+	int told_bad;
+	int retry;
+
+	gen = net_dhcp_shell_runs;
+	due = (uint32_t)timer_get_ticks();
+	expires = 0;
+	told_ip = 0;
+	told_bad = 0;
+	held = 0;
+	idle = 0;
+	retry = NET_DHCP_RETRY_FIRST;
+
+	for(;;)
+	{
+		/* Asleep until the next exchange is due or the shell's count moves.
+		   Idle, or while the shell's run is still going, only the count can
+		   end it. Unsigned differences, read as signed, so that the clock's
+		   wrap is a moment like any other. */
+		flags = net_irq_save();
+		while(gen == net_dhcp_shell_runs)
+		{
+			left = NET_DHCP_NAP;
+			if(!idle && !(gen & 1))
+				left = (int32_t)(due - (uint32_t)timer_get_ticks());
+			if(left <= 0) break;
+			if(left > NET_DHCP_NAP) left = NET_DHCP_NAP;
+			task_wait((const void *)&net_dhcp_shell_runs, (int)left);
+		}
+		net_irq_restore(flags);
+
+		shell = (gen != net_dhcp_shell_runs);
+		if(shell)
+		{
+			/* Odd is a run still in progress: back to sleep until the shell
+			   wakes us at its end, and adopt what it left then. */
+			gen = net_dhcp_shell_runs;
+			if(gen & 1) continue;
+			state = dhcp_state();
+		} else {
+			/* Due. Started under the lock with the shell's count tested in
+			   the same breath -- see net_dhcp_quiet() -- and not at all
+			   while the interface carries an address typed by hand. */
+			net_lock();
+			state = NET_DHCP_TAKEN;
+			if(gen == net_dhcp_shell_runs)
+			{
+				state = DHCP_STATE_IDLE;
+				if(net_ip() == 0 || net_address_from_lease)
+					state = (dhcp_start() == 0) ? DHCP_STATE_DISCOVER
+					                            : DHCP_STATE_FAILED;
+			}
+			net_unlock();
+
+			if(state == DHCP_STATE_DISCOVER) state = net_dhcp_quiet(gen);
+			if(state == NET_DHCP_TAKEN) continue;
+		}
+
+		/* Typed numbers win, and so does an exchange somebody abandoned. */
+		idle = (state == DHCP_STATE_IDLE ||
+		        (net_ip() != 0 && !net_address_from_lease));
+		if(idle) continue;
+
+		if(state == DHCP_STATE_BOUND)
+		{
+			/* The shell has printed the whole lease already; this line is
+			   for a lease nobody has seen. */
+			if(!shell && (told_bad || net_ip() != told_ip))
+			{
+				net_ip_text(net_ip(), ip_text);
+				net_ip_text(dhcp_server(), server_text);
+				printf("DHCP: %s from %s, lease ", ip_text, server_text);
+				net_duration(dhcp_lease_seconds());
+				printf("\n");
+			}
+			told_ip = net_ip();
+			told_bad = 0;
+			retry = NET_DHCP_RETRY_FIRST;
+
+			t1 = dhcp_lease_seconds();
+			idle = (t1 == 0 || t1 == (uint32_t)DHCP_LEASE_FOREVER);
+			held = !idle;
+			expires = dhcp_lease_expires();
+
+			t1 /= 2;
+			if(t1 < NET_DHCP_T1_MIN) t1 = NET_DHCP_T1_MIN;
+			if(t1 > NET_DHCP_T1_MAX) t1 = NET_DHCP_T1_MAX;
+			due = (uint32_t)timer_get_ticks() + t1 * 1000;
+			continue;
+		}
+
+		if(held && (int32_t)(expires - (uint32_t)timer_get_ticks()) > 0)
+		{
+			due = (uint32_t)timer_get_ticks() + NET_DHCP_RENEW_RETRY;
+			continue;
+		}
+
+		due = (uint32_t)timer_get_ticks() + (uint32_t)retry;
+		retry *= 2;
+		if(retry > NET_DHCP_RETRY_MAX) retry = NET_DHCP_RETRY_MAX;
+
+		if(!shell && !told_bad)
+		{
+			if(held)
+			{
+				net_ip_text(net_ip(), ip_text);
+				printf("DHCP: lease on %s ran out, %s -- retrying\n",
+				       ip_text, dhcp_last_error());
+			} else {
+				printf("DHCP: %s, retrying -- or \"dhcp\" now, "
+				       "or \"ifconfig\" by hand\n", dhcp_last_error());
+			}
+		}
+		told_bad = 1;
+		held = 0;
+	}
+}
+
+/* Starts the task above. Called from kernel() once the stack is up and the
+*  task manager can take a task; like every start on the boot path it is held
+*  until taskmgr_boot_complete(), so the exchange begins the moment the boot
+*  hands over and not a line earlier.
+*
+*  No card, no task. Nothing could ever be asked, and "dhcp" says why far
+*  better than a task that sleeps forever would. A task that cannot be had is
+*  said once -- the machine still works, it only has to be asked by hand. */
+void net_dhcp_boot(void)
+{
+	int pid;
+
+	if(!net_up()) return;
+
+	pid = taskmgr_add_task(net_dhcp_task, "DHCP", TASK_PRIORITY_LOW);
+	if(pid < 0)
+	{
+		printf("DHCP: no task to ask with -- \"dhcp\" asks by hand\n");
+		return;
+	}
+	taskmgr_task_start(pid);
+}
+
 /* --- dns ----------------------------------------------------------------- */
 
 /* Why the last lookup did not work, in the resolver's own words.
@@ -7627,11 +7956,13 @@ static void net_dhcp_run(void)
 *
 *  Only one of the four has a fix that is a single command away, and this is
 *  where that command is named: with no lease there is no server to ask, and
-*  "dhcp" is what produces one. It is asked of dhcp_dns() rather than of the
-*  resolver because the shell is the one that knows where a server would have
-*  come from, and it is added to whatever the resolver said rather than in
-*  place of it -- a lookup can also fail for its own reasons on a machine
-*  that never had a server, and both halves are worth having. */
+*  "dhcp" is what asks for one -- again, since the boot already has and either
+*  heard nothing or was overruled by "ifconfig". It is asked of dhcp_dns()
+*  rather than of the resolver because the shell is the one that knows where
+*  a server would have come from, and it is added to whatever the resolver
+*  said rather than in place of it -- a lookup can also fail for its own
+*  reasons on a machine that never had a server, and both halves are worth
+*  having. */
 static void net_dns_explain_error(void)
 {
 	const char *reason;
@@ -7641,13 +7972,13 @@ static void net_dns_explain_error(void)
 
 	if(dhcp_dns() == 0)
 	{
-		/* Deliberately not a second "run dhcp": the resolver may well have
-		   said that already. What it cannot know, and what the user in front
-		   of a hand-configured interface needs, is WHY there is no server --
-		   that one arrives with a lease and that "ifconfig" does not set
-		   one, so no amount of typing addresses will produce it. */
-		printf("  No lease has named one -- a DNS server arrives with the\n");
-		printf("  address \"dhcp\" asks for, and \"ifconfig\" does not set one.\n");
+		/* Deliberately not a second "no lease": the resolver has just said
+		   that. What it cannot know, and what the user in front of a
+		   hand-configured interface needs, is WHY there is no server -- that
+		   one arrives with a lease and that "ifconfig" does not set one, so
+		   no amount of typing addresses will produce it. */
+		printf("  A DNS server arrives with the lease asked for at boot or by\n");
+		printf("  \"dhcp\", and \"ifconfig\" does not set one.\n");
 	}
 }
 
@@ -7822,8 +8153,8 @@ static void net_dns_show_cache(void)
 
 		if(dhcp_dns() == 0)
 		{
-			printf("  No DNS server is known either: \"dhcp\" asks the network\n");
-			printf("  for one, and \"nslookup NAME\" then fills this in.\n");
+			printf("  No DNS server is known either: one comes with a lease, and\n");
+			printf("  \"dhcp\" asks for one again. \"nslookup NAME\" then fills this in.\n");
 		} else {
 			printf("  \"nslookup NAME\" fills it: every answer is kept until the\n");
 			printf("  server's TTL for it runs out.\n");
@@ -8883,29 +9214,46 @@ void netconfig(char *cmd)
 		return;
 	}
 
-	net_configure(address, netmask, gateway);
-
 	/* Typed numbers, whatever the interface carried before them. A lease may
-	   still be running underneath -- dhcp_stop() is not called, because the
-	   address it obtained is exactly what is being overwritten here and the
-	   conversation is over either way -- but it is no longer what the
-	   interface is using, and "ifconfig" must not go on claiming it is. */
+	   still be running underneath, but it is no longer what the interface is
+	   using, and "ifconfig" must not go on claiming it is.
+
+	   The conversation is NOT necessarily over, though: net_dhcp_task() may
+	   be in the middle of renewing, and an ACK arriving after this would put
+	   the leased address straight back over the typed one. So the exchange
+	   is abandoned first, and all three steps happen under the network lock,
+	   which is the lock the task takes its looks under -- a lease is taken
+	   either entirely before this or not at all. A lease already obtained
+	   stays obtained (dhcp_stop() promises that); it is only overwritten. */
+	net_lock();
+	dhcp_stop();
+	net_configure(address, netmask, gateway);
 	net_address_from_lease = 0;
+	net_unlock();
 
 	net_show_interface();
 }
 
 /* "dhcp": ask the network instead of being told.
 *
-*  What happens when there already is an address: nothing, unless -f is
-*  given. It is the conservative choice and it is the right one here, because
-*  the failure is asymmetric. Starting an exchange means the interface is
-*  committed to whatever comes back -- and if nothing comes back, the state
-*  is FAILED and the machine has spent seconds finding that out, on a machine
-*  that was reachable when the command was typed. A user who typed "dhcp"
-*  twice by accident, or who typed it on a machine somebody had already
-*  configured by hand, gets told what the address is and where it came from
-*  instead. Asking again is one flag away, and then it is deliberate. */
+*  The address is asked for at boot without this (net_dhcp_task()), so by
+*  the time anybody types it the command is usually asking AGAIN -- to see
+*  the exchange, to get the lease renewed now rather than at half its length,
+*  or because the background task has not found a server yet and the user
+*  has just plugged the cable in. All of that is harmless with a leased
+*  address: the address stays configured through the exchange and is only
+*  replaced by an ACK, so the worst a failed run can do is take seconds.
+*
+*  An address typed with "ifconfig" is the one case left that needs -f, and
+*  the reason is the asymmetry that used to apply to every address: a run
+*  that succeeds REPLACES numbers somebody chose on purpose. A user who typed
+*  "dhcp" on a machine that was configured by hand gets told so instead, and
+*  replacing it is one flag away, and then it is deliberate.
+*
+*  The run is counted on both sides in net_dhcp_shell_runs, which is how the
+*  background task knows to step aside and, at the end, to adopt the result.
+*  Counted here rather than inside net_dhcp_run() so that the run itself, and
+*  each of its ways out, stays exactly as it was. */
 void dhcpclient(char *cmd)
 {
 	int force;
@@ -8919,8 +9267,9 @@ void dhcpclient(char *cmd)
 		printf("Syntax: dhcp [-f]\n");
 		printf("\t          Ask the network for an address, netmask, gateway\n");
 		printf("\t          and DNS server, and configure the interface with\n");
-		printf("\t          what comes back\n");
-		printf("\t-f        Ask again although an address is already set\n");
+		printf("\t          what comes back. Done at boot by itself; this\n");
+		printf("\t          asks again\n");
+		printf("\t-f        Replace an address set by hand with \"ifconfig\"\n");
 		return;
 	}
 
@@ -8928,26 +9277,20 @@ void dhcpclient(char *cmd)
 	   and a stack are, and this says which of the two is missing. */
 	if(!net_interface_ready("dhcp", 0)) return;
 
-	if(net_ip() != 0 && !force)
+	if(net_ip() != 0 && !net_address_from_lease && !force)
 	{
 		printf("dhcp: the interface already has ");
 		net_print_ip(net_ip());
-		printf(".\n");
-
-		if(net_address_from_lease)
-		{
-			printf("      It came from a lease -- \"ifconfig\" shows how much of\n");
-			printf("      it is left. \"dhcp -f\" asks for a new one.\n");
-		} else {
-			printf("      It was set by hand with \"ifconfig\". \"dhcp -f\" replaces\n");
-			printf("      it with whatever the network offers.\n");
-		}
-
+		printf(", set by hand with \"ifconfig\".\n");
+		printf("      \"dhcp -f\" replaces it with whatever the network offers.\n");
 		printf("      Nothing was sent.\n");
 		return;
 	}
 
+	net_dhcp_shell_runs++;
 	net_dhcp_run();
+	net_dhcp_shell_runs++;
+	task_wake((const void *)&net_dhcp_shell_runs);
 }
 
 void arptable(char *cmd)
@@ -9295,8 +9638,8 @@ void help(void)
 	printf("\tifconfig  Show the interface and its counters, ifconfig -q\n");
 	printf("\t          shows the receive queue the card's interrupt fills,\n");
 	printf("\t          ifconfig IP NETMASK GATEWAY sets the addresses\n");
-	printf("\tdhcp      Ask the network for an address instead of typing\n");
-	printf("\t          one, dhcp -f asks again when one is already set\n");
+	printf("\tdhcp      Ask the network for an address again -- one is\n");
+	printf("\t          asked for at boot, dhcp -f replaces one set by hand\n");
 	printf("\tarp       Show the ARP cache, address to hardware address\n");
 	printf("\tnslookup  nslookup NAME asks the DNS server for its address,\n");
 	printf("\t          nslookup alone or -c shows the cache, -f empties it\n");

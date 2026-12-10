@@ -1653,7 +1653,7 @@ static int dns_start(const char *name)
     dns_server_addr = dhcp_dns();
     if(dns_server_addr == 0 || dns_server_addr == IP_ADDR_BROADCAST)
     {
-        dns_error = "no DNS server known -- run dhcp first";
+        dns_error = "no DNS server known -- no lease has named one";
         return -1;
     }
 
