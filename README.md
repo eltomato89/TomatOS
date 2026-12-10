@@ -3,11 +3,14 @@
 A 32-bit x86 hobby kernel (Multiboot 1) — preemptive scheduler, VGA text
 console, PS/2 keyboard with German layout, PIT timer, CMOS clock, physical
 frame allocator, kernel heap, paging, ring 3 with system calls, per-task
-address spaces, loadable programs, an ATA driver with a FAT12/16 filesystem,
-VGA graphics, a framebuffer console in whatever mode the display will take,
-its own GRUB-free boot chain that starts from a USB stick, and a small shell.
-Originally written between 2006 and 2011, ported to a current Linux toolchain
-in 2026.
+address spaces, loadable programs, an ATA driver with a FAT12/16/32
+filesystem that reads and writes long file names, VGA graphics, a framebuffer
+console in whatever mode the display will take, its own GRUB-free boot chain
+that starts from a USB stick, and a small shell. Programs see a POSIX subset —
+file descriptors, processes, a terminal, TCP sockets, `poll()` — through
+newlib, a complete C library, and can put up windows of their own on a
+desktop that runs in ring 3. Originally written between 2006 and 2011, ported
+to a current Linux toolchain in 2026.
 
 ## Requirements
 
@@ -15,11 +18,32 @@ No cross toolchain is needed — the system GCC produces the required 32-bit
 code with `-m32`.
 
 ```sh
-sudo pacman -S --needed nasm qemu-system-x86 grub libisoburn mtools
+sudo pacman -S --needed nasm qemu-system-x86 grub libisoburn mtools curl
 ```
 
-`nasm` and `qemu-system-x86` are enough to build and test. `grub` and
-`libisoburn` are only needed for `make iso`, `mtools` only for `make floppy`.
+`nasm` builds the boot chain and the interrupt stubs, `mtools` writes the FAT
+volumes the run targets attach, and `curl` fetches newlib on the first build
+(see below). `grub` and `libisoburn` are only needed for `make iso`. The
+smoke test additionally wants Python 3, OpenSSL and `fsck.fat` from
+dosfstools.
+
+The complete list, with the reason for every package, is
+`tools/docker/packages.txt`. It is written for Ubuntu 24.04 and read by two
+places: the build container in `tools/docker/Dockerfile` and the CI workflow
+in `.github/workflows/build.yml`, so the container and CI cannot drift apart.
+On a machine without the toolchain — a Mac, for instance — the container is
+the build:
+
+```sh
+docker build --platform linux/amd64 -t tomatos-build3 tools/docker
+docker run --rm --platform linux/amd64 -v "$PWD":/src -w /src tomatos-build3 make -j8 bootdisk
+```
+
+It is `linux/amd64` on an ARM Mac too, because the Makefile wants the x86
+`gcc-multilib`, which has no arm64 build. Ubuntu 24.04's own mtools cannot
+reserve as many sectors as the boot chain needs, so `tools/docker/mtools.sh`
+builds a newer, pinned release: always in the container, and on the CI runner
+only when the installed one fails that very test.
 
 ## Building
 
@@ -27,8 +51,42 @@ sudo pacman -S --needed nasm qemu-system-x86 grub libisoburn mtools
 make
 ```
 
-The result is `build/kernel.elf`. All intermediate files go to `build/`, and
-`make clean` removes them.
+The result is `build/kernel.elf` and one `build/<name>.elf` per program. All
+intermediate files go to `build/`, and `make clean` removes them.
+
+**The first build downloads newlib.** The programs' C library is not in the
+repository: `tools/build-newlib.sh` fetches newlib 4.6.0.20260123 from
+sourceware (or its kernel.org mirror), checks the tarball's SHA-256 against
+the one pinned in `mk/newlib.mk` *before* unpacking it, and builds it with the
+host's `gcc -m32` into `build/newlib/install`, which takes about a minute.
+Every later `make` asks the script again, and it compares a description of
+what it would build — release, checksum, options, flags, compiler version —
+with the one written next to the installed library, rather than comparing
+timestamps. That is what lets CI restore the library from its cache onto a
+fresh checkout, where every source file is newer than anything restored,
+without rebuilding it on every run. Without a network,
+`make NEWLIB_TARBALL=/path/to/newlib-4.6.0.20260123.tar.gz` uses a copy on
+disk and holds it to the same checksum.
+
+### The smoke test
+
+```sh
+make bootdisk
+tools/smoke-test.py
+```
+
+`tools/smoke-test.py` boots `build/tomatos_boot.img` in a headless QEMU, reads
+the console back through the serial port, types at the shell through QEMU's
+monitor, and asserts on what comes back. CI runs exactly this command and
+publishes an image only after it has passed, because an image that was built
+but never booted is a guess. The checks that belong to one part of the system
+live in `tools/smoke_steps/`, one file per part, and the test reads them in
+name order: the test programs run there and have to print `OK`, `fetch` saves
+a page with `-o` and is stopped with a key, and `wdemo` puts up a window,
+crashes on purpose and leaves the desktop running. Once QEMU has quit, mtools
+reads back what the guest wrote — a long name the kernel created has to be a
+long name to a tool that knows nothing of TomatOS — and the last step hands
+the whole volume to `fsck.fat -n`.
 
 ## Running under QEMU
 
@@ -42,8 +100,12 @@ terminal. That path has no framebuffer, so it ends at the shell prompt;
 `make run-bootdisk` boots the way a real machine does and ends in the
 desktop (see *A desktop in ring 3* below).
 
-The shell offers `help`, `taskmgr`, `start`, `mem`, `page`, `user`, `ps`,
-`exec`, `ls`, `cat`, `df`, `gfx`, `reboot` and `exit`. `taskmgr` without an argument prints its own syntax, `mem` and `page`
+The shell's own commands are `help`, `taskmgr`, `start`, `mem`, `page`,
+`user`, `ps`, `exec`, `df`, `gfx`, `mouse`, `lspci`, `lsusb`, the network
+commands (`ifconfig`, `dhcp`, `arp`, `ping`, `nslookup`, `netstat`), `reboot`
+and `exit`; everything else it runs as a program — `ls`, `cat`, `cp`, `rm`,
+`fetch`, `hello` and the desktop, `gui` (see *Programs* below). `help` lists
+both. `taskmgr` without an argument prints its own syntax, `mem` and `page`
 show the memory and paging state, and `mem -t` / `page -t` run self-tests.
 
 ### Memory layout
@@ -70,14 +132,16 @@ handler; it kills the calling task, and the system carries on.
 ### Ring 3 and system calls
 
 `user` starts a task that runs in **ring 3** and can only reach the kernel
-through `int 0x80` — call number in `eax`, arguments in `ebx`/`ecx`/`edx`,
-result in `eax`. `user -t` exercises the call path and the argument guards.
+through `int 0x80` — call number in `eax`, arguments in `ebx`, `ecx`, `edx`,
+`esi` and `edi`, result in `eax`. `user -t` exercises the call path and the
+argument guards. Which calls there are, and what they answer, is in *The C
+library and the system calls* below.
 
 Vector `0x80` is the only IDT gate with DPL 3; every exception and IRQ
 vector stays DPL 0, so user code cannot fake a page fault or a timer
 interrupt. It is a *trap* gate rather than an interrupt gate, because an
-interrupt gate clears `IF` and `SYS_SLEEP` would then wait forever for a
-timer tick that can never arrive.
+interrupt gate clears `IF`, and a call that sleeps would then wait forever
+for a timer tick that can never arrive.
 
 Each task owns a kernel stack; the TSS points `esp0` at the current one, so
 the CPU has somewhere to switch to when a ring 3 task traps into the kernel.
@@ -172,6 +236,7 @@ same configuration the smoke test boots in CI:
 |---|---|
 | `make` | Build the kernel to `build/kernel.elf` and the programs to `build/*.elf` |
 | `make user` | Build the ring 3 programs only |
+| `make newlib` | Download, check and build newlib into `build/newlib/install`, and nothing else (every build does this first when it has to) |
 | `make run` | Boot directly in QEMU (fastest test cycle) |
 | `make disk` | Build the 32 MB FAT16 hard disk `build/tomatos_disk.img` |
 | `make iso` | BIOS-bootable `build/tomatos.iso` via GRUB 2 |
@@ -216,7 +281,7 @@ came from. `argv[0]` is the one thing that differs: `hello` from a module,
 `HELLO.ELF` from the filesystem.
 
 ```sh
-make user      # builds build/hello.elf and the other seven
+make user      # builds build/hello.elf and every other program
 make run       # QEMU passes them via -initrd, and attaches the disk image
 make run-iso   # GRUB passes them via module lines
 make bootdisk  # stage 2 reads them off the disk and passes them itself
@@ -225,23 +290,59 @@ make bootdisk  # stage 2 reads them off the disk and passes them itself
 The last of those is not a convenience. It is what makes the system usable on
 hardware whose medium the kernel cannot read — see *Booting without GRUB*.
 
-A program is a static ELF32 built separately from the kernel — see `user/`.
-It links against `user/include/syscall.h` (the raw `int 0x80` wrappers) and
-`user/lib/lib.c`, a small C library holding `_start`, `printf`, the string
-routines and the file helpers. `_start` calls `main(argc, argv)` and hands its
-return value to `SYS_EXIT`, so a utility is just a `main()`.
+**Not every program is a module.** The module area holds 2 MiB for all of
+them together, so it carries what a person types — `hello`, `ls`, `cat`,
+`fetch`, `rm`, `cp` and the desktop, `USER_PROGS` in the Makefile — and the
+rest live in `/BIN` alone (`USER_DISK_PROGS`): the test programs `fdtest`,
+`fstest`, `proctest`, `ttytest`, `socktest`, `nltest` and `fputest`, which
+print `OK` when every check held and run in every smoke test, and `wdemo`,
+the program with a window of its own.
 
-Two things about that library are worth knowing. Its `printf` **has field
-widths**; the kernel's does not, which is why the kernel's shell pads columns
-by hand. And an unsupported conversion makes it stop rather than continue —
-the kernel's `printf` skips one silently, and because the skipped argument is
-never fetched, *every later* `va_arg` reads from the wrong place. That is why
-`printf("%02x", v)` prints the literal text `02x` inside the kernel.
+The commands are ordinary POSIX programs, and since they moved onto the file
+descriptors they take long names, subdirectories and paths relative to the
+working directory. Each one's header comment says what it does and why; in
+short:
+
+- `ls [PATH...]` lists the working directory, or each path — a directory as a
+  listing, a file as a row of its own — sorted by name without regard to
+  case, because FAT ignores case as well and a strict byte order would
+  separate names the filesystem considers the same.
+- `cat [FILE...]` prints each file in turn, or standard input until Ctrl+D
+  (`-` names it too). On the console it lets printable ASCII, `\n` and `\t`
+  through and shows everything else as a dot, and a trailer counts what was
+  not shown: an ELF printed verbatim would walk the cursor back over the
+  shell's screen. Anywhere else its output is the bytes, unchanged.
+- `rm [-f] FILE...` removes each file and reports it with its size, the one
+  number that tells the right `NOTE.TXT` from the wrong one. It does not ask
+  first, and it has no `-r`.
+- `cp SOURCE DEST` and `cp SOURCE... DIRECTORY` copy, and refuse a
+  destination that exists. The guard is `O_CREAT | O_EXCL` on the open, so
+  nothing can slip in between a check and the create, and it is also what
+  stops a copy of a file onto itself however differently the two names are
+  spelled.
+- `fetch [-i] [-k] [-o FILE] URL` is in *HTTPS* below. With `-o` it writes
+  the body of a 200, and only of a 200, to a file that must not exist yet,
+  and a key press stops a transfer in any phase but the name lookup.
+
+A program is a static ELF32 built separately from the kernel, against newlib
+— see `user/` and *The C library and the system calls* below. Its entry point
+is `crt0`, which calls `main(argc, argv, envp)` and passes the return value to
+`exit()`, which runs the `atexit` handlers and flushes stdio, so a utility is
+just a `main()`.
+
+newlib's `printf` is the whole of C's, field widths and `%f` included. The
+kernel's own is not, and two things about it are worth knowing: it has **no
+field widths**, which is why the kernel's shell pads columns by hand, and it
+skips a conversion it does not know silently — and because the skipped
+argument is never fetched, *every later* `va_arg` reads from the wrong place.
+`printf("%02x", v)` inside the kernel prints a piece of the format instead of
+the number, and every conversion after it is one argument off.
 
 Arguments live **on the user stack**, not in kernel memory. The loader writes
-the strings, the `argv` array, `argc` and a fake return address into the top of
-the program's stack and points `esp` below them, which is exactly the
-frame a cdecl `_start(int argc, char **argv)` expects. A per-task argument
+the strings, the `argv` and `envp` arrays, the pointers to them, `argc` and a
+fake return address into the top of the program's stack and points `esp`
+below them, which is exactly the frame a cdecl
+`_start(int argc, char **argv, char **envp)` expects. A per-task argument
 buffer in the kernel would have been 64 tasks' worth of `.bss` in a kernel
 being actively shrunk.
 
@@ -255,12 +356,12 @@ anything that would land at or above `KERNEL_VIRTUAL_BASE`.
 
 Enough to port C code to, which is what a web browser needs first.
 
-**A heap.** `SYS_BRK` moves the end of a program's data, and `malloc`,
-`free`, `calloc` and `realloc` in `user/lib/malloc.c` sit on it: boundary
-tags, one free list, 16-byte aligned blocks, growth in 64 KiB steps, and
-`NULL` when the kernel says no. The kernel maps the pages at once — there is
-no demand paging — and keeps 2 MiB that no program is given, so one that
-allocates until it is refused leaves the kernel room to clean up after it.
+**A heap.** `brk` moves the end of a program's data, and newlib's `malloc`
+sits on it through `sbrk()` in libtomatos: blocks 16-byte aligned, so SSE
+code can use what it returns, and `NULL` when the kernel says no. The kernel
+maps the pages at once — there is no demand paging — and keeps 2 MiB that no
+program is given, so one that allocates until it is refused leaves the kernel
+room to clean up after it.
 
 **64 KiB of stack** with an unmapped guard page below it, where there used to
 be one 4 KiB page. A TLS handshake alone keeps more than that on the stack.
@@ -269,34 +370,27 @@ be one 4 KiB page. A TLS handshake alone keeps more than that on the stack.
 address space at once — stack, heap and page tables — instead of whenever its
 task slot happened to be reused, which with heaps of tens of megabytes would
 have been a leak in all but name. Pages a program maps without owning them
-(the framebuffer, the shell's demo pages) carry a software bit, `PAGE_NOFREE`,
-that keeps them out of it, and a task that has exited can no longer be
-started or suspended again.
+(the framebuffer, a window's pixels, the shell's demo pages) carry a software
+bit, `PAGE_NOFREE`, that keeps them out of it, and a task that has exited can
+no longer be started or suspended again.
 
 **Floating point.** The kernel saves every task's x87 and SSE registers at
 every switch — `FXSAVE`/`FXRSTOR`, eagerly: two instructions per switch and
-no lazy fault path — so programs are built with `-msse2 -mfpmath=sse` and a
-`double` is as safe as an `int`. The kernel itself stays
-`-mgeneral-regs-only`, and the build fails if `objdump` finds a single FPU or
-SSE instruction in `kernel.elf`: one would silently change the registers of
-whichever program it interrupted. `fputest` runs two copies of itself that
-fill every register, sleep, and check that nothing moved. There is no AVX;
-that would need `XSAVE`.
+no lazy fault path — so programs and newlib are built with
+`-msse2 -mfpmath=sse` and a `double` is as safe as an `int`. The kernel
+itself stays `-mgeneral-regs-only`, and the build fails if `objdump` finds a
+single FPU or SSE instruction in `kernel.elf`: one would silently change the
+registers of whichever program it interrupted. `fputest` runs two copies of
+itself that fill every register, sleep, and check that nothing moved. There
+is no AVX; that would need `XSAVE`.
 
-**Random numbers.** `SYS_GETRANDOM` hands out bytes from a ChaCha20
-generator in the kernel, seeded from `RDRAND` where the processor has it and
-from the timing of timer, keyboard, mouse and network interrupts everywhere.
-TCP's initial sequence numbers and DNS query IDs come from it as well. Under
-QEMU without `RDRAND` that is jitter entropy: good enough for session keys in
-a hobby system, not a certified generator.
-
-**More of a C library.** `stddef.h`, `stdint.h`, `limits.h`, `string.h`,
-`stdlib.h` and `ctype.h` in `user/include`, defined from what GCC predefines
-so they cannot disagree with the compiler, and the functions ported code
-reaches for first (`strtol`, `strstr`, `strcasecmp` and so on). Those and
-`malloc` are an archive, `libc.a`, so a program carries only what it calls;
-libgcc is linked too, for 64-bit division. Not there yet: `printf("%f")`,
-`FILE *`, `qsort`, libm.
+**Random numbers.** `getrandom` hands out bytes from a ChaCha20 generator in
+the kernel; `getentropy()` reads it, and newlib's `arc4random()` seeds itself
+from that. The generator is seeded from `RDRAND` where the processor has it
+and from the timing of timer, keyboard, mouse and network interrupts
+everywhere. TCP's initial sequence numbers and DNS query IDs come from it as
+well. Under QEMU without `RDRAND` that is jitter entropy: good enough for
+session keys in a hobby system, not a certified generator.
 
 **A faster screen** on real hardware: the framebuffer is mapped
 write-combining through the PAT (entry 1 reprogrammed from write-through)
@@ -304,12 +398,222 @@ where the processor has one, and uncached as before where it does not. Under
 QEMU's TCG that changes nothing; on a real graphics card it is several times
 the blit rate.
 
+**A C library**, all of newlib, and the POSIX calls under it: files and
+directories, processes, a terminal, sockets and windows. The next sections are
+an overview of each, and the files in `docs/` have the details.
+
+### The C library and the system calls
+
+Every program is built against **newlib 4.6**: stdio with `FILE *` and
+`printf("%f")`, `malloc`, libm, `qsort`, `strftime` with time zones, wide
+characters, `setjmp` — the parts of a C library ported code reaches for
+first. newlib suits a system like this one because its generic `i686-elf`
+target leaves the operating system out entirely: wherever it needs one, it
+calls a function with the plain POSIX name — `read`, `write`, `sbrk`,
+`gettimeofday` — and expects somebody else to define it. That somebody is
+`libtomatos`:
+
+```
+your program     main(), compiled against newlib's headers
+crt0             user/lib/crt/crt0.c: _start, environ, constructors, exit()
+newlib           libc.a and libm.a, built from source by tools/build-newlib.sh
+libtomatos.a     user/lib/tomatos/: read(), open(), sbrk(), socket(), poll() ...
+the kernel       int 0x80, numbers and structures in abi/tomatos/abi.h
+```
+
+libtomatos defines newlib's missing functions on the kernel's calls, and adds
+the POSIX ones the generic target does not have: directories, `poll` and
+`select`, `termios`, `posix_spawn`, sockets, `getaddrinfo` — and `twin`, the
+small library for a window of one's own. Most of them are a single system
+call, because the kernel's constants *are* newlib's — the `errno` values,
+`O_*`, `S_IF*`, `CLOCK_*`, the wait status encoding — and Linux's where newlib
+has none (sockets, `poll`, `termios`, the `ioctl` numbers). There is no
+translation table to fall out of step, and `user/lib/tomatos/abi_check.c`
+checks at compile time that the two sides agree. The headers newlib's target
+lacks (`<sys/socket.h>`, `<netdb.h>`, `<poll.h>`, `<termios.h>` and a few
+more) are in `user/libc-include/`.
+
+TomatOS's own interfaces have their headers under `user/include/tomatos/`.
+`sys.h` holds one inline `int 0x80` wrapper per call — `tos_open()`,
+`tos_read()` and so on — which return the kernel's answer unchanged and set no
+`errno`, for code that wants exactly that, as the test programs do, and for
+the calls only the desktop makes. `twin.h` is the window library, `gfxlib.h`
+the drawing library the desktop and `wdemo` use, and `http.h` and `tls.h` the
+two libraries under `fetch`.
+
+The contract with the kernel is **one header**, `abi/tomatos/abi.h`, which
+the kernel and every program include, and which holds call numbers,
+structures and constants and nothing else. Until v0.7 the kernel and the
+programs each kept their own copy of every number and structure, in step by
+hand. The reason was a good one — a program must never be able to include a
+kernel header and reach kernel internals — and it still holds, since that
+directory contains only the contract; what changed was the size of the
+contract, some sixty calls and a dozen structures, and two hand-kept copies of
+that many layouts are a mistake waiting for the day one side gains a field.
+Everything in it is prefixed `TOS_`, so it never collides with newlib's names
+for the same things.
+
+**There is no `i686-elf-gcc`.** The host's `gcc -m32` builds newlib and the
+programs, with three corrections in `mk/newlib.mk` and
+`tools/build-newlib.sh`: the macros that announce Linux are undefined, because
+newlib's headers believe them and change structure layouts; `-nostdinc`,
+because glibc's headers describe the host; and the hardening defaults of
+Ubuntu's gcc are switched off, because the stack protector reads its canary
+from `%gs` and a TomatOS program has no `%gs`. Every function is a section of
+its own and the linker drops what nothing calls, and the programs are
+stripped — the symbol tables are a third of a small program's file, and the
+module area pays for file bytes. `build/debug/<name>.elf` keeps the symbols
+for gdb. The small commands in the module area — `hello`, `ls`, `cat`, `rm`
+and `cp` — print with newlib's integer-only `iprintf()`, which leaves out the
+floating point formatter and the 22 KB it costs.
+
+#### Writing a program
+
+A program is a directory under `user/`, and every `.c` file in it is part of
+it:
+
+```c
+/* user/greet/greet.c */
+#include <stdio.h>
+#include <time.h>
+
+int main(int argc, char **argv)
+{
+    time_t now = time(NULL);
+
+    printf("Hello, %s. It is %s", argc > 1 ? argv[1] : "world", ctime(&now));
+    return 0;
+}
+```
+
+Its name goes into a list, either in the Makefile or from a fragment of its
+own under `mk/`, which the Makefile reads in sorted order after its own
+lists:
+
+```make
+# mk/greet.mk
+USER_DISK_PROGS += greet
+```
+
+Then `make bootdisk` — or `make run`, which builds the disk it attaches — puts
+it on the volume as `/BIN/GREET.ELF`, and `greet you` at the prompt prints the
+local time, because every program's environment carries the `TZ` rule the
+kernel's clock follows. The name has to fit into eight characters: the shell
+turns a typed word into an 8.3 path in `/BIN`. A command that should also work
+on a machine that cannot read its own disk goes into `USER_PROGS` in the
+Makefile instead, which makes it a boot module as well and costs it a share of
+the 2 MiB module area. A program that draws or speaks HTTPS names the library
+it needs in `USER_LIBS_<name>`, as `mk/gfx.mk` does for the desktop and
+`mk/net.mk` for `fetch`.
+
+What newlib and libtomatos support, what they do not — no `fork`, no signal
+delivery, no threads, no locales but "C", no servers, pipes or links yet — the
+compile flags and their reasons, and how to port a program are in
+[docs/libc.md](docs/libc.md).
+
+#### The system calls
+
+A call is `int 0x80` with the number in `eax`, up to five arguments in `ebx`,
+`ecx`, `edx`, `esi` and `edi`, and the result in `eax`. The numbers come in
+blocks, one per part of the system, with room left in each so that a call
+added later lands next to its relatives:
+
+| Numbers | What | Described in |
+|---|---|---|
+| 40–59 | files, directories and descriptors (60 reserved for `pipe`) | [docs/files.md](docs/files.md), [docs/processes.md](docs/processes.md) |
+| 64–69 | processes and time | [docs/processes.md](docs/processes.md) |
+| 70–75 | carried over from v0.7: exit, getpid, brk, getrandom, sysinfo, fsinfo | `abi/tomatos/abi.h` |
+| 80–88 | sockets and the name lookup (89–91 reserved for servers, 92–95 for UDP) | [docs/sockets.md](docs/sockets.md) |
+| 96–101 | windows for programs | [docs/windows.md](docs/windows.md) |
+| 102–106 | carried over from v0.7: the screen, the input and the console mirror, for the desktop | *A desktop in ring 3* below |
+
+A result of zero or more is success, and a negative one is `-errno`, with
+newlib's values — so libtomatos turns it into `errno` and `-1` with a
+negation and nothing else. The calls carried over from v0.7 have new numbers
+for exactly that reason: they used to answer private error codes, and now
+every call a program makes follows one convention. The legacy file and network
+calls — 11 to 13, 15 to 23, 31 and 32, the files by path and offset and the
+network handles in a table of the kernel's own — are **retired**. Their
+numbers answer `ENOSYS` and are never given to another call, because a v0.7
+program making one would then have its arguments read as something else.
+
+### Processes and the terminal
+
+**There is no `fork()` and no `exec()`.** A TomatOS process cannot copy
+itself; a program is started from a file by the kernel, with
+`spawnv(path, argv, envp, opts)`. That is all `posix_spawn()` needs, so
+libtomatos builds `posix_spawn()` and `posix_spawnp()` on it, and
+`posix_spawnp()` also finds `hello` as `/BIN/HELLO.ELF`, as the shell does.
+The child inherits every descriptor not marked close-on-exec, at the same
+numbers, and the spawn can install three of the parent's descriptors as its
+0, 1 and 2 — which is exactly what the file actions `adddup2` and `addopen`
+on 0 to 2 ask for. Anything the kernel cannot do is refused with `ENOTSUP`
+before anything is started, never quietly ignored.
+
+**Descriptors follow the POSIX model.** A program has up to 32. Each points at
+an open file description, which holds the position and the flags, so `dup()`
+and inheritance share a position — a parent and a child writing to one file
+interleave rather than overwrite — and two separate `open()` calls do not. A
+description goes away with its last descriptor, in whichever program that is:
+only then does a socket send its FIN or a window close.
+
+**`waitpid()` takes an exit record, not a zombie.** When a program ends,
+however it ends, the kernel writes a record into its parent and wakes it;
+nothing of the child stays in the task table. A parent keeps the last eight,
+so one that never waits loses old answers and nothing else. The status uses
+newlib's encoding: `exit(n)` is `WIFEXITED` with `n`, and a program that ended
+otherwise is `WIFSIGNALED` — `SIGINT` for Ctrl+C in the Terminal, `SIGSEGV`
+for a page fault, `SIGFPE` for a division by zero, and for `kill()` the signal
+it was sent. **`kill()` ends a program**, and that is all a signal does here:
+nothing is delivered asynchronously, no handler runs on behalf of another
+program, and no call is interrupted, so there is no `EINTR`.
+
+**A program starts with an environment.** Arguments and environment are on
+its stack, as above, and a program the shell starts gets `PATH=/BIN`,
+`HOME=/`, `TERM=tomatos` and `TZ=CET-1CEST,M3.5.0,M10.5.0/3` — the rule the
+kernel's own clock follows, so `localtime()` in a program and the desktop's
+menu bar agree. crt0 falls back to the same four when a program was given an
+empty environment.
+
+**The console is a terminal** with a line discipline, `src/kernel/tty.c`. In
+canonical mode, the default, a line is edited before a program sees it —
+Backspace, Ctrl+U, Ctrl+W, and Ctrl+D for the end of the file — and echoed.
+`tcsetattr()` and `cfmakeraw()` switch to raw mode, where `VMIN` and `VTIME`
+decide when `read()` returns, as POSIX describes them; that is how `fetch`
+sees a single key press while it waits. Enter is taken as the carriage return
+a real terminal sends and turned into `'\n'` by `ICRNL`, so a program that
+switches `ICRNL` off sees `'\r'` for Enter, as ported software that reads raw
+keys expects. There is one console and so one set of settings, and they go
+back to the defaults when the program that changed them ends, however it ends
+— a program that crashes in raw mode cannot leave the next one without echo
+and the shell without Ctrl+C.
+
+**`poll()` waits on any mix** of files, the console, sockets and windows, up
+to 64 at once, and `select()` is built on it. It needed one thing the rest of
+the kernel does not. Everywhere else a waiter tests its condition with
+interrupts off and then blocks, so no wake can fall in between; `poll()` asks
+sockets, which sit behind a lock that may sleep, so it has to ask with
+interrupts on. It reads a global count of wakes first, asks every descriptor,
+and blocks only if the count has not moved since — any wake in between sends
+it round again.
+
+**Two clocks**, both in milliseconds: `CLOCK_MONOTONIC`, the time since boot,
+which never steps, and `CLOCK_REALTIME`, read from the RTC once and then
+carried forward by the timer tick, because reading the RTC on every call would
+be slow and would give a clock that moves once a second. The two are compared
+at most once a minute and re-based only when they are more than two seconds
+apart.
+
+All of it, with the limits and the reasons, is in
+[docs/processes.md](docs/processes.md).
+
 ### Disk and filesystem
 
 `src/drivers/block/ata.c` talks to ATA/IDE drives with programmed I/O and LBA28 — no DMA,
 no PCI enumeration, no interrupt handler; the driver polls and masks the
 drive's interrupt. On top of it `src/fs/blockdev.c` presents a sector, whatever the hardware,
-and `src/fs/fat.c` reads and writes FAT12, FAT16 and FAT32 volumes.
+and `src/fs/fat.c` reads and writes FAT12, FAT16 and FAT32 volumes, long
+names and subdirectories included.
 
 `make disk` builds a 32 MB FAT16 image with mtools and puts the user
 programs plus a few text files on it; the run targets attach it as a hard
@@ -326,6 +630,63 @@ type string in the boot sector — that field is advisory and often wrong. And
 the root directory of FAT12/16 is a fixed area behind the FATs, not part of
 the cluster chain, unlike every subdirectory.
 
+### Files, directories and long names
+
+A program reaches the disk the way a POSIX program does: it opens a path,
+reads, writes and seeks the descriptor it gets, lists a directory with
+`opendir()` and `readdir()`, and has `mkdir()`, `rmdir()`, `rename()`,
+`unlink()`, `ftruncate()`, `fsync()` and `stat()`. A path is up to 1024 bytes,
+absolute or relative to the program's **working directory**, and the kernel
+normalises it before FAT sees it — `.` dropped, `..` taking the component
+before it — which is purely lexical, because there are no symbolic links that
+could make `a/b/..` mean anything other than `a`. The working directory is a
+string kept with the process, not something held open; a spawned program
+inherits it, and one started from the Terminal starts in `/`.
+
+**Long names are read and written.** At the system call interface a name is
+UTF-8, on the disk it is UTF-16, and `fat.c` converts both ways. Lookups
+ignore case and creation keeps it: `Readme.TXT` opens `README.txt`, and a file
+keeps the spelling it was created with. A name that is valid 8.3 and in one
+case per part — `hello.c`, `README.TXT` — is stored as an 8.3 entry alone,
+with the two bits Windows NT keeps in that entry to say which part is lower
+case, because a long name costs at least one more directory entry and the
+root directory of FAT12 and FAT16 cannot grow. Every other name gets its long
+name entries and an 8.3 alias built the way Windows builds one, so
+`Ein langer Name.txt` is also `EINLAN~1.TXT`, and a lookup matches either.
+The judge of all that is not our own tests: the smoke test has mtools read
+back a long name the kernel wrote, and then hands the volume to `fsck.fat`.
+
+**Every open file is one node.** All opens of the same file share one node in
+`fat.c`, found by where the file's directory entry sits on the disk, and the
+node holds the size and the first cluster — so a write through one descriptor
+is visible at once through every other, in every program, and in `stat()`,
+and no cached size can disagree with what somebody has just written. The node
+also remembers the cluster the last access reached. Before it did, every read
+or write at position *p* walked the cluster chain from the start to *p*, so
+reading a file of *n* clusters front to back cost about *n*²/2 lookups — and
+the program loader, which reads a program in pieces, paid that on every
+start. Sequential I/O now costs one lookup per cluster. The same key is why an
+open file cannot be removed or renamed (`EBUSY`): were its entry deleted, the
+next file created in that directory could take its place, and the open node
+would then write into somebody else's entry.
+
+**Timestamps.** FAT keeps local time with no zone, to two seconds. The kernel
+stamps a file with its own local time, Central European with EU summer time,
+and `stat()` converts the stamp back to UTC with the same rule, so
+`localtime(&st.st_mtime)` in a program shows what the desktop's clock showed
+when the file was written. `st_ctime` is the creation time: FAT keeps no
+status-change time, and of the three times it does keep, the creation time
+is the one that would otherwise be lost.
+
+There is no journal. What protects the volume is the order of the writes —
+the directory entry is the commit point (see *Writing to the disk*), and a new
+name's long entries go out before its 8.3 entry — so a power cut leaves at
+worst clusters that belong to nobody, long name entries with no 8.3 entry
+behind them, which every driver ignores, or a file with two names after an
+interrupted rename, never one with none.
+[docs/files.md](docs/files.md) has the rest: every flag and error, what
+`stat()` reports field by field, how `rename()` maps onto FAT, and the limits.
+
 ### A desktop in ring 3
 
 TomatOS boots into a desktop modelled on macOS: a slim translucent **menu
@@ -340,7 +701,7 @@ The apps are the ones a small machine can honestly offer:
 
 | App | What it does |
 |---|---|
-| Files | The startup disk as a list — back and forward, a sidebar of places, name, size and kind, a status bar with the free space. Read only. |
+| Files | The startup disk as a list, into its subfolders and with long names — back and forward, a sidebar of places, folders first and then names in order regardless of case, size and kind (by the last extension), a status bar with the count and the free space. Read only. |
 | Calculator | The four operations, ±, %, operator precedence, nine digits, keyboard and mouse. |
 | Clock | The time with seconds, the date, the time zone, the uptime. |
 | Activity | Memory, kernel heap, tasks, system calls — and the desktop's own frame statistics. |
@@ -359,18 +720,26 @@ Text mode never starts it, so `make run` and a shift-held boot go straight to
 the prompt, and so does `nogui` on the kernel command line — the ISO's GRUB
 menu has a second entry with it.
 
-The kernel's part is three calls for the screen and the input, plus two that
-exist for the menu bar and the About window:
+Other programs can put up windows of their own on it, and the desktop shows
+them beside its apps through four more calls that only the holder of the
+screen may make — see *Windows for programs* below.
+
+The kernel's part is three calls for the screen and the input, plus one that
+exists for the menu bar's network item, Activity and the About window, all
+from `<tomatos/sys.h>`:
 
 ```
-sys_mapfb(&info)     take the screen; address, geometry and pixel format
-sys_unmapfb()        give it back, the kernel repaints its console
-sys_input(&ev, ms)   the next keyboard or mouse event, blocking
-sys_time(&dt)        the wall clock, already in local time (CET/CEST)
-sys_info(&si)        memory, heap, tasks, network, version
+tos_fb_map(&info)          take the screen; address, geometry and pixel format
+tos_fb_unmap()             give it back, the kernel repaints its console
+tos_input(&ev, ms)         the next keyboard or mouse event, blocking
+tos_sysinfo_get(&si, n)    memory, heap, tasks, network, version
 ```
 
-**`sys_mapfb` is the first call here that puts hardware into a ring 3 address
+The clock in the menu bar needs no call of its own any more: it is `time()`
+and `localtime_r()` from the C library, with the `TZ` rule every program's
+environment carries.
+
+**`tos_fb_map` is the first call here that puts hardware into a ring 3 address
 space.** What comes back is a window onto the graphics card: writes change the
 monitor immediately, there is no clipping and no compositing, and a program
 holding it can draw anywhere. That is the point. What it must not be able to
@@ -383,7 +752,7 @@ different cacheability is architecturally undefined.
 
 It is an **ownership transfer**, not just a mapping. The kernel's console is on
 that screen too, so `fbcon_suspend()` takes it and `fbcon_resume()` gives it
-back with a full repaint; a second caller gets `SYS_EBUSY`. The console keeps
+back with a full repaint; a second caller gets `EBUSY`. The console keeps
 its shadow buffer up to date while suspended, so everything printed meanwhile
 appears in order afterwards — verified by counting colours in a screenshot:
 during a suspension the image contains exactly the three colours the other
@@ -395,20 +764,23 @@ fault, on `taskmgr -k` and on pid reuse — all four confirmed on screen, with
 the console and its full boot log back each time.
 
 Keyboard and mouse share **one** event queue, because a program with a pointer
-and a keyboard has to wait for whichever comes first, and this kernel cannot
-wait on two things at once.
+and a keyboard has to wait for whichever comes first, and when the desktop was
+written this kernel could not wait on two things at once. `poll()` can now;
+the desktop still waits in `tos_input()`, which the kernel also wakes when a
+program's window has something to report.
 
 #### The shell runs beside the desktop
 
 The shell waits for a program it started — 30 seconds at most, then it goes
 back to its prompt and leaves the program running — **except for one that
-takes the screen**: from the moment the desktop has the framebuffer, the shell
-stops waiting for it, prints its prompt and goes on reading. Not from the
-keyboard, which is the desktop's, but from the desktop's **Terminal**:
+takes the screen or puts up a window**: from the moment the desktop has the
+framebuffer, the shell stops waiting for it, prints its prompt and goes on
+reading. Not from the keyboard, which is the desktop's, but from the
+desktop's **Terminal**:
 
 ```
-sys_conread(&pos, buf, len)   what the console printed after pos
-sys_conwrite(keys, len)       keys for the console; the screen's owner only
+tos_con_read(&pos, buf, len)   what the console printed after pos
+tos_con_write(keys, len)       keys for the console; the screen's owner only
 ```
 
 Everything the console prints also goes into a 32 KiB ring as a byte stream —
@@ -417,7 +789,7 @@ screen as `ESC [ 2 J ESC [ H` — and the Terminal is a small emulator for
 exactly that: an 80-column grid with its own wrapping, the console's sixteen
 colours, its 8x16 font, 1000 lines of scrollback and a scroll bar. It reads
 from the start of the ring when it opens, so the first look shows the boot.
-Its keys go to the console with `sys_conwrite`, into a queue that the
+Its keys go to the console with `tos_con_write`, into a queue that the
 console's `getch()` reads instead of the keyboard while somebody else has the
 screen; the shell echoes them, and the echo comes back through the stream.
 
@@ -487,9 +859,10 @@ them. Pictures are premultiplied ARGB.
 
 The **Calculator** gets the same treatment and is better for it: numbers are a
 decimal mantissa in a 64-bit integer and a power of ten, so 0.1 + 0.2 is 0.3
-and not 0.30000000000000004, and 1/3 shows 0.333333333. 64-bit division would
-be a call into libgcc, which is not linked, so `u64_divmod()` in
-`user/lib/lib.c` does it.
+and not 0.30000000000000004, and 1/3 shows 0.333333333. 64-bit division is a
+call into libgcc; when this was written libgcc was not linked and a
+shift-and-subtract helper did it, and now that every program links libgcc,
+`/` and `%` are what they look like.
 
 #### Text and pictures are generated once and committed
 
@@ -509,7 +882,9 @@ and written out as C next to the fonts. The output is committed, so building
 needs neither Python nor Pillow; `make assets` regenerates it (it downloads
 the pinned Inter release once, checked by SHA-256) and `make assets
 PREVIEW=dir` also writes contact sheets to look at. All of it comes to about
-340 KB of initialised data, which is why the module area is now a mebibyte.
+340 KB of initialised data, which is why the module area grew to a mebibyte —
+and newlib, whose stdio and `printf` every program now carries, is why it is
+two.
 
 #### Two languages, and room for more
 
@@ -592,6 +967,59 @@ the dock but never above the menu bar. The layout was checked at 1920x1080,
 
 **A framebuffer needs a loader that supplies one.** `make run` does not, so
 it boots to the prompt; the desktop is `make run-bootdisk` or `make run-iso`.
+
+#### Windows for programs
+
+For a long time the only program that could draw was the one holding the
+whole screen, and the only windows were the ones compiled into it. Now any
+program can have a window of its own on the desktop. The desktop still
+decides where the window goes, what is in front and who gets the keys — and
+no program can take it down by crashing.
+
+**A window is memory shared by two address spaces.** The program gets a
+buffer of zeroed frames, one `uint32_t` per pixel in XRGB8888, and draws into
+it whenever it likes; the desktop maps the same frames read-only. When the
+program says which rectangle changed, the desktop learns it from the kernel,
+copies that rectangle out of its own mapping onto the screen, and posts
+`TOS_EV_FRAME` once the picture is there — the program's cue to draw the next
+one. So nothing is copied in the kernel, only notices and events cross, and
+the desktop keeps no copy of the picture: the program's buffer *is* the
+picture, and the desktop repaints from it whenever that part of the screen
+needs repainting. A program that waits for `TOS_EV_FRAME` never draws faster
+than the desktop can show, and a busy desktop slows it down instead of
+collecting pictures nobody will see. Keys, mouse buttons, focus, the close
+button and the frame notice come back through a descriptor, which the
+program reads and can `poll()` together with everything else. The close
+button is a request, not an order: a program with unsaved work may ask first.
+
+`twin`, in libtomatos with its header in `<tomatos/twin.h>`, is the small
+layer a program uses for that — `twin_open()`, `twin_damage()`,
+`twin_next_event()`, which waits in `poll()` — with no heap and no `errno`.
+`wdemo` is the example: type `wdemo` in the Terminal, or choose *New Demo
+Window* from the File menu. The Terminal gets its prompt back as soon as the
+window exists, so typing it twice gives two. `c` in the window makes it write
+through a null pointer on purpose.
+
+**Why a crash cannot take the desktop with it.** Either side can die at any
+moment — a page fault, `kill()`, Ctrl+C — and the cleanup then runs in
+another task, the reaper, in the kernel's address space. Editing a dead
+task's page tables from there would write into a page directory the reaper
+may free a moment later, so the rule is that **a task maps and unmaps pages
+only in its own address space**. Every mapping is recorded with the task and
+the space it lives in, the frames are reference-counted, and they go back to
+the memory manager with the last reference, whoever drops it. The desktop's
+own mapping stays valid until the desktop takes it down, and nothing in the
+desktop ever pointed into the program, so it cannot tell a crash from a quit
+and does not need to: the window closes, and the desktop carries on. It works
+the other way round too. When the desktop ends, the windows and their
+programs live on, every program is told that nobody shows its window, and the
+next desktop takes them over.
+
+There are at most 16 windows with 16 MiB of pixels between them, and the
+desktop shows eight at a time; a ninth waits for a slot and appears when one
+frees up. Program windows are listed in the Window menu, not in the dock.
+[docs/windows.md](docs/windows.md) has the calls, the events, the desktop's
+side and a minimal program.
 
 ### USB
 
@@ -1037,8 +1465,12 @@ pixels means *reading* an uncached framebuffer. The framebuffer is never read.
 
 FAT is no longer read only. `fetch -o page.txt example.com` keeps what it
 downloaded, `cp` copies and `rm` removes — all three are ring 3 programs in
-`/BIN`, working through four system calls that mirror the read side exactly: a
-path, an offset and a length, and no file descriptor anywhere.
+`/BIN`. They started out on four system calls that mirrored the read side: a
+path, an offset and a length, and no file descriptor anywhere. Those calls
+are retired; since v0.8 the programs open a descriptor and write through it,
+and the driver underneath gained directories, renames and long names (see
+*Files, directories and long names*). What follows is about the driver, and
+it holds for all of that.
 
 **This is the first code in the kernel that can destroy data.** Everything
 before it was additive: a wrong packet is dropped, a wrong pixel overwritten,
@@ -1056,7 +1488,13 @@ files describe the same sectors. **Shrinking** is the mirror: the directory
 entry first, then the release, because an entry claiming a size the chain no
 longer backs sends a reader off the end. **Growing** commits last: data, then
 chain, then entry. And a cluster is marked used before anything is written
-into it, and zeroed before it is linked.
+into it, and zeroed before it is linked. The operations that came later follow
+the same rule: a new name's long entries are written before its 8.3 entry,
+`mkdir` prepares the new directory's cluster before the parent's entry points
+at it, and a `rename` that cannot be done in place creates the new name
+before it removes the old one — so an interruption leaves a file with two
+names, never one with none. The comment near the top of `src/fs/fat.c`
+numbers the rules one by one.
 
 **Both FAT copies** are written, backups first and the primary last, because
 the primary is what every reader uses — a failure part way then leaves the
@@ -1078,7 +1516,9 @@ volumes this driver wrote, with the FAT copies byte identical, and it was
 confirmed that it does detect a deliberately introduced mismatch, so "clean"
 means something. Under 120 injected write failures there were zero cross-links
 and zero out-of-range clusters; the only residues were unreferenced clusters,
-which is the benign side of the trade above.
+which is the benign side of the trade above. Every smoke test now ends the
+same way: once QEMU has quit, the volume the guest created, wrote, renamed
+and deleted on goes to `fsck.fat -n`.
 
 Timestamps are written only when the CMOS clock reads plausibly. A zero date
 is legal and every tool renders it; a *wrong* one is worse than none, because
@@ -1219,9 +1659,9 @@ fetch 10.0.2.2 /index.html 8080
 ```
 
 `fetch` is **not a shell command** — it is `/BIN/FETCH.ELF`, a ring 3 program
-that opens the connection itself through system calls, and speaks HTTPS (see
-*HTTPS* below). `netstat` shows what is
-open, which is the kernel's business and stays in the kernel.
+that opens the connection itself through a socket, and speaks HTTPS (see
+*HTTPS* below). `netstat` shows what is open, which is the kernel's business
+and stays in the kernel.
 
 `lspci` lists what the bus enumeration found — the command to run when the
 card is not detected. `arp` shows the cache, `ifconfig` without arguments the
@@ -1434,12 +1874,14 @@ accepting an address for a name nobody asked about. The reported TTL is the
 minimum along the chain.
 
 **A truncated reply is reported, not used.** The TC bit means the answer did
-not fit and the protocol wants the query repeated over TCP; there is no TCP
-here, and what arrived is the beginning of an answer rather than a short one.
+not fit and the protocol wants the query repeated over TCP; the resolver does
+not speak DNS over TCP, and what arrived is the beginning of an answer rather
+than a short one.
 
 Matching a reply uses the id, the ephemeral source port, the server address and
-the echoed question. With no random source on this machine that is roughly 30
-bits of material, and the code says so plainly rather than implying more.
+the echoed question. The id and the port are drawn from the kernel's random
+generator, and they come to roughly 30 bits an off-path forger has to guess —
+the code says so plainly rather than implying more.
 
 #### TCP
 
@@ -1507,19 +1949,40 @@ DHCP's RENEWING and REBINDING states (a lease is renewed by asking again from
 the start), RELEASE, DECLINE, AAAA and everything but A records,
 reverse lookups, and any form of fragment reassembly.
 
-#### Calls that do not wait
+#### Sockets
 
-The five network calls block by default, each with a timeout of its own —
-the simplest shape for a program that does one thing at a time. A program
-with an event loop calls `sys_netopt(SYS_NETOPT_NOWAIT, 1)` once, and from
-then on they answer `SYS_EAGAIN` instead of sleeping: `sys_resolve` starts or
-continues a lookup, `sys_connect` returns the handle as soon as the SYN is
-out, `sys_send` and `sys_recv` take and give what they can. `sys_netstate`
-says what a connection is doing in between — connecting, open, closed by the
-peer, or over, and if over whether by a reset — and how much can be read and
-written right now.
+A program reaches TCP through **BSD sockets**, and a socket is a descriptor
+like any other: `read()`, `write()`, `close()`, `poll()`, `dup()` and
+inheritance by a spawned program work on it unchanged. The constants are
+Linux's and the kernel's address structure is `struct sockaddr_in` byte for
+byte, so libtomatos mostly passes `socket()`, `connect()`, `send()`,
+`recv()`, `shutdown()` and the socket options straight through. They replaced
+a set of network calls of the kernel's own — small handles into a table, with
+an option bit for not waiting — which are retired.
 
-Three changes underneath made that possible:
+A socket blocks by default, the simplest shape for a program that does one
+thing at a time. A program with an event loop makes it non-blocking
+(`SOCK_NONBLOCK`, `O_NONBLOCK` or `FIONBIO`) and from then on `connect()`
+answers `EINPROGRESS` as soon as the SYN is out, `send()` and `recv()` take and
+give what they can and answer `EAGAIN` for the rest, and `poll()` says when to
+try again: `POLLOUT` once a connect has finished either way, with the outcome
+in `SO_ERROR`. That is how `fetch` waits for the server and for a key press
+at once. The name lookup is the exception. `getaddrinfo()` returns a numeric
+address or the first IPv4 address the kernel's resolver finds, and that
+lookup **blocks**, up to about ten seconds when nobody answers; a program that
+must not block resolves before it starts waiting on anything else.
+
+**How a socket closes says what happened.** `close()` of the last descriptor
+sends a FIN and returns; the kernel finishes the close on its own, through
+the retransmissions, the peer's FIN and `TIME_WAIT`. A program that exits
+without closing gets the same graceful close, so it can write its answer and
+exit. A program that is *aborted* — a fault, `kill()`, Ctrl+C — has its
+connections reset instead, because a FIN would tell the peer the transfer
+went well when it was cut off. A `close()` that leaves data unread in the
+receive buffer resets as well: the peer is sending into a connection nobody
+will read, and a FIN would tell it the transfer went fine.
+
+Three changes underneath made calls that do not wait possible:
 
 - **TCP's timers run without a caller.** Retransmissions and the timeouts of
   a close used to run only inside a network call, so a program that stopped
@@ -1530,13 +1993,15 @@ Three changes underneath made that possible:
   well it would have become routine. Every public entry takes a sleeping,
   recursive lock keyed on the task, which is taken over from a task that
   died holding it. The resolver belongs to one task at a time.
-- **`sys_close` does not wait.** It sends the FIN and hands the handle back;
-  the kernel finishes the close on its own. It used to wait for the peer's
-  FIN, which cost two seconds and a reset against every server that keeps
-  connections open.
+- **Closing does not wait.** It used to wait for the peer's FIN, which cost
+  two seconds and a reset against every server that keeps connections open.
 
-There are eight connections now, each with a 32 KiB receive buffer — still
-below 64 KiB, so still no window scaling.
+There are eight connections in the whole system, each with a 32 KiB receive
+buffer — still below 64 KiB, so still no window scaling — and a 4 KiB send
+buffer. These are client sockets: `bind()`, `listen()` and `accept()` answer
+`ENOSYS`, their numbers reserved for the SSH work, and there is no UDP and no
+IPv6. [docs/sockets.md](docs/sockets.md) has every call, error and option,
+and what `poll()` reports in each state.
 
 ### HTTPS
 
@@ -1551,8 +2016,8 @@ TLS is **BearSSL 0.6**, vendored unmodified in `third_party/bearssl` —
 built as an archive. It suits a system like this one exactly: it allocates
 nothing, needs five functions from the C library, and does no I/O of its own.
 The caller moves records between the engine and the socket, which is what
-lets `user/lib/tls/tls.c` drive it over the calls that do not wait, so a
-handshake never holds a program inside a system call.
+lets `user/lib/tls/tls.c` drive it over a non-blocking socket, so a handshake
+never holds a program inside a system call.
 
 What is offered is chosen for what servers pick today rather than taken
 whole: TLS 1.2, ECDHE with RSA or ECDSA certificates, ChaCha20-Poly1305 and
@@ -1620,10 +2085,11 @@ x86-32 a ring 0 fault does not switch stacks, so the machine triple-faults and
 resets — still far better than corrupting a page table and continuing.
 
 **`ls` and `cat` are programs now**, `/BIN/LS.ELF` and `/BIN/CAT.ELF`. They
-were pure filesystem formatting, and `SYS_READDIR`, `SYS_STAT` and `SYS_READ`
-do everything they need. The immediate saving is small — what left is largely
-balanced by the machinery that arrived — but that machinery is a one-off, and
-the next command to leave subtracts cleanly.
+were pure filesystem formatting, and a handful of file calls did everything
+they needed — the path-and-offset calls then, `opendir()`, `readdir()`,
+`stat()` and `read()` on a descriptor since v0.8. The immediate saving was
+small — what left was largely balanced by the machinery that arrived — but
+that machinery is a one-off, and the next command to leave subtracts cleanly.
 
 **What deliberately stays.** Most of the shell cannot move and should not:
 `page` walks page tables, `mem` drives the allocators, `user` is a ring 3
@@ -1706,20 +2172,35 @@ src/            kernel sources, grouped by subsystem
   video/          text console, framebuffer console, drawing, fonts
   drivers/        one directory per bus: block, input, bus, usb, net
   include/        own headers, deliberately flat -- see below
+abi/            the system call contract the kernel and the programs share:
+                tomatos/abi.h, numbers, structures and constants only
 user/           ring 3 programs, one directory each
-  include/        the headers a program may see, and the whole of its world
-  lib/            the C library every program links, plus opt-in ones
+  include/        tomatos/: the headers for TomatOS's own interfaces --
+                  sys.h (the raw calls), twin.h, gfxlib.h, http.h, tls.h
+  libc-include/   the POSIX headers newlib's generic target lacks:
+                  sockets, netdb, poll, termios, ioctl and a few more
+  lib/            what programs link besides newlib
+    crt/            crt0, every program's entry point
+    tomatos/        libtomatos: newlib's system calls, the POSIX functions
+                    newlib has none of, and twin, for a window of one's own
+    gfx*.c          libgfx, the drawing library of the desktop and wdemo
     fonts/          generated by tools/gen-assets.py, committed
     http/           URLs, the HTTP request and the response parser
     tls/            BearSSL driven without waiting, and the root
                     certificates generated by tools/gen-trust-anchors.py
   gui/            the desktop: window manager, menus, dock, desktop, apps,
                   and the Terminal with its copy of the console's font
+  user.ld         the programs' linker script
 linker.ld       linker script, loads at 1 MiB
+mk/             make fragments, one per part of the system: its programs,
+                the libraries only they link, and newlib
 boot/           the GRUB-free boot chain: stage 1, stage 2, VBE, layout
 tools/          scripts the Makefile invokes that are too long to be recipes
+  docker/         the build container, and the package list CI installs too
+  smoke_steps/    the smoke test's checks, one file per part of the system
 docs/           prose that does not belong in this file
-third_party/    code by others, unmodified: BearSSL
+third_party/    code by others, unmodified: BearSSL; for newlib, which the
+                build downloads, only the notes on how it is configured
 sysroot/        static contents of the disk image, named as they appear on it
 bin/            the original GRUB Legacy floppy image (template, never modified)
 legacy/         the 2011 Windows toolchain (DJGPP, VFD) and its batch files
@@ -1735,5 +2216,6 @@ verified that way: all seven user programs came out byte-identical, and the
 kernel differed only by 40 bytes of alignment padding from the changed link
 order, with the same symbols and the same `.text`, `.rodata` and `.data`.
 
-Sources are UTF-8 with LF. The build uses `-std=gnu89`; under newer standards
-the implicit declarations of the original code become hard errors.
+Sources are UTF-8 with LF. The kernel is built with `-std=gnu89`; under newer
+standards the implicit declarations of the original code become hard errors.
+The programs are new code or ported code, and are built with `-std=gnu11`.
