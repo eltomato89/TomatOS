@@ -108,6 +108,17 @@
 #define SYS_GETRANDOM   29       /* getrandom(buf, len) -> bytes               */
 #define SYS_RANDOM_MAX  256
 
+/* A program's heap: the pages from the end of its image up to the BREAK.
+*  brk(0) answers the current break; brk(addr) moves it there, mapping fresh
+*  zeroed pages or handing pages back, and answers the new break or
+*  SYS_ENOMEM. The break is a user address and may be above 2 GiB, so the
+*  result is to be read unsigned -- the error codes are the only values in the
+*  top 16 bytes of the address space, which is kernel half and never a break.
+*
+*  Mapped at once, never on a page fault: nothing in this kernel maps on a
+*  fault, and every system call that takes a buffer wants it present. */
+#define SYS_BRK         30       /* brk(addr) -> break                         */
+
 /* Error returns. Negative so a valid result stays distinguishable. */
 #define SYS_ENOSYS       (-1)    /* no such call number                        */
 #define SYS_EFAULT       (-2)    /* argument pointer outside the caller's reach */

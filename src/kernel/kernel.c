@@ -1414,6 +1414,10 @@ int kernel(uint32_t magic, multiboot_info *mbi_phys)
 	task_console = taskmgr_add_task( main, "CONSOLE", TASK_PRIORITY_REALTIME );
 	taskmgr_task_start(task_console);
 
+	/* After the console, so the console keeps the slot it always had. The
+	*  reaper gives a program's memory back the moment it ends (tasks.c). */
+	taskmgr_start_reaper();
+
 	/* Nothing this function created has been runnable until now -- see the
 	*  block above boot_handed_over in tasks.c. This is the line that hands
 	*  the machine over, and it is the last one on purpose: after it the very

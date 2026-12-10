@@ -931,14 +931,18 @@ void vmm_destroy_space(addrspace_t space)
 
 		table = table_of(dir[di]);
 
-		/* Every frame this table maps is a frame the task owns - the
-		*  user half is never used for shared or memory mapped pages in
-		*  this kernel, so giving them all back is right. */
+		/* Every frame this table maps is a frame the task owns, with
+		*  one exception the entry itself names: PAGE_NOFREE marks a
+		*  frame that was lent -- the framebuffer SYS_MAPFB maps, a page
+		*  the shell hands a demo task -- and only its mapping goes. Since
+		*  the reaper frees a space the moment its task ends, the lender
+		*  may well still be using the frame. */
 		for (ti = 0; ti < PAGE_ENTRIES; ti++)
 		{
 			if (!(table[ti] & PAGE_PRESENT)) continue;
 
-			pmm_free_frame((void *)(table[ti] & PAGE_ADDR_MASK));
+			if (!(table[ti] & PAGE_NOFREE))
+				pmm_free_frame((void *)(table[ti] & PAGE_ADDR_MASK));
 			table[ti] = 0;
 			if (pages_mapped > 0) pages_mapped--;
 		}

@@ -26,19 +26,30 @@
 *  page fault report readable, since the faulting address alone names the slot
 *  - and it survives a task deciding to share memory with another one later.
 *
-*  Every task owns an 8 KiB slot of which only the upper 4 KiB are mapped. The
-*  unmapped lower half is a guard page: a task that runs its stack over the
-*  edge hits a page fault instead of silently scribbling into the stack of the
-*  task below it. The topmost page (0xBFFFF000) is left out for the same reason
-*  at the other end.
+*  Every task owns a 68 KiB slot: 64 KiB of stack at the top, all of it
+*  mapped, and one unmapped page at the bottom. That page is a guard: a task
+*  that runs its stack over the edge hits a page fault instead of silently
+*  scribbling into the stack of the task below it. The topmost page
+*  (0xBFFFF000) is left out for the same reason at the other end.
 *
 *      slot i:  [ TOP - (i+1)*SLOT , TOP - i*SLOT )
-*                 \___ guard ____/ \____ stack ___/
+*                 \_ guard _/ \________ stack ________/
 *
-*  With MAX_TASKS = 64 the whole region spans 512 KiB, from 0xBFF80000 up to
-*  0xBFFFF000 - far away from anything else the kernel maps. */
+*  The stack used to be ONE page, and every program in user/ was written
+*  around that: no large locals, every buffer in the bss. That is a fine
+*  discipline and a wall for anything ported -- a TLS library or a layout
+*  engine recurses and keeps kilobytes on the stack as a matter of course.
+*  64 KiB is what such code expects without being generous, and it is mapped
+*  up front rather than on demand, because nothing in this kernel maps on a
+*  page fault: every fault is fatal (isrs.c), and the system call checks want
+*  present pages. Sixteen frames per task, which a 64 MB machine affords.
+*
+*  With MAX_TASKS = 64 the whole region spans 4.25 MiB, from 0xBFBBF000 up to
+*  0xBFFFF000 - far above the framebuffer window at 0xB0000000 and far away
+*  from anything else the kernel maps. */
 #define USER_STACK_REGION_TOP  0xBFFFF000u
-#define USER_STACK_SLOT_SIZE   0x2000u          /* 4 KiB stack + 4 KiB guard */
+#define USER_STACK_PAGES       16u              /* 64 KiB of stack          */
+#define USER_STACK_SLOT_SIZE   ((USER_STACK_PAGES + 1u) * 0x1000u)  /* + guard */
 
 static int current_task = -1;
 
@@ -148,6 +159,16 @@ static addrspace_t task_space[MAX_TASKS];
 static addrspace_t pending_space;
 
 static struct regs* task_states[MAX_TASKS];
+
+/* A program's heap, as SYS_BRK grows and shrinks it (syscall.c does the
+*  mapping). task_brk_base is where the loaded image ends, rounded up to a
+*  page, and the lowest the break may ever go; task_brk is the break itself,
+*  exact to the byte, with every page below it mapped. Both 0 for a task
+*  that has no image -- a kernel task, or one of the shell's ring 3 demos --
+*  and SYS_BRK refuses those. Set once by the loader, then only by the task
+*  itself, so no lock: a task's own system call is the only writer. */
+static uint32_t task_brk_base[MAX_TASKS];
+static uint32_t task_brk[MAX_TASKS];
 
 /* Each task's FPU and SSE registers, while it is not the one running (see
 *  cpu.c for why programs have them at all). 32 KiB for 64 slots, in the bss
@@ -672,10 +693,15 @@ static uint32_t user_stack_top(int slot)
 	return USER_STACK_REGION_TOP - (uint32_t) slot * USER_STACK_SLOT_SIZE;
 }
 
-/* Gives a slot a user stack inside the given address space: one physical
-*  frame, mapped user readable and writable at the slot's fixed virtual
-*  address. Returns the initial user esp, or 0 if no frame was left or the
-*  mapping failed.
+/* Gives a slot a user stack inside the given address space: USER_STACK_PAGES
+*  physical frames, mapped user readable and writable below the slot's fixed
+*  top. Returns the initial user esp, or 0 if no frame was left or a mapping
+*  failed.
+*
+*  A failure part way leaves the pages mapped so far in the space, and that is
+*  deliberate: the caller destroys the space on failure, and the space takes
+*  every frame mapped into it along. A second list of them here could only
+*  free them twice.
 *
 *  The space is brand new and not the active one, so the mapping goes in with
 *  vmm_map_in() and the page cannot be written through its user address - it
@@ -686,36 +712,44 @@ static uint32_t user_stack_create(int slot, addrspace_t space)
 {
 	void*    frame;
 	uint32_t page;
+	uint32_t i;
 
-	page = user_stack_top(slot) - PAGE_SIZE;
-
-	frame = pmm_alloc_frame();
-	if(frame == 0) return 0;
-
-	if(vmm_map_in(space, page, (uint32_t) frame, PAGE_PRESENT | PAGE_WRITE | PAGE_USER) != 0)
+	for(i = 1; i <= USER_STACK_PAGES; i++)
 	{
-		pmm_free_frame(frame);
-		return 0;
-	}
+		page = user_stack_top(slot) - i * PAGE_SIZE;
 
-	/* The pmm hands out frames uncleared, so the new task would start out
-	*  looking at whatever the previous owner of this frame left behind - and
-	*  it could read it from ring 3. Wipe it before the task ever sees it.
-	*  Every frame the pmm knows about lies inside the direct mapping, so
-	*  P2V() is valid here. */
-	memset(P2V((uint32_t) frame), (char) 0, (size_t) PAGE_SIZE);
+		frame = pmm_alloc_frame();
+		if(frame == 0) return 0;
+
+		if(vmm_map_in(space, page, (uint32_t) frame, PAGE_PRESENT | PAGE_WRITE | PAGE_USER) != 0)
+		{
+			pmm_free_frame(frame);
+			return 0;
+		}
+
+		/* The pmm hands out frames uncleared, so the new task would start
+		*  out looking at whatever the previous owner of this frame left
+		*  behind - and it could read it from ring 3. Wipe it before the task
+		*  ever sees it. Every frame the pmm knows about lies inside the
+		*  direct mapping, so P2V() is valid here. */
+		memset(P2V((uint32_t) frame), (char) 0, (size_t) PAGE_SIZE);
+	}
 
 	return user_stack_top(slot);
 }
 
-/* Hands a slot's address space back, with it the user stack frame and the
+/* Hands a slot's address space back, with it the user stack frames and the
 *  page tables of the user half. Called when a slot is recycled: a ring 0 task
 *  moving in has no business with ring 3 memory, and a new ring 3 task gets a
 *  space of its own rather than inheriting the dead task's.
 *
+*  Usually there is nothing left to do here: the reaper below has handed the
+*  space back the moment the task ended. This is the fallback for a slot it
+*  did not get to -- no reaper task, or a slot recycled before it ran.
+*
 *  The one case that needs care is a task that killed itself. Nothing frees
 *  anything at abort time - the slot and everything in it deliberately stay
-*  around until somebody recycles them - and by then the scheduler has long
+*  around until the reaper or a recycling gets to it - and by then the scheduler has long
 *  since elected another task and moved CR3 with it, so the space is cold and
 *  goes away here and now. But the corner case exists where the aborted task
 *  is still the current one: it aborted itself and has not been preempted yet,
@@ -761,6 +795,97 @@ static void reap_pending_space(void)
 
 	vmm_destroy_space(pending_space);
 	pending_space = 0;
+}
+
+/* --- The reaper -----------------------------------------------------------
+*
+*  WHY A DEAD PROGRAM'S MEMORY USED TO OUTLIVE IT. Everything above frees a
+*  slot's address space when the slot is RECYCLED, and find_free_slot() picks
+*  a never used slot before a dead one. So a program that exited kept its
+*  image, its bss, its stack and its page tables allocated until some 60 more
+*  tasks had been started. With programs of a few hundred kilobytes nobody
+*  noticed. The desktop holds 17 MB of bss, and programs now have a heap that
+*  grows on demand; a machine that runs the desktop twice would be out of
+*  memory on the third start.
+*
+*  WHY IT CANNOT BE FREED WHERE THE TASK ENDS. taskmgr_task_exit() and
+*  taskmgr_task_abort() run on the dying task's own kernel stack with its
+*  address space still in CR3, and vmm_destroy_space() rightly refuses to
+*  pull a directory out from under the processor reading it. An abort also
+*  arrives from the exception handler, in interrupt context, where the pmm
+*  must not be entered. The pending_space parking above holds one space,
+*  which was enough while releases only happened at recycling and is not when
+*  every exit would park one.
+*
+*  SO A TASK DOES IT. The reaper runs in the kernel's address space, so no
+*  dead task's directory is ever in CR3 while it works. It sleeps on the exit
+*  channel, which taskmgr_task_exit() and taskmgr_task_abort() both wake, and
+*  on every wake hands back the space of each slot that has ended. The space
+*  is taken out of task_space[] with interrupts off and destroyed afterwards,
+*  so nothing that looks a task's space up -- taskmgr_task_space(), the
+*  screen and the shell's demo pages, which compare against it before they
+*  touch a directory -- can find it half destroyed. A timeout backs the wake
+*  up: taskmgr_killall() wakes nobody, and a missed wake should cost a second
+*  rather than the memory.
+*
+*  What is not the space's to free is marked PAGE_NOFREE where it is mapped
+*  (the framebuffer, the shell's demo pages), and vmm_destroy_space() leaves
+*  those frames alone. Kernel stacks are not the reaper's business: a task
+*  killed in the middle of a system call has that call's frames on its kernel
+*  stack, and those go when the slot is recycled, as before. */
+#define REAPER_BACKSTOP_MS	1000
+
+static void reap_dead_spaces(void)
+{
+	addrspace_t space;
+	unsigned long flags;
+	int slot;
+	int state;
+
+	for(slot = 0; slot < MAX_TASKS; slot++)
+	{
+		space = 0;
+
+		__asm__ __volatile__ ("pushfl; popl %0; cli" : "=r" (flags) : : "memory");
+		state = tasks[slot].state;
+		if((state == TASK_STATE_EXITED || state == TASK_STATE_ABORTED) &&
+		   task_space[slot] != 0 && slot != current_task &&
+		   task_space[slot] != vmm_current_space())
+		{
+			space = task_space[slot];
+			task_space[slot] = 0;
+		}
+		__asm__ __volatile__ ("pushl %0; popfl" : : "r" (flags) : "memory", "cc");
+
+		if(space != 0)
+			vmm_destroy_space(space);
+	}
+}
+
+static void reaper_task(void)
+{
+	for(;;)
+	{
+		/* No condition in the task_wait() idiom's sense: the loop below IS
+		*  the test, and a wake for a task that has nothing to give back
+		*  costs one pass over 64 states. */
+		task_wait(taskmgr_exit_channel(), REAPER_BACKSTOP_MS);
+		reap_dead_spaces();
+		reap_pending_space();
+	}
+}
+
+void taskmgr_start_reaper(void)
+{
+	int pid;
+
+	pid = taskmgr_add_task(reaper_task, "Reaper", TASK_PRIORITY_LOW);
+	if(pid < 0)
+	{
+		printf("ERR: no reaper -- a program's memory is freed only when its slot is reused\n");
+		return;
+	}
+	taskmgr_task_start(pid);
 }
 
 
@@ -1407,6 +1532,17 @@ static void fpu_switch_to(int slot)
 	fpu_owner = slot;
 }
 
+/* Has the task in this slot ended, or was there never one? The states from
+*  which nothing may bring a slot back except a new occupant. */
+static int task_is_dead(int slot)
+{
+	int state;
+
+	state = tasks[slot].state;
+	return state == TASK_STATE_EXITED || state == TASK_STATE_ABORTED ||
+	       state == TASK_STATE_NULL;
+}
+
 static void occupy_slot(int slot, const char *name, int prio)
 {
 	//The previous occupant may have been killed while it was blocked, in which
@@ -1456,6 +1592,11 @@ static void occupy_slot(int slot, const char *name, int prio)
 	tasks[slot].cpu_time = prio;
 	tasks[slot].error[0] = '\0';
 	tasks[slot].error_no = 0;
+
+	/* The heap belongs to the image, and a new occupant has none until the
+	*  loader says where its image ends. */
+	task_brk_base[slot] = 0;
+	task_brk[slot] = 0;
 
 	fpu_reset(slot);
 }
@@ -1980,6 +2121,60 @@ int taskmgr_task_set_stack(int pid, uint32_t user_esp)
 	return 0;
 }
 
+//The top of a slot's user stack, the address its initial esp is computed
+//from, or 0 for a task without an address space of its own. For the loader,
+//which needs the page its argument block goes into and used to find it by
+//scanning the space from the top -- a scan that stopped finding the stacks of
+//high slots once a slot grew from 8 KiB to 68.
+uint32_t taskmgr_task_stack_top(int pid)
+{
+	if(pid < 0 || pid > MAX_TASKS-1) return 0;
+	if(task_space[pid] == 0) return 0;
+
+	return user_stack_top(pid);
+}
+
+//Where a suspended task's image ends, which is where its heap starts. Same
+//window as set_entry() and set_stack(): the loader calls it before the task
+//first runs. end must be page aligned.
+int taskmgr_task_set_brk_base(int pid, uint32_t end)
+{
+	if(pid < 0 || pid > MAX_TASKS-1) return -1;
+	if(tasks[pid].state != TASK_STATE_SUSPENDED) return -1;
+	if(end == 0 || (end & (PAGE_SIZE - 1)) != 0) return -1;
+
+	task_brk_base[pid] = end;
+	task_brk[pid] = end;
+
+	return 0;
+}
+
+//The heap of the CALLING task: its base and its current break. Returns -1 for
+//a task without one. Only ever asked by SYS_BRK on behalf of the task itself,
+//which is what makes the two values stable while it looks at them.
+int taskmgr_brk_get(uint32_t *base, uint32_t *brk)
+{
+	int pid;
+
+	pid = current_task;
+	if(pid < 0 || task_brk_base[pid] == 0) return -1;
+
+	*base = task_brk_base[pid];
+	*brk = task_brk[pid];
+
+	return 0;
+}
+
+void taskmgr_brk_set(uint32_t brk)
+{
+	int pid;
+
+	pid = current_task;
+	if(pid < 0 || task_brk_base[pid] == 0) return;
+
+	task_brk[pid] = brk;
+}
+
 //What state a slot is in, for a caller that has to wait for a task rather than
 //just start one.
 //
@@ -2095,6 +2290,15 @@ void taskmgr_task_start(int pid)
 	{
 		printf("ERR: Task %i has no saved context and can not be started!\n", pid);
 	} else
+	if(task_is_dead(pid))
+	{
+		/* A task that has ended stays ended. Its slot still holds a saved
+		*  context and, for a moment, a name -- but the reaper hands its
+		*  address space back as soon as it ends, so "start" on it would
+		*  switch CR3 to a directory the pmm may already have given to
+		*  somebody else. */
+		printf("ERR: Task %i has ended and can not be started again!\n", pid);
+	} else
 	if(task_states[pid]->eip == 0)
 	{
 		printf("ERR: Task %i has no entry point and can not be started!\n", pid);
@@ -2165,6 +2369,16 @@ void taskmgr_task_suspend(int pid)
 	if(pid < 0 || pid > MAX_TASKS-1)
 	{
 		printf("ERR: Task %i could not be found!\n", pid);
+	} else
+	if(task_is_dead(pid))
+	{
+		/* Same reason as in taskmgr_task_start(): SUSPENDED is a state a
+		*  task can be started from, so suspending a dead one would be the
+		*  long way round to resurrecting it. */
+		if(tasks[pid].state == TASK_STATE_NULL)
+			printf("ERR: Task %i could not be found!\n", pid);
+		else
+			printf("ERR: Task %i has ended and can not be suspended!\n", pid);
 	} else {
 		tasks[pid].state = TASK_STATE_SUSPENDED;
 

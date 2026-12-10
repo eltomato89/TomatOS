@@ -80,6 +80,13 @@
 #define PAGE_DIRTY         0x040
 #define PAGE_GLOBAL        0x100
 
+/* Bit 9 is one of the three the processor leaves to software. Set on a page
+*  table entry whose frame the address space does NOT own -- the framebuffer,
+*  a page the shell lends a demo task -- so that vmm_destroy_space() takes the
+*  mapping down without handing the frame to the pmm. Every other frame in a
+*  user half is the space's own and goes back with it. */
+#define PAGE_NOFREE        0x200
+
 /* Bits in the error code the CPU pushes for a page fault (interrupt 14) */
 #define PF_PROTECTION      0x01   /* 0 = page not present, 1 = protection violation */
 #define PF_WRITE           0x02   /* 0 = read, 1 = write */

@@ -14,8 +14,9 @@
 *      strings.c   every word the desktop shows, in English and German
 *
 *  Nothing in here allocates. Every structure is a file scope static in the
-*  module that owns it, because the stack is one 4 KiB page and there is no
-*  heap -- see gfxlib.c for that story.
+*  module that owns it -- written when the stack was one 4 KiB page and there
+*  was no heap, and still the simplest arrangement for a program whose every
+*  structure has a fixed size. gfxlib.c tells that story.
 */
 #ifndef __GUI_UI_H
 #define __GUI_UI_H

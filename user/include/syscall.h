@@ -57,6 +57,7 @@
 #define SYS_TIME    27       /* time(sys_datetime *out)                     */
 #define SYS_SYSINFO 28       /* sysinfo(sys_sysinfo *out, size) -> bytes    */
 #define SYS_GETRANDOM 29     /* getrandom(buf, len) -> bytes                */
+#define SYS_BRK     30       /* brk(addr) -> the break, or SYS_ENOMEM       */
 #define SYS_RANDOM_MAX 256   /* most bytes one getrandom call returns       */
 
 /* --- Error returns -- mirror of src/include/syscall.h ------------------- */
@@ -537,5 +538,21 @@ static __inline__ int sys_getrandom(void *buf, int len)
 {
 	return syscall2(SYS_GETRANDOM, (int)buf, len);
 }
+
+/* --- The heap ------------------------------------------------------------
+*
+*  The program's heap runs from the end of its image to the BREAK. sys_brk(0)
+*  answers where the break is; sys_brk(addr) moves it there and answers the
+*  new break. Growing maps fresh zeroed pages at once, shrinking hands them
+*  back. Errors come back as the SYS_E* values cast to unsigned long, which
+*  are all at the very top of the address space where no break can be --
+*  test with SYS_BRK_FAILED(). malloc() in lib.c is built on this, and
+*  programs normally use that rather than this. */
+static __inline__ unsigned long sys_brk(unsigned long addr)
+{
+	return (unsigned long)syscall1(SYS_BRK, (int)addr);
+}
+
+#define SYS_BRK_FAILED(r)   ((unsigned long)(r) >= (unsigned long)-64)
 
 #endif

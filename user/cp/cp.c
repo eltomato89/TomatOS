@@ -5,11 +5,11 @@
 *  ------------------------------------------------------------------------
 *  Why the file is never held
 *  ------------------------------------------------------------------------
-*  There is no malloc here and the user stack is ONE 4 KiB page (user/user.ld
-*  and the stack region in src/kernel/tasks.c), so "read the file, then write it" is
-*  not a shape this program can have -- it would cap the size of a copyable
-*  file at something well under a page and fail on anything larger with a
-*  fault rather than a message.
+*  When this was written there was no malloc and the user stack was ONE 4 KiB
+*  page, so "read the file, then write it" was not a shape this program could
+*  have -- it would have capped the size of a copyable file at something well
+*  under a page. With a heap it could, but it still should not: a file is
+*  as large as the disk, and a copy that streams works for all of them.
 *
 *  What makes streaming free is the shape of the two calls. Neither
 *  sys_read() nor sys_fwrite() has a file position: each one names the file

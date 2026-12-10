@@ -271,13 +271,12 @@
 /* State                                                               */
 /* ------------------------------------------------------------------ */
 
-/* Every buffer here is at file scope, i.e. in .bss, and that is not a style
-*  preference. The user stack is ONE 4 KiB page (user/user.ld and the stack
-*  region in src/kernel/tasks.c); a 2 KiB local array would already be half of it
-*  and the pair below would run off the bottom into the guard page, which
-*  the kernel answers by killing the task before main() prints anything.
-*  .bss costs nothing in the file on disk either -- the loader zeroes the
-*  difference between p_filesz and p_memsz. */
+/* Every buffer here is at file scope, i.e. in .bss. That started as a
+*  necessity -- the user stack was ONE 4 KiB page, and the pair below would
+*  have run off its bottom into the guard page -- and stays as a preference
+*  now that the stack is 64 KiB (src/kernel/tasks.c): .bss costs nothing in
+*  the file on disk, the loader zeroes the difference between p_filesz and
+*  p_memsz. */
 static char recv_buf[FETCH_RECV];
 static char out_buf[FETCH_OUT + 1];      /* +1 for the NUL sys_write() wants */
 static char line_buf[FETCH_LINE];

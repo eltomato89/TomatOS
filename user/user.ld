@@ -12,10 +12,11 @@
 *
 *    2. Clear of the user stacks. taskmgr parks them directly under the
 *       kernel: USER_STACK_REGION_TOP is 0xBFFFF000 and with 64 tasks at
-*       8 KiB per slot the region reaches down to 0xBFF80000 (src/kernel/tasks.c).
+*       68 KiB per slot the region reaches down to 0xBFBBF000 (src/kernel/tasks.c).
 *       4 MiB is nowhere near it -- there are almost 3 GiB of untouched
-*       address space between the two, room enough for a heap and for
-*       whatever mmap-like thing comes later.
+*       address space between the two. The heap SYS_BRK grows starts on the
+*       first page above the image and may reach up to the framebuffer
+*       window at 0xB0000000 (src/kernel/syscall.c).
 *
 *    3. NOT at 0. The first page table entry stays unmapped on purpose, so a
 *       null pointer dereference in ring 3 is a page fault instead of a

@@ -4,22 +4,22 @@
 *
 *  gfxlib.h says what this is for and how it differs from src/video/fbdraw.c. This
 *  file says where the memory came from and what it costs, because those are
-*  the two questions a back buffer raises and neither has an obvious answer in
-*  a program with no malloc and a 4 KiB stack.
+*  the two questions a back buffer raises and neither had an obvious answer in
+*  a program with no malloc and a 4 KiB stack, which is what this was written
+*  for.
 *
 *  ------------------------------------------------------------------------
 *  Where 8.3 MB of back buffer comes from
 *  ------------------------------------------------------------------------
-*  There are exactly three places a TomatOS program can put a byte:
+*  There are three places a TomatOS program can put a byte:
 *
-*    - the stack, which is one 4 KiB page (USER_STACK_SLOT_SIZE in
-*      src/kernel/tasks.c is 8 KiB, and the lower half of it is an unmapped guard
-*      page). A frame of 1920x1080x32 is two thousand times that, so this is
-*      not a candidate for even a fraction of it;
-*    - the heap, which does not exist. There is no malloc in user space and
-*      no system call that would grow the address space, deliberately: the
-*      kernel's loader maps exactly the segments the ELF declares and nothing
-*      afterwards ever adds a page to a running task;
+*    - the stack, 64 KiB (USER_STACK_PAGES in src/kernel/tasks.c; it was one
+*      4 KiB page when this was written). A frame of 1920x1080x32 is a
+*      hundred and thirty times that, so this is not a candidate for even a
+*      fraction of it;
+*    - the heap, which SYS_BRK grows on request. It did not exist when this
+*      was written, and it does not change the answer: a buffer whose size is
+*      known before the program starts gains nothing from being allocated;
 *    - file scope, which is .bss.
 *
 *  So it is .bss, and .bss turns out to be the right answer rather than the

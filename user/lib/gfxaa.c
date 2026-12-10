@@ -41,7 +41,8 @@
 *  ------------------------------------------------------------------------
 *  What is cached, and why nothing is on the stack
 *  ------------------------------------------------------------------------
-*  The stack is one 4 KiB page. Every table here is a file scope static:
+*  The stack was one 4 KiB page when this was written, and every table here
+*  is a file scope static:
 *  the corner coverage of the last few radii, the profile of the last
 *  shadow, one row of shadow coverage. They are small (about 40 KiB
 *  together) and they are .bss, so they cost RAM at start and nothing on

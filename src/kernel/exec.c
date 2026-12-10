@@ -101,11 +101,12 @@
 *      address the program will read at are different views of the same
 *      frame. Everything is therefore computed in user addresses and turned
 *      into a kernel one only at the moment of the store.
-*    - the block lives in the task's single 4 KiB stack page, so it competes
-*      with the stack the program is about to use. It is refused unless a
-*      fixed reserve is left below it - better a program that does not start
-*      than one that starts and overruns its stack into the guard page in its
-*      first function call.
+*    - the block lives in the topmost page of the task's stack. The stack is
+*      sixteen pages now, so the block no longer competes with the program
+*      for its only page, but it still has to fit into that one: the frames
+*      below it are separate and the block is written through the direct
+*      mapping, one frame at a time. The fixed reserve below it is kept --
+*      it costs nothing and it keeps the limit on arguments where it was.
 *
 *  What is left is the esp the task starts with. taskmgr_add_user_task() points
 *  it at the very top of the stack page, which is right for a program that gets
@@ -198,13 +199,6 @@
 *  function call, and a page fault at some address inside the guard page says
 *  a great deal less than "the arguments do not fit". */
 #define EXEC_STACK_MIN_FREE  2048
-
-/* How far down from the kernel half stack_page_of() looks for the task's
-*  user stack. The task manager puts the stacks of all MAX_TASKS slots
-*  directly below KERNEL_VIRTUAL_BASE, 8 KiB apart, which is 512 KiB for 64
-*  slots; 4 MiB of search is that with room to spare and costs one page
-*  directory lookup per empty page. */
-#define EXEC_STACK_SEARCH_PAGES 1024
 
 /* A module as the kernel keeps it: the bootloader's physical range, boiled
 *  down to start and size, plus the name taken from its command line. */
@@ -1028,13 +1022,15 @@ static int load_segment(addrspace_t space, const exec_image *img,
 }
 
 /* Parses the image and places every PT_LOAD segment into the space. On
-*  success *entry_out holds the address the task is to start at. */
+*  success *entry_out holds the address the task is to start at, and *end_out
+*  the first page above every segment -- where the program's heap begins. */
 static int load_image(addrspace_t space, const exec_image *img,
-                      uint32_t *entry_out)
+                      uint32_t *entry_out, uint32_t *end_out)
 {
 	elf32_ehdr *eh;
 	elf32_phdr *ph;
 	uint32_t    entry;
+	uint32_t    end;
 	int         loaded;
 	int         found;
 	int         i;
@@ -1059,6 +1055,7 @@ static int load_image(addrspace_t space, const exec_image *img,
 	}
 
 	loaded = 0;
+	end = 0;
 
 	for (i = 0; i < (int)eh->e_phnum; i++)
 	{
@@ -1067,6 +1064,11 @@ static int load_image(addrspace_t space, const exec_image *img,
 		if (ph->p_type != PT_LOAD || ph->p_memsz == 0) continue;
 
 		if (load_segment(space, img, eh, i) != 0) return -1;
+
+		/* load_segment() has checked that the segment ends below the
+		*  kernel half, so neither the sum nor the rounding can wrap. */
+		if (ph->p_vaddr + ph->p_memsz > end)
+			end = ph->p_vaddr + ph->p_memsz;
 
 		loaded++;
 	}
@@ -1101,6 +1103,7 @@ static int load_image(addrspace_t space, const exec_image *img,
 	}
 
 	*entry_out = entry;
+	*end_out = (end + (PAGE_SIZE - 1)) & ~(uint32_t)(PAGE_SIZE - 1);
 	return 0;
 }
 
@@ -1304,34 +1307,26 @@ static int args_split(const char *name, const char *args, exec_word *out,
 	return argc;
 }
 
-/* The page the task's user stack lives in, or 0 if there is none.
+/* The topmost page of the task's user stack -- the one the argument block
+*  goes into -- or 0 if there is none.
 *
-*  Found rather than computed: where the stacks are is the task manager's
-*  business, and repeating its arithmetic here would mean two files that have
-*  to be changed together whenever the region moves. What is used instead is
-*  the one property the loader can rely on - a brand new user task has
-*  exactly one page mapped in its user half, and that page is its stack. So
-*  the highest mapped page below the kernel half IS the stack, as long as the
-*  question is asked before any segment has been placed.
-*
-*  Which is why this runs first in spawn_image() and not where its result is
-*  needed. Afterwards a program loaded high in the user half could well own a
-*  page above the stack and the answer would be a segment. */
-static uint32_t stack_page_of(addrspace_t space)
+*  Asked of the task manager, whose business it is where the stacks are. This
+*  used to be found instead, as the highest mapped page below the kernel half,
+*  which saved a call and silently depended on the stacks living within the
+*  four megabytes the search covered. Sixteen-page stacks moved the high slots
+*  out of that range. The mapping is still checked, because writing argv
+*  through the direct mapping into a frame that is not there would be a write
+*  to physical page zero. */
+static uint32_t stack_page_of(int pid, addrspace_t space)
 {
-	uint32_t page;
-	int      i;
+	uint32_t top;
 
-	page = KERNEL_VIRTUAL_BASE - PAGE_SIZE;
+	top = taskmgr_task_stack_top(pid);
+	if (top == 0) return 0;
 
-	for (i = 0; i < EXEC_STACK_SEARCH_PAGES; i++)
-	{
-		if (vmm_get_phys_in(space, page) != 0) return page;
+	if (vmm_get_phys_in(space, top - PAGE_SIZE) == 0) return 0;
 
-		page -= PAGE_SIZE;
-	}
-
-	return 0;
+	return top - PAGE_SIZE;
 }
 
 /* Writes argc, argv and the strings into the task's stack page and hands back
@@ -1466,6 +1461,7 @@ static int spawn_image(const exec_image *img, const char *name,
 	addrspace_t space;
 	uint32_t    stack;
 	uint32_t    entry;
+	uint32_t    end;
 	uint32_t    esp;
 	int         pid;
 
@@ -1488,10 +1484,7 @@ static int spawn_image(const exec_image *img, const char *name,
 		return -1;
 	}
 
-	/* Asked here and not where it is used: right now the stack is the only
-	*  page mapped in the user half, which is what makes it findable at all.
-	*  See stack_page_of(). */
-	stack = stack_page_of(space);
+	stack = stack_page_of(pid, space);
 	if (stack == 0)
 	{
 		exec_set_error("the new task has no user stack");
@@ -1501,14 +1494,24 @@ static int spawn_image(const exec_image *img, const char *name,
 
 	entry = 0;
 	esp   = 0;
+	end   = 0;
 
 	/* Every failure from here on leaves a half built task behind, so it is
 	*  aborted with the reason attached. The frames and page tables already
 	*  mapped belong to its address space and go back to the pmm with it -
 	*  there is deliberately no second list of them here that could free
 	*  them a second time. */
-	if (load_image(space, img, &entry) != 0)
+	if (load_image(space, img, &entry, &end) != 0)
 	{
+		taskmgr_task_abort(pid, EXEC_ABORT_ERRNO, last_error);
+		return -1;
+	}
+
+	/* The heap starts on the first page above the image. SYS_BRK grows it
+	*  from there; until the program asks, nothing is mapped. */
+	if (taskmgr_task_set_brk_base(pid, end) != 0)
+	{
+		exec_set_error("the image end was not accepted by the task manager");
 		taskmgr_task_abort(pid, EXEC_ABORT_ERRNO, last_error);
 		return -1;
 	}

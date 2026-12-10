@@ -2236,13 +2236,30 @@ static addrspace_t user_space_wait(int slot)
 *
 *  The shell's own space is deliberately NOT refused: if the task manager ever
 *  handed out no separate directories at all, mapping both test pages there is
-*  what makes the failure visible instead of turning it into a page fault. */
-static int user_open_page(addrspace_t space, uint32_t virt, uint32_t phys,
-                          uint32_t flags)
+*  what makes the failure visible instead of turning it into a page fault.
+*
+*  THE TASK MAY ALREADY BE GONE, and with it the space: the reaper (tasks.c)
+*  frees a task's directory the moment it ends. So the space is only mapped
+*  into while the task manager still names it as the task's, and the test and
+*  the mapping happen with interrupts off -- the reaper takes a space out of
+*  task_space[] the same way before it destroys it, so it cannot get in
+*  between. The page is PAGE_NOFREE: it is the shell's, and a space that goes
+*  away with it still mapped must not take it to the pmm. */
+static int user_open_page(int pid, addrspace_t space, uint32_t virt,
+                          uint32_t phys, uint32_t flags)
 {
+	unsigned long irq;
+	int ok;
+
 	if(space == 0) return 0;
 
-	return vmm_map_in(space, virt, phys, flags) == 0;
+	ok = 0;
+	__asm__ __volatile__ ("pushfl; popl %0; cli" : "=r" (irq) : : "memory");
+	if(space == vmm_current_space() || taskmgr_task_space(pid) == space)
+		ok = vmm_map_in(space, virt, phys, flags | PAGE_NOFREE) == 0;
+	__asm__ __volatile__ ("pushl %0; popfl" : : "r" (irq) : "memory", "cc");
+
+	return ok;
 }
 
 /* vmm_get_phys_in() for a space that may not exist. A space of 0 is not an
@@ -2258,20 +2275,29 @@ static uint32_t user_phys_in(addrspace_t space, uint32_t virt)
 
 /* Takes a page back out of a task's space once the task is done with it.
 *
-*  Not politeness: vmm_destroy_space() frees every frame it finds in the user
-*  half, and the string page belongs to the shell, not to the task. Leaving it
-*  mapped in a dying task's directory would have the frame freed underneath
-*  the shell. The check makes sure we only remove what we put there.
+*  Since the pages are lent PAGE_NOFREE, this is no longer what keeps the
+*  shell's frame from being freed with the task's space -- the flag does that.
+*  It still keeps a page the shell owns from staying reachable through a
+*  directory the shell has stopped watching. The check makes sure we only
+*  remove what we put there.
+*
+*  A task that has ended may have no space any more: the reaper frees it the
+*  moment the task ends. Same test and same interrupt rule as user_open_page().
 *
 *  The shell's own space is refused outright: pages are only ever handed to a
 *  foreign directory, so a match there would be the shell's own mapping and
 *  removing it would be a bug, not a cleanup. */
-static void user_close_page(addrspace_t space, uint32_t virt, uint32_t phys)
+static void user_close_page(int pid, addrspace_t space, uint32_t virt,
+                            uint32_t phys)
 {
-	if(space == 0 || space == vmm_current_space()) return;
-	if(user_phys_in(space, virt) != phys) return;
+	unsigned long irq;
 
-	vmm_unmap_in(space, virt);
+	if(space == 0 || space == vmm_current_space()) return;
+
+	__asm__ __volatile__ ("pushfl; popl %0; cli" : "=r" (irq) : : "memory");
+	if(taskmgr_task_space(pid) == space && user_phys_in(space, virt) == phys)
+		vmm_unmap_in(space, virt);
+	__asm__ __volatile__ ("pushl %0; popfl" : : "r" (irq) : "memory", "cc");
 }
 
 /* "user": start the demo and say what came of it. The demo is a task of its
@@ -2323,7 +2349,7 @@ static void user_run(void)
 		printf("  the shell's own space -- no separation here\n");
 	} else {
 		printf("  private to task %i, string page mapped into it\n", pid);
-		user_open_page(space, (uint32_t)USER_PAGE_VIRT, user_page_frame,
+		user_open_page(pid, space, (uint32_t)USER_PAGE_VIRT, user_page_frame,
 		               PAGE_PRESENT | PAGE_USER);
 	}
 
@@ -2333,7 +2359,7 @@ static void user_run(void)
 
 	/* The shell keeps that frame, so it must not stay in a directory that
 	   will be torn down with the task -- see user_close_page(). */
-	user_close_page(space, (uint32_t)USER_PAGE_VIRT, user_page_frame);
+	user_close_page(pid, space, (uint32_t)USER_PAGE_VIRT, user_page_frame);
 
 	after = syscall_count();
 	printf("  Back in the shell, %u system calls served in between.\n",
@@ -2610,13 +2636,13 @@ static void user_isolation(void)
 	   string page it prints through, read only -- it reads those strings, it
 	   has no business writing them. */
 	mapped = 1;
-	if(!user_open_page(space_a, (uint32_t)USER_ISO_VIRT, frame_a,
+	if(!user_open_page(pid_a, space_a, (uint32_t)USER_ISO_VIRT, frame_a,
 	                   PAGE_PRESENT | PAGE_WRITE | PAGE_USER)) mapped = 0;
-	if(!user_open_page(space_b, (uint32_t)USER_ISO_VIRT, frame_b,
+	if(!user_open_page(pid_b, space_b, (uint32_t)USER_ISO_VIRT, frame_b,
 	                   PAGE_PRESENT | PAGE_WRITE | PAGE_USER)) mapped = 0;
-	if(!user_open_page(space_a, (uint32_t)USER_PAGE_VIRT, user_page_frame,
+	if(!user_open_page(pid_a, space_a, (uint32_t)USER_PAGE_VIRT, user_page_frame,
 	                   PAGE_PRESENT | PAGE_USER)) mapped = 0;
-	if(!user_open_page(space_b, (uint32_t)USER_PAGE_VIRT, user_page_frame,
+	if(!user_open_page(pid_b, space_b, (uint32_t)USER_PAGE_VIRT, user_page_frame,
 	                   PAGE_PRESENT | PAGE_USER)) mapped = 0;
 
 	/* 3. The property itself, stated as plainly as it can be: one virtual
@@ -2679,10 +2705,10 @@ static void user_isolation(void)
 	/* Both tasks are done with their pages, so the pages come back out of
 	   their directories before anything can tear those down with the frames
 	   still in them. */
-	user_close_page(space_a, (uint32_t)USER_ISO_VIRT, frame_a);
-	user_close_page(space_b, (uint32_t)USER_ISO_VIRT, frame_b);
-	user_close_page(space_a, (uint32_t)USER_PAGE_VIRT, user_page_frame);
-	user_close_page(space_b, (uint32_t)USER_PAGE_VIRT, user_page_frame);
+	user_close_page(pid_a, space_a, (uint32_t)USER_ISO_VIRT, frame_a);
+	user_close_page(pid_b, space_b, (uint32_t)USER_ISO_VIRT, frame_b);
+	user_close_page(pid_a, space_a, (uint32_t)USER_PAGE_VIRT, user_page_frame);
+	user_close_page(pid_b, space_b, (uint32_t)USER_PAGE_VIRT, user_page_frame);
 
 	/* Only reachable if there were no separate spaces to map into: then the
 	   test page landed in the shell's own directory. */

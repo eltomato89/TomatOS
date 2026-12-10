@@ -233,6 +233,25 @@ extern int taskmgr_task_set_entry(int pid, uint32_t entry);
 *  where writing its saved frame is safe. */
 extern int taskmgr_task_set_stack(int pid, uint32_t user_esp);
 
+/* The top of a slot's user stack -- the initial esp before the loader puts
+*  the argument block there -- or 0 for a task without a space of its own. */
+extern uint32_t taskmgr_task_stack_top(int pid);
+
+/* Where a suspended task's image ends, page aligned: the start of its heap
+*  and the lowest its break can go. Set by the loader, same window as
+*  taskmgr_task_set_entry(). */
+extern int taskmgr_task_set_brk_base(int pid, uint32_t end);
+
+/* The calling task's heap: its base and current break, or -1 when it has
+*  none (a kernel task, or a ring 3 demo without an image). Set records a new
+*  break once SYS_BRK has mapped or unmapped the pages up to it. */
+extern int taskmgr_brk_get(uint32_t *base, uint32_t *brk);
+extern void taskmgr_brk_set(uint32_t brk);
+
+/* Starts the task that frees an ended program's address space. Called once
+*  from kernel(), before the handover. */
+extern void taskmgr_start_reaper(void);
+
 /* The state of a slot: one of the TASK_STATE_* values, and TASK_STATE_NULL for
 *  a pid that names none. For a caller that has to wait for a task to finish
 *  rather than merely start it -- the shell running a program off the disk. */
