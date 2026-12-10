@@ -62,6 +62,12 @@ typedef struct
 *  as many windows as it takes). */
 extern int twin_open(twin_window *win, int w, int h, const char *title);
 
+/* The same, with wishes for how the desktop draws it: TOS_WIN_F_DARK,
+*  TOS_WIN_F_ZOOM, TOS_WIN_F_NO_TITLE (abi.h). The desktop may ignore any
+*  of them; a bit outside TOS_WIN_F_ALL is -TOS_EINVAL. */
+extern int twin_open_flags(twin_window *win, int w, int h, const char *title,
+                           uint32_t flags);
+
 /* The rectangle (x, y, w, h) changed; clipped to the window. */
 extern int twin_damage(twin_window *win, int x, int y, int w, int h);
 

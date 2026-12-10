@@ -26,6 +26,12 @@ uint32_t twin_now_ms(void)
 
 int twin_open(twin_window *win, int w, int h, const char *title)
 {
+	return twin_open_flags(win, w, h, title, 0);
+}
+
+int twin_open_flags(twin_window *win, int w, int h, const char *title,
+                    uint32_t flags)
+{
 	tos_win_create req;
 	tos_win_info info;
 	int fd;
@@ -38,7 +44,7 @@ int twin_open(twin_window *win, int w, int h, const char *title)
 
 	req.w = (uint32_t)w;
 	req.h = (uint32_t)h;
-	req.flags = 0;
+	req.flags = flags;
 	for (i = 0; i < TOS_WIN_TITLE_MAX - 1 && title != 0 && title[i] != '\0'; i++)
 		req.title[i] = title[i];
 	for (; i < TOS_WIN_TITLE_MAX; i++)
