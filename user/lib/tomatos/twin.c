@@ -1,4 +1,4 @@
-/* TomatOS - a window of a program's own
+/* TomatOS - libtomatos, a window of a program's own
 *  Desc: tomatos/twin.h, over the raw calls in tomatos/sys.h.
 *
 *  Small on purpose: everything a window is lives in the kernel (syswin.c),
@@ -6,14 +6,15 @@
 *  answer into a pointer, and waiting for an event without spinning. The
 *  header says how a window works; this file says only what is not obvious
 *  from the code.
+*
+*  Part of libtomatos.a since the programs moved to newlib: it is the
+*  system's own interface to a system call, like sockets and directories,
+*  and an archive member costs a program that has no window nothing. It
+*  keeps to tomatos/sys.h rather than the POSIX layer around it because
+*  twin.h promises -TOS_Exxx and an untouched errno.
 */
 #include <tomatos/sys.h>
 #include <tomatos/twin.h>
-
-/* The step of the fallback wait, when poll() is not there. 10 ms is a
-*  timer tick or so: short against a key press, long enough that a program
-*  waiting for one costs the machine nothing worth measuring. */
-#define TWIN_NAP_MS  10
 
 uint32_t twin_now_ms(void)
 {
@@ -46,8 +47,11 @@ int twin_open(twin_window *win, int w, int h, const char *title)
 	fd = tos_win_open(&req, &info);
 	if (fd < 0) return fd;
 
-	/* Reads never block: twin_next_event() does the waiting, with poll()
-	*  or without it, and a read that blocked would make the timeout a lie. */
+	/* Reads never block: twin_next_event() does the waiting, in poll(),
+	*  and a read that blocked would make the timeout a lie. poll() saying
+	*  "readable" and the read finding nothing is not supposed to happen,
+	*  but if it does, a read that cannot block turns it into one more
+	*  turn of the loop rather than a hang. */
 	tos_fcntl(fd, TOS_F_SETFL, TOS_O_NONBLOCK);
 
 	win->fd      = fd;
@@ -56,7 +60,6 @@ int twin_open(twin_window *win, int w, int h, const char *title)
 	win->w       = (int)info.w;
 	win->h       = (int)info.h;
 	win->pitch   = info.pitch;
-	win->no_poll = 0;
 	return 0;
 }
 
@@ -116,9 +119,20 @@ static int take(twin_window *win, tos_win_event *ev)
 	return -TOS_EIO;
 }
 
+/* Look first, then wait in poll() for what is left of the time, then look
+*  again. poll() comes back when an event is queued, when the window has
+*  closed (POLLHUP: the read then answers the end of the stream), or with
+*  0 when the time is up -- and in each case the next take() or the clock
+*  says which. The task sleeps in the kernel the whole time; nothing here
+*  spins or naps. (Until v0.8 had poll(), this read without blocking and
+*  slept 10 ms in between.)
+*
+*  The deadline is kept here rather than only handed to poll(), for the
+*  case that should not happen: poll() says readable and the read finds
+*  nothing. The loop then waits again for what is LEFT of the time,
+*  rather than starting the timeout over. */
 int twin_next_event(twin_window *win, tos_win_event *ev, int timeout_ms)
 {
-	tos_timespec nap;
 	tos_pollfd pfd;
 	uint32_t start;
 	uint32_t waited;
@@ -141,26 +155,11 @@ int twin_next_event(twin_window *win, tos_win_event *ev, int timeout_ms)
 			left = timeout_ms - (int)waited;
 		}
 
-		if (!win->no_poll)
-		{
-			pfd.fd = win->fd;
-			pfd.events = TOS_POLLIN;
-			pfd.revents = 0;
-			rc = tos_poll(&pfd, 1, left);
-			if (rc == -TOS_ENOSYS)
-				win->no_poll = 1;
-			else if (rc < 0 && rc != -TOS_EINTR)
-				return rc;
-			else
-				continue;
-		}
-
-		/* No poll(): a nap, never longer than what is left. */
-		nap.sec = 0;
-		nap.nsec = TWIN_NAP_MS * 1000000;
-		if (left >= 0 && left < TWIN_NAP_MS) nap.nsec = left * 1000000;
-		nap.reserved = 0;
-		tos_nanosleep(&nap, 0);
+		pfd.fd = win->fd;
+		pfd.events = TOS_POLLIN;
+		pfd.revents = 0;
+		rc = tos_poll(&pfd, 1, left);
+		if (rc < 0 && rc != -TOS_EINTR) return rc;
 	}
 }
 

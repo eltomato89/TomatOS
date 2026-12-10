@@ -29,13 +29,16 @@
 *  ------------------------------------------------------------------------
 *  Waiting
 *  ------------------------------------------------------------------------
-*  twin_next_event() waits with poll() on the descriptor. Where poll() is
-*  not there yet (it answers TOS_ENOSYS) it falls back to reading without
-*  blocking and sleeping 10 ms in between, which is a poll in the other
-*  sense but a cheap one, and it means a program written against this
-*  header does not have to care which kernel it runs on.
+*  twin_next_event() waits with poll() on the descriptor, so a program
+*  waiting for its next event sleeps in the kernel until there is one or
+*  its timeout is up. A program with more to wait for -- a socket, the
+*  console -- can put win.fd into a poll() of its own next to them: the
+*  descriptor is readable when an event is queued and reports POLLHUP once
+*  the window has closed.
 *
-*  Plain C, no heap, no errno: every call answers 0 or more, or -TOS_Exxx.
+*  Part of libtomatos.a (user/lib/tomatos/twin.c), so every newlib program
+*  can call it. Plain C, no heap, no errno: every call answers 0 or more,
+*  or -TOS_Exxx.
 */
 #ifndef TOMATOS_TWIN_H
 #define TOMATOS_TWIN_H
@@ -50,7 +53,6 @@ typedef struct
 	int       w;
 	int       h;
 	uint32_t  pitch;       /* bytes from one row to the next                */
-	int       no_poll;     /* poll() said ENOSYS once: twin.c's business    */
 } twin_window;
 
 /* A window of w x h pixels titled title (UTF-8, at most 63 bytes; longer is
