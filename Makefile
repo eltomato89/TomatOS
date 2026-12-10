@@ -212,9 +212,35 @@ USER_DISK_PROGS := fputest
 # above and before anything is derived from them, so a fragment can add a
 # program with "USER_DISK_PROGS += name" and set USER_LIBS_<name>. Sorted, so
 # the order does not depend on the directory.
+#
+# A fragment may define rules, and the first rule make reads is the one a
+# bare "make" builds -- so without the line below, whichever fragment sorts
+# first would quietly decide what "make" means. It means "all", as it did
+# before there were fragments.
+.DEFAULT_GOAL := all
 include $(sort $(wildcard mk/*.mk))
 
 USER_ALL_PROGS  := $(USER_PROGS) $(USER_DISK_PROGS)
+
+# Which C library each program is built against: USER_FLAVOR_<name>, set
+# next to the program's entry in a list or in its mk/ fragment.
+#
+#   legacy   (the default) user/include and user/lib/lib.c, libc.c and
+#            malloc.c: the small freestanding library every program here
+#            was written against. Compiled -ffreestanding -std=gnu89.
+#   newlib   newlib, a complete ISO C library, with crt0 and libtomatos.a
+#            underneath -- see mk/newlib.mk and docs/libc.md. For new
+#            programs and for ported ones.
+#
+# The two do not mix inside one program: their headers disagree on what
+# FILE, size_t's friends and errno are, and both define printf and malloc.
+# Anything else is refused here rather than taken for "legacy", so a typo
+# in the name of a flavour is an error and not a program that was silently
+# built the old way.
+user_flavor = $(or $(USER_FLAVOR_$(1)),legacy)
+$(foreach p,$(USER_ALL_PROGS),$(if $(filter-out legacy newlib,$(call user_flavor,$(p))), \
+  $(error USER_FLAVOR_$(p) is "$(USER_FLAVOR_$(p))"; it must be legacy or newlib)))
+USER_NEWLIB_PROGS := $(foreach p,$(USER_ALL_PROGS),$(if $(filter newlib,$(call user_flavor,$(p))),$(p)))
 
 # The sources and the objects of one program, by name. Wildcarded, so adding
 # a second file to a program is dropping it in that program's directory.
@@ -299,7 +325,21 @@ USER_OBJS  := $(foreach p,$(USER_ALL_PROGS),$(call user_objs,$(p)))
 USER_DEPS  := $(USER_OBJS:.o=.d) $(USER_LIB_OBJ:.o=.d) $(USER_GFX_OBJ:.o=.d) \
               $(USER_GFXAA_OBJ:.o=.d) $(USER_FONT_OBJS:.o=.d) \
               $(USER_LIBC_OBJS:.o=.d) $(BEARSSL_OBJS:.o=.d) \
-              $(USER_HTTP_OBJ:.o=.d) $(USER_TLS_OBJS:.o=.d)
+              $(USER_HTTP_OBJ:.o=.d) $(USER_TLS_OBJS:.o=.d) \
+              $(NEWLIB_CRT0:.o=.d) $(LIBTOMATOS_OBJS:.o=.d)
+
+# Everything compiled against newlib's headers: the newlib programs' own
+# objects and the two halves of the system underneath them. They get the
+# flavour's flags in place of USER_CFLAGS -- the one compile rule below
+# serves both -- and they depend on newlib's stamp, because -MMD records no
+# header from an -isystem directory: when newlib is rebuilt, nothing else
+# would tell make that every one of these was compiled against headers that
+# have changed.
+USER_NEWLIB_OBJS := $(foreach p,$(USER_NEWLIB_PROGS),$(call user_objs,$(p))) \
+                    $(NEWLIB_CRT0) $(LIBTOMATOS_OBJS)
+
+$(USER_NEWLIB_OBJS): USER_CFLAGS = $(NEWLIB_USER_CFLAGS)
+$(USER_NEWLIB_OBJS): $(NEWLIB_STAMP)
 
 # The objects deliberately land in a directory of their own. Nothing forces
 # the separation otherwise: both sides are -m32 freestanding ELF objects, and
@@ -1043,17 +1083,36 @@ user: $(USER_ELFS) $(USER_MODULES) $(BEARSSL_A)
 # lib.o carries _start, so it has to be on the line even for a program that
 # never calls anything else in it; ENTRY(_start) in user.ld would otherwise
 # have no symbol to resolve.
+#
+# A newlib program (see USER_FLAVOR_ above and mk/newlib.mk) links its own
+# runtime instead: crt0.o first, with the _start that sets up the
+# environment and the constructors, then the program, then libtomatos.a,
+# newlib's libc.a and libm.a and libgcc as one group. --gc-sections drops
+# every function and object nothing refers to -- newlib and the programs are
+# compiled one section per function for this -- which is what makes linking
+# a library of that size affordable for a small program. The legacy line is
+# unchanged; its objects have one section per file, and nothing to gain.
+#
 # Two things here are chosen by the target's own name, which is what the
 # secondary expansion is for: every object of the program's own directory,
-# and USER_LIBS_<name>, the libraries only that program links.
+# and USER_LIBS_<name>, the libraries only that program links. A third is
+# chosen by its flavour: the runtime on the prerequisite line and the link
+# command in the recipe.
+user_runtime_legacy = $(USER_LIB_OBJ) $(USER_LIBC_A)
+user_runtime_newlib = $(NEWLIB_CRT0) $(LIBTOMATOS_A) $(NEWLIB_STAMP)
+
+user_link_legacy = $(LD) $(USER_LDFLAGS) -o $@ $(call user_objs,$*) $(USER_LIB_OBJ) \
+                   $(USER_LIBS_$*) $(USER_LIBC_A) $(LIBGCC)
+user_link_newlib = $(LD) $(USER_LDFLAGS) --gc-sections -o $@ $(NEWLIB_CRT0) \
+                   $(call user_objs,$*) $(USER_LIBS_$*) $(NEWLIB_LINK_LIBS)
+
 .SECONDEXPANSION:
-$(USER_DEBUG_ELFS): $(BUILD_DIR)/debug/%.elf: $$(call user_objs,$$*) $(USER_LIB_OBJ) \
-                                  $$(USER_LIBS_$$*) $(USER_LIBC_A) \
-                                  $(USER_LINKER_SCRIPT)
+$(USER_DEBUG_ELFS): $(BUILD_DIR)/debug/%.elf: $$(call user_objs,$$*) \
+                                  $$(user_runtime_$$(call user_flavor,$$*)) \
+                                  $$(USER_LIBS_$$*) $(USER_LINKER_SCRIPT)
 	@mkdir -p $(dir $@)
 	@echo "  LD/U    $@"
-	$(LD) $(USER_LDFLAGS) -o $@ $(call user_objs,$*) $(USER_LIB_OBJ) \
-	      $(USER_LIBS_$*) $(USER_LIBC_A) $(LIBGCC)
+	$(user_link_$(call user_flavor,$*))
 
 # --strip-all keeps the program headers and every allocated section, which is
 # all the loader in src/kernel/exec.c reads, so the stripped file runs exactly
