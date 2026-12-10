@@ -52,4 +52,19 @@ extern int tos_conf_bool(const tos_conf *c, const char *key, int dflt);
 /* Gives back what tos_conf_load() took. c is empty afterwards. */
 extern void tos_conf_free(tos_conf *c);
 
+/* Sets key to value in the file at path and keeps everything else as it
+*  was -- comments, blank lines, the order and spelling of the other
+*  settings. The last line that sets key (the one tos_conf_get() would
+*  answer with) becomes "key = value"; when no line does, that line is
+*  added at the end. A file that does not exist is created with just that
+*  line.
+*
+*  The new text is written to path with ".new" appended and then renamed
+*  over path, so that a write that fails half way leaves the old file
+*  whole. 0, or -1 with errno set: EINVAL for a key that is not a key or a
+*  value with a line break in it, EFBIG when the result would be larger
+*  than TOS_CONF_MAX_BYTES. */
+extern int tos_conf_write(const char *path, const char *key,
+                          const char *value);
+
 #endif

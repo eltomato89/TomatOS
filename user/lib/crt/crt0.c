@@ -21,10 +21,15 @@
 *  explains at length.
 *
 *  The kernel always passes an environment: the caller's, or for a program
-*  the shell starts, EXEC_DEFAULT_ENV (src/kernel/exec.c). The default below
-*  is only for what is left -- an envp of 0 or an empty one, which a spawn
-*  may still hand over -- so that getenv("TZ") answers the same in every
-*  program however it was started.
+*  the shell starts, the default one config.c makes from /ETC/SYSTEM.CFG
+*  (PATH, HOME, TZ, TERM, LANG). What is left -- an envp of 0 or an empty
+*  one, or a parent that handed over an environment without TZ or LANG --
+*  is filled in here, so that getenv("TZ") answers the same in every
+*  program however it was started:
+*
+*    - no environment at all: the compiled default_env below;
+*    - no TZ or no LANG: the setting the kernel has now, from
+*      kinfo(TOS_KI_SYSTEM). One system call, made only when one is missing.
 *
 *  ------------------------------------------------------------------------
 *  Alignment
@@ -37,7 +42,9 @@
 *  outside GCC's own calling convention.
 */
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
+#include <tomatos/sys.h>
 
 extern int main(int argc, char **argv, char **envp);
 
@@ -55,25 +62,47 @@ extern void __libc_fini_array(void);
 *  image is one read-write segment, see user/user.ld) makes it worse, not
 *  better.
 *
-*  The same four as the kernel's EXEC_DEFAULT_ENV. TZ is the rule the
-*  kernel's clock follows (TIMEZONE_* in src/kernel/
-*  timer.c): Central European Time, one hour east of UTC, and summer time
-*  from the last Sunday of March at 02:00 to the last Sunday of October at
-*  03:00. The kernel's own clock is in local time already, but localtime()
-*  in newlib works from a UTC epoch (clock_gettime(CLOCK_REALTIME)) and
-*  needs the rule to get back. Without it the C library would believe it was
-*  in UTC and every time a program printed would be an hour or two off. */
+*  TZ and LANG are not among them: they are the machine's settings, and
+*  env_from_kernel() asks for them. TZ matters even though the kernel's own
+*  clock is in local time already: localtime() in newlib works from a UTC
+*  epoch (clock_gettime(CLOCK_REALTIME)) and needs the rule to get back.
+*  Without it the C library would believe it was in UTC and every time a
+*  program printed would be an hour or two off. */
 static char env_path[] = "PATH=/BIN";
 static char env_home[] = "HOME=/";
-static char env_tz[]   = "TZ=CET-1CEST,M3.5.0,M10.5.0/3";
 static char env_term[] = "TERM=tomatos";
 
-static char *default_env[] = { env_path, env_home, env_tz, env_term, 0 };
+static char *default_env[] = { env_path, env_home, env_term, 0 };
+
+/* The rule the kernel's clock followed before there were settings, for a
+*  kernel that cannot answer kinfo(SYSTEM). */
+#define CRT0_TZ_FALLBACK "CET-1CEST,M3.5.0,M10.5.0/3"
+
+/* setenv() copies; the record is only needed for the call. */
+static void env_from_kernel(void)
+{
+	tos_ki_system sys;
+	int have;
+
+	if(getenv("TZ") != 0 && getenv("LANG") != 0) return;
+
+	memset(&sys, 0, sizeof sys);
+	have = tos_kinfo(TOS_KI_SYSTEM, 0, &sys, sizeof sys) > 0;
+	sys.timezone[sizeof sys.timezone - 1] = '\0';
+	sys.language[sizeof sys.language - 1] = '\0';
+
+	if(getenv("TZ") == 0)
+		setenv("TZ", have && sys.timezone[0] != '\0' ? sys.timezone
+		                                             : CRT0_TZ_FALLBACK, 1);
+	if(getenv("LANG") == 0 && have && sys.language[0] != '\0')
+		setenv("LANG", sys.language, 1);
+}
 
 __attribute__((force_align_arg_pointer, noreturn, used))
 void _start(int argc, char **argv, char **envp)
 {
 	environ = (envp != 0 && envp[0] != 0) ? envp : default_env;
+	env_from_kernel();
 
 	/* Registered first, so it runs last: exit() calls atexit handlers in
 	*  the reverse order of registration, and the program's own handlers --

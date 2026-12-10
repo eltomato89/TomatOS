@@ -440,10 +440,12 @@ done:
 /* ------------------------------------------------------------------ */
 
 /* The kernel's own version and build, from sysinfo(), which is where the
-*  boot banner gets them too. */
+*  boot banner gets them too; the host name from kinfo(SYSTEM), which is
+*  "hostname" in /ETC/SYSTEM.CFG -- "tomatos" when the kernel cannot say. */
 int uname(struct utsname *out)
 {
 	tos_sysinfo si;
+	tos_ki_system sys;
 
 	if(out == 0) return __tomatos_fail(EFAULT);
 	memset(out, 0, sizeof *out);
@@ -451,7 +453,13 @@ int uname(struct utsname *out)
 	tos_sysinfo_get(&si, sizeof si);
 
 	strcpy(out->sysname, "TomatOS");
-	strcpy(out->nodename, "tomatos");
+	memset(&sys, 0, sizeof sys);
+	if(tos_kinfo(TOS_KI_SYSTEM, 0, &sys, sizeof sys) > 0 &&
+	   sys.hostname[0] != '\0')
+		memcpy(out->nodename, sys.hostname,
+		       strnlen(sys.hostname, sizeof sys.hostname - 1));
+	else
+		strcpy(out->nodename, "tomatos");
 	strcpy(out->machine, "i686");
 	memcpy(out->release, si.kernel_version,
 	       strnlen(si.kernel_version, sizeof si.kernel_version));
