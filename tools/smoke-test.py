@@ -482,6 +482,12 @@ def key_for(char):
 #                      prompt after the built-in steps, exactly like
 #                      COMMANDS -- needles matched in order against what
 #                      came after the command, then the prompt awaited.
+#   console_session(ctx)
+#                      a function run at the console prompt after all the
+#                      console() lines, for steps that are not a typed line:
+#                      a program started there that wants keys while it
+#                      runs. ctx is a StepContext; the hook leaves the
+#                      prompt back on the console when it is done.
 #   terminal(servers)  the same, typed into the desktop's Terminal after
 #                      TERMINAL_COMMANDS.
 #   desktop(ctx)       a function run while the desktop is up with the
@@ -504,7 +510,8 @@ class StepFailure(Exception):
 
 
 class StepContext(object):
-    """What a step file's desktop() and after_exit() hooks get to work with.
+    """What a step file's console_session(), desktop() and after_exit() hooks
+    get to work with.
 
     monitor   the QEMU monitor: type_line(text), command("sendkey x"),
               screenshot_png(path)
@@ -1138,6 +1145,15 @@ def main():
                   % ("ran \"%s\"" % command.split()[0], time.time() - started,
                      "  (%s)" % command if " " in command else ""))
 
+        # The steps at the console that are more than a typed line. One
+        # context for every hook from here on.
+        context = StepContext(monitor, expect, log_path, started, servers,
+                              outdir)
+        for module in step_files:
+            if hasattr(module, "console_session"):
+                module.console_session(context)
+        text = read_log(log_path)
+
         # --- the Terminal ----------------------------------------------
         #
         # The desktop again, this time with its Terminal open in front
@@ -1172,8 +1188,6 @@ def main():
             print("  ok      : %-14s %.1f s"
                   % ("term \"%s\"" % command, time.time() - started))
 
-        context = StepContext(monitor, expect, log_path, started, servers,
-                              outdir)
         for module in step_files:
             if hasattr(module, "desktop"):
                 module.desktop(context)
