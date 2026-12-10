@@ -3,8 +3,8 @@
 /* InterDisplay-Light at 30 pixels: the Calculator's display when a number is too wide for 48.
 *  23 glyphs, 5269 bytes of coverage. Inter is (c) 2016 The Inter Project
 *  Authors, SIL Open Font License 1.1 -- see LICENSE-Inter.txt beside this file. */
-#include "gfxlib.h"
-#include "gfxfonts.h"
+#include <tomatos/gfxlib.h>
+#include <tomatos/gfxfonts.h>
 
 static const unsigned char coverage[5269] = {
 	0, 159, 214, 73, 0, 227, 251, 22, 23, 254, 202, 0, 76, 255, 138, 0,

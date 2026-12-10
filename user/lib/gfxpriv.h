@@ -10,7 +10,7 @@
 #ifndef __USER_GFXPRIV_H
 #define __USER_GFXPRIV_H
 
-#include "gfxlib.h"
+#include <tomatos/gfxlib.h>
 
 /* n bytes from src to dst, dwords first and the tail in bytes; neither
 *  pointer needs to be aligned. gfxdraw.c says why it is not memcpy(). */

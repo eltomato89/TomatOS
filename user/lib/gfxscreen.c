@@ -76,7 +76,7 @@
 */
 #include "syscall.h"
 #include "lib.h"
-#include "gfxlib.h"
+#include <tomatos/gfxlib.h>
 #include "gfxpriv.h"
 
 

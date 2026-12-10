@@ -24,7 +24,8 @@
 #
 #    user/lib/fonts/inter_*.c   one file per face: coverage, glyph table,
 #                               Latin-1 index, and the gfx_font itself
-#    user/include/gfxfonts.h    the extern declarations for those faces
+#    user/include/tomatos/gfxfonts.h
+#                               the extern declarations for those faces
 #    user/gui/assets.c, .h      pointer, icons, masks and the wallpaper
 #
 #  and, with --preview DIR, PNGs of all of it, for looking at before
@@ -256,7 +257,7 @@ def write_face(name, fname, size, what, face, outdir):
                 "Inter Project\n*  Authors, SIL Open Font License 1.1 -- see "
                 "LICENSE-Inter.txt beside this file. */\n"
                 % (len(glyphs), len(face["coverage"])))
-        f.write('#include "gfxlib.h"\n#include "gfxfonts.h"\n\n')
+        f.write('#include <tomatos/gfxlib.h>\n#include <tomatos/gfxfonts.h>\n\n')
         f.write("static const unsigned char coverage[%d] = {\n%s\n};\n\n"
                 % (max(1, len(face["coverage"])), c_bytes(face["coverage"])))
         f.write("/* code, w, h, left, top, advance (1/64 px), offset */\n")
@@ -286,8 +287,8 @@ def write_fonts_header(faces, path):
         f.write("/* The anti-aliased faces the desktop draws with, one object "
                 "file each under\n*  user/lib/fonts/. Inter, SIL Open Font "
                 "License 1.1. */\n")
-        f.write("#ifndef __USER_GFXFONTS_H\n#define __USER_GFXFONTS_H\n\n")
-        f.write('#include "gfxlib.h"\n\n')
+        f.write("#ifndef TOMATOS_GFXFONTS_H\n#define TOMATOS_GFXFONTS_H\n\n")
+        f.write('#include <tomatos/gfxlib.h>\n\n')
         for name, fname, size, _codes, what in faces:
             f.write("extern const gfx_font font_%s;%s/* %s %d: %s */\n"
                     % (name, " " * (12 - len(name)), fname[:-4], size, what))
@@ -868,12 +869,12 @@ class Assets:
                     "0xAARRGGBB; alpha maps are\n*  8-bit coverage, tinted "
                     "when drawn. */\n")
             f.write("#ifndef __GUI_ASSETS_H\n#define __GUI_ASSETS_H\n\n")
-            f.write('#include "gfxlib.h"\n\n')
+            f.write('#include <tomatos/gfxlib.h>\n\n')
             f.write("\n".join(self.h))
             f.write("\n\n#endif\n")
         with open(c_path, "w") as f:
             f.write(HEADER)
-            f.write('#include "gfxlib.h"\n#include "assets.h"\n\n')
+            f.write('#include <tomatos/gfxlib.h>\n#include "assets.h"\n\n')
             f.write("\n".join(self.c))
 
 
@@ -949,7 +950,7 @@ def main():
         rendered.append((name, face))
         print("  FONT    %s  (%d glyphs)" % (os.path.relpath(path, REPO),
                                              len(face["glyphs"])))
-    write_fonts_header(FACES, os.path.join(REPO, "user", "include",
+    write_fonts_header(FACES, os.path.join(REPO, "user", "include", "tomatos",
                                            "gfxfonts.h"))
     with open(os.path.join(fontdir, "LICENSE.txt"), "rb") as src, \
          open(os.path.join(lib_fonts, "LICENSE-Inter.txt"), "wb") as dst:

@@ -524,8 +524,9 @@ static void explain_no_screen(int rc)
 			printf("     the back buffer compiled into this program can hold.\n");
 			printf("     That buffer is .bss and cannot grow at run time, so\n");
 			printf("     the way out is a smaller mode or a taller ceiling in\n");
-			printf("     user/include/gfxlib.h -- which costs 4 more bytes of\n");
-			printf("     memory per pixel, twice over in this program.\n");
+			printf("     user/include/tomatos/gfxlib.h -- which costs 4 more\n");
+			printf("     bytes of memory per pixel, twice over in this\n");
+			printf("     program.\n");
 			break;
 
 		case SYS_ENOSYS:

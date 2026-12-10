@@ -5,7 +5,7 @@
 #ifndef __GUI_ASSETS_H
 #define __GUI_ASSETS_H
 
-#include "gfxlib.h"
+#include <tomatos/gfxlib.h>
 
 extern const gfx_image img_cursor;        /* 20x26, the pointer, tip at its hotspot */
 #define CURSOR_HOT_X                3   /* the arrow's tip in img_cursor */

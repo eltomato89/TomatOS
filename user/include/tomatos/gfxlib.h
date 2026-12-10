@@ -94,10 +94,8 @@
 *  that actually changed, and the clip window is what makes "the whole scene"
 *  cost the changed pixels instead of all of them.
 */
-#ifndef __USER_GFXLIB_H
-#define __USER_GFXLIB_H
-
-#include "syscall.h"
+#ifndef TOMATOS_GFXLIB_H
+#define TOMATOS_GFXLIB_H
 
 
 /* ------------------------------------------------------------------ */

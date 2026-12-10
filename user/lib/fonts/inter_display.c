@@ -3,8 +3,8 @@
 /* InterDisplay-Light at 48 pixels: the Clock's time and the Calculator's display.
 *  23 glyphs, 12914 bytes of coverage. Inter is (c) 2016 The Inter Project
 *  Authors, SIL Open Font License 1.1 -- see LICENSE-Inter.txt beside this file. */
-#include "gfxlib.h"
-#include "gfxfonts.h"
+#include <tomatos/gfxlib.h>
+#include <tomatos/gfxfonts.h>
 
 static const unsigned char coverage[12914] = {
 	0, 0, 44, 142, 142, 136, 2, 0, 0, 114, 255, 255, 201, 0, 0, 0,

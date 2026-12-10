@@ -3,8 +3,8 @@
 /* Inter-Light at 36 pixels: the Calculator's operator keys.
 *  5 glyphs, 1094 bytes of coverage. Inter is (c) 2016 The Inter Project
 *  Authors, SIL Open Font License 1.1 -- see LICENSE-Inter.txt beside this file. */
-#include "gfxlib.h"
-#include "gfxfonts.h"
+#include <tomatos/gfxlib.h>
+#include <tomatos/gfxfonts.h>
 
 static const unsigned char coverage[1094] = {
 	0, 0, 0, 0, 0, 0, 0, 46, 109, 99, 0, 0, 0, 0, 0, 0,

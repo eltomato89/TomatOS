@@ -57,7 +57,7 @@
 *  particular glyphs rather than inventing new ones.
 */
 #include "lib.h"
-#include "gfxlib.h"
+#include <tomatos/gfxlib.h>
 #include "gfxpriv.h"
 
 

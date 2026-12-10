@@ -3,8 +3,8 @@
 /* Inter-Regular at 24 pixels: the Calculator's digit and function keys.
 *  17 glyphs, 3647 bytes of coverage. Inter is (c) 2016 The Inter Project
 *  Authors, SIL Open Font License 1.1 -- see LICENSE-Inter.txt beside this file. */
-#include "gfxlib.h"
-#include "gfxfonts.h"
+#include <tomatos/gfxlib.h>
+#include <tomatos/gfxfonts.h>
 
 static const unsigned char coverage[3647] = {
 	0, 0, 83, 158, 164, 113, 9, 0, 0, 0, 0, 0, 0, 0, 70, 142,

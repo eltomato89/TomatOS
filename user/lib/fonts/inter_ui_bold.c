@@ -3,8 +3,8 @@
 /* Inter-SemiBold at 13 pixels: window titles, the focused app's name in the menu bar.
 *  206 glyphs, 15106 bytes of coverage. Inter is (c) 2016 The Inter Project
 *  Authors, SIL Open Font License 1.1 -- see LICENSE-Inter.txt beside this file. */
-#include "gfxlib.h"
-#include "gfxfonts.h"
+#include <tomatos/gfxlib.h>
+#include <tomatos/gfxfonts.h>
 
 static const unsigned char coverage[15106] = {
 	118, 139, 0, 210, 247, 0, 206, 244, 0, 202, 240, 0, 199, 235, 0, 194,

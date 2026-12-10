@@ -25,8 +25,8 @@
 #include "syscall.h"
 #include "lib.h"
 #include <tomatos/abi.h>
-#include "gfxlib.h"
-#include "gfxfonts.h"
+#include <tomatos/gfxlib.h>
+#include <tomatos/gfxfonts.h>
 #include "assets.h"
 
 

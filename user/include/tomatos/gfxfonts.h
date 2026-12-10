@@ -2,10 +2,10 @@
 *  "make assets" instead. */
 /* The anti-aliased faces the desktop draws with, one object file each under
 *  user/lib/fonts/. Inter, SIL Open Font License 1.1. */
-#ifndef __USER_GFXFONTS_H
-#define __USER_GFXFONTS_H
+#ifndef TOMATOS_GFXFONTS_H
+#define TOMATOS_GFXFONTS_H
 
-#include "gfxlib.h"
+#include <tomatos/gfxlib.h>
 
 extern const gfx_font font_ui;          /* Inter-Regular 13: menus, window bodies, the menu bar clock */
 extern const gfx_font font_ui_bold;     /* Inter-SemiBold 13: window titles, the focused app's name in the menu bar */

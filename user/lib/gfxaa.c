@@ -53,7 +53,7 @@
 *  never shifted, never refused.
 */
 #include "lib.h"
-#include "gfxlib.h"
+#include <tomatos/gfxlib.h>
 
 #define AA_INLINE static __inline__ __attribute__((always_inline))
 

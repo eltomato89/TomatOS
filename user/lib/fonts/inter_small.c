@@ -3,8 +3,8 @@
 /* Inter-Regular at 11 pixels: status lines, column headings, captions.
 *  206 glyphs, 10821 bytes of coverage. Inter is (c) 2016 The Inter Project
 *  Authors, SIL Open Font License 1.1 -- see LICENSE-Inter.txt beside this file. */
-#include "gfxlib.h"
-#include "gfxfonts.h"
+#include <tomatos/gfxlib.h>
+#include <tomatos/gfxfonts.h>
 
 static const unsigned char coverage[10821] = {
 	0, 43, 7, 0, 246, 41, 0, 244, 38, 0, 241, 34, 0, 239, 31, 0,

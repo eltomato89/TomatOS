@@ -3,8 +3,8 @@
 /* Inter-Regular at 13 pixels: menus, window bodies, the menu bar clock.
 *  206 glyphs, 13723 bytes of coverage. Inter is (c) 2016 The Inter Project
 *  Authors, SIL Open Font License 1.1 -- see LICENSE-Inter.txt beside this file. */
-#include "gfxlib.h"
-#include "gfxfonts.h"
+#include <tomatos/gfxlib.h>
+#include <tomatos/gfxfonts.h>
 
 static const unsigned char coverage[13723] = {
 	114, 80, 204, 142, 201, 139, 199, 135, 197, 132, 194, 130, 191, 127, 0, 0,
