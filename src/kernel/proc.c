@@ -26,12 +26,18 @@
 *  ended, in the same step as the claim (proc_claim()); a decision made
 *  before it could be about a proc that is gone or replaced by then.
 *
-*  One gap is left and accepted. A program that is aborted from outside
-*  while it is in the middle of its own exit -- Ctrl+C landing between the
-*  release claiming the proc and the last descriptor being closed -- never
-*  runs again, and what it had not yet closed is not closed by anyone. It
-*  needs a keystroke inside a window of a few microseconds, and costs a few
-*  hundred bytes of heap.
+*  A KILL WAITS for the release. Between the claim and the last descriptor
+*  closed, the proc and everything still in it are known to nobody but the
+*  releasing task's locals -- and closing can sleep, on the FAT lock or the
+*  network, for as long as the device takes. A program that is killed in
+*  there -- Ctrl+C on a program in its own exit, kill() from its parent --
+*  never runs again, and every descriptor it had not closed yet, with its
+*  FAT node or its window's frames, would stay taken. So the release is a
+*  task_nokill_begin()/_end() stretch (system.h), and so is every call here
+*  that holds a kfile in a local only: close() and dup2() between taking
+*  the descriptor out of the table and dropping the reference, and a last
+*  reference's release() itself (kfile_drop()). A kill that arrives in one
+*  is carried out when it ends.
 */
 #include <system.h>
 #include <stdio.h>
@@ -111,31 +117,41 @@ void kfile_ref(kfile *f)
 
 /* kfile_put(), saying whether the reference goes with a program that was
 *  aborted. Only the last reference's say counts: a socket a parent shares
-*  with a child that faulted is still the parent's to close as it likes. */
+*  with a child that faulted is still the parent's to close as it likes.
+*
+*  A kill waits for the end (see the head of this file): once the count is
+*  down, the last reference is held by this function's locals only, and a
+*  release cut short would never be finished by anyone. */
 static void kfile_drop(kfile *f, int aborted)
 {
 	unsigned long irq;
 	int last;
+
+	task_nokill_begin();
 
 	irq = irq_save();
 	f->refs--;
 	last = (f->refs == 0);
 	irq_restore(irq);
 
-	if (!last) return;
+	if (last)
+	{
+		/* With interrupts on: a release may sleep on the FAT lock or wait
+		*  for the network. Nobody else can reach f any more -- the last
+		*  descriptor that named it is gone -- so there is nothing to race
+		*  with. */
+		f->aborted = aborted;
+		if (f->ops != 0 && f->ops->release != 0)
+			f->ops->release(f);
 
-	/* With interrupts on: a release may sleep on the FAT lock or wait for
-	*  the network. Nobody else can reach f any more -- the last descriptor
-	*  that named it is gone -- so there is nothing to race with. */
-	f->aborted = aborted;
-	if (f->ops != 0 && f->ops->release != 0)
-		f->ops->release(f);
+		irq = irq_save();
+		kfiles_open--;
+		irq_restore(irq);
 
-	irq = irq_save();
-	kfiles_open--;
-	irq_restore(irq);
+		free(f);
+	}
 
-	free(f);
+	task_nokill_end();
 }
 
 void kfile_put(kfile *f)
@@ -406,8 +422,17 @@ void proc_release(int pid)
 
 	if (pid < 0 || pid >= MAX_TASKS) return;
 
+	/* From before the claim: after it, the proc is this function's alone,
+	*  and a kill in the middle would leave every descriptor not closed yet
+	*  open for good (see the head of this file). The stretch ends with
+	*  interrupts on in every caller -- sys_exit() turns them off only
+	*  after the release. */
+	task_nokill_begin();
+
 	p = proc_claim(pid, 0);
 	if (p != 0) proc_finish(p);
+
+	task_nokill_end();
 }
 
 void proc_note_exit(int status)
@@ -432,8 +457,12 @@ void proc_reap_dead(void)
 		*  and decides, with interrupts off. */
 		if (proc_tab[i] == 0) continue;
 
+		/* The reaper is a kernel task nobody kills; the stretch is
+		*  proc_release()'s rule kept for its own sake. */
+		task_nokill_begin();
 		p = proc_claim(i, 1);
 		if (p != 0) proc_finish(p);
+		task_nokill_end();
 	}
 }
 
@@ -609,9 +638,14 @@ int sys_fd_close(struct regs *r)
 	rc = fd_lookup(fd, &p, &f);
 	if (rc < 0) return rc;
 
+	/* Out of the table, the reference is held by f alone until
+	*  kfile_put() has dropped it: a kill in between would leave it
+	*  taken for good. See the head of this file. */
+	task_nokill_begin();
 	p->fd[fd]      = 0;
 	p->fdflags[fd] = 0;
 	kfile_put(f);
+	task_nokill_end();
 	return 0;
 }
 
@@ -815,22 +849,29 @@ int sys_fd_dup(struct regs *r)
 	newfd = (int)r->ecx;
 	flags = (int)r->edx & PROC_FD_CLOEXEC;
 
+	/* A reference taken and not in the table yet, or one out of the table
+	*  and not dropped yet, is held by a local only: both stretches wait
+	*  for a kill (see the head of this file). */
 	if (newfd == -1)
 	{
+		task_nokill_begin();
 		kfile_ref(f);
 		rc = proc_fd_install(p, f, 0, flags);
 		if (rc < 0) kfile_put(f);
+		task_nokill_end();
 		return rc;
 	}
 
 	if (newfd < 0 || newfd >= TOS_OPEN_MAX) return -TOS_EBADF;
 	if (newfd == (int)r->ebx) return newfd;
 
+	task_nokill_begin();
 	kfile_ref(f);
 	old = p->fd[newfd];
 	p->fd[newfd]      = f;
 	p->fdflags[newfd] = (uint8_t)flags;
 	if (old != 0) kfile_put(old);
+	task_nokill_end();
 	return newfd;
 }
 
@@ -857,10 +898,13 @@ int sys_fd_fcntl(struct regs *r)
 	case TOS_F_DUPFD:
 	case TOS_F_DUPFD_CLOEXEC:
 		if (arg < 0 || arg >= TOS_OPEN_MAX) return -TOS_EINVAL;
+		/* As in sys_fd_dup(). */
+		task_nokill_begin();
 		kfile_ref(f);
 		rc = proc_fd_install(p, f, arg,
 		                     cmd == TOS_F_DUPFD_CLOEXEC ? PROC_FD_CLOEXEC : 0);
 		if (rc < 0) kfile_put(f);
+		task_nokill_end();
 		return rc;
 
 	case TOS_F_GETFD:

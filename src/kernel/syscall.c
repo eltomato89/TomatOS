@@ -804,12 +804,21 @@ static void sysfb_start_janitor(void)
 
 	if(sysfb_janitor) return;
 
+	/* The program that asked for the screen could be killed between the
+	*  task being built and being started, and leave it suspended in its
+	*  slot for good -- with the next fb_map() building another. A kill
+	*  waits for the end of this (task_nokill_begin(), system.h). */
+	task_nokill_begin();
+
 	pid = taskmgr_add_task(sysfb_reclaim_task, "Screen Reclaim Task",
 	                       TASK_PRIORITY_LOW);
-	if(pid < 0) return;
+	if(pid >= 0)
+	{
+		taskmgr_task_start(pid);
+		sysfb_janitor = 1;
+	}
 
-	taskmgr_task_start(pid);
-	sysfb_janitor = 1;
+	task_nokill_end();
 }
 
 /* Position and width of one colour channel, read off the bit mask that channel

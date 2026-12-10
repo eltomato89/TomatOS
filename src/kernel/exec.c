@@ -1761,7 +1761,7 @@ static int words_from_args(const char *name, const char *args,
 	return 0;
 }
 
-int exec_spawn_path(const char *path, const char *args, int prio)
+static int spawn_path(const char *path, const char *args, int prio)
 {
 	exec_image img;
 	exec_word  words[EXEC_ARGV_MAX];
@@ -1802,7 +1802,7 @@ int exec_spawn_path(const char *path, const char *args, int prio)
 	return pid;
 }
 
-int exec_spawn(int index, const char *args, int prio)
+static int spawn_index(int index, const char *args, int prio)
 {
 	exec_image  img;
 	exec_file  *f;
@@ -1817,7 +1817,7 @@ int exec_spawn(int index, const char *args, int prio)
 	*  module. It is handed on rather than duplicated here - the loader is
 	*  the same one, only the source of the bytes differs. */
 	f = file_at(index);
-	if (f != 0) return exec_spawn_path(f->path, args, prio);
+	if (f != 0) return spawn_path(f->path, args, prio);
 
 	if (index < 0 || index >= module_count)
 	{
@@ -1878,9 +1878,9 @@ int exec_module_for_path(const char *path)
 *  boot module of the same name when the file cannot be opened, so a
 *  program can start another on the machine whose disk the kernel cannot
 *  read. The task comes back suspended, like every other spawn. */
-int exec_spawn_vec(const char *path, const char *const *argv, int argc,
-                   const char *const *envp, int envc,
-                   const tos_spawn_opts *opts, int prio)
+static int spawn_vec(const char *path, const char *const *argv, int argc,
+                     const char *const *envp, int envc,
+                     const tos_spawn_opts *opts, int prio)
 {
 	exec_image  img;
 	exec_word  *words;
@@ -1973,5 +1973,53 @@ int exec_spawn_vec(const char *path, const char *const *argv, int argc,
 	}
 
 	free(words);
+	return pid;
+}
+
+/* --- The entry points ----------------------------------------------------- */
+
+/* Each load runs as one task_nokill_begin()/_end() stretch (system.h) in the
+*  caller's context. The loader holds things only its own locals know of:
+*  the FAT node of the file from image_open_file() to image_close(), the
+*  heap copy of the headers and the argument words, and from
+*  taskmgr_add_user_task() on a task that is built and not started, whose
+*  proc holds a reference on every descriptor it inherits. A kill from
+*  outside -- Ctrl+C on the program that called spawnv() -- would leave all
+*  of it taken for good: an open node makes the file EBUSY for every later
+*  rename and delete. With the stretch the kill waits for the end of the
+*  load, which disk reads with their timeouts bound.
+*
+*  The task still comes back suspended. A caller that must not leave it
+*  that way if it is killed right after holds a stretch of its own around
+*  the load and taskmgr_task_start() (sys_spawnv()); the stretches nest. */
+int exec_spawn_path(const char *path, const char *args, int prio)
+{
+	int pid;
+
+	task_nokill_begin();
+	pid = spawn_path(path, args, prio);
+	task_nokill_end();
+	return pid;
+}
+
+int exec_spawn(int index, const char *args, int prio)
+{
+	int pid;
+
+	task_nokill_begin();
+	pid = spawn_index(index, args, prio);
+	task_nokill_end();
+	return pid;
+}
+
+int exec_spawn_vec(const char *path, const char *const *argv, int argc,
+                   const char *const *envp, int envc,
+                   const tos_spawn_opts *opts, int prio)
+{
+	int pid;
+
+	task_nokill_begin();
+	pid = spawn_vec(path, argv, argc, envp, envc, opts, prio);
+	task_nokill_end();
 	return pid;
 }

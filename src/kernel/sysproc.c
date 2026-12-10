@@ -325,8 +325,21 @@ int sys_spawnv(struct regs *r)
 	rc = proc_path(self, 0, (uint32_t)r->ebx, &path);
 	if (rc != 0) return rc;
 
+	/* A kill waits from here until the child runs. b is on the heap and
+	*  known only to this function, and between exec_spawn_vec() and
+	*  taskmgr_task_start() the child is built and suspended: a parent
+	*  killed in there -- Ctrl+C in the middle of a spawn -- would leave
+	*  the buffer allocated and the child suspended for good, holding its
+	*  slot, its memory and a reference on every descriptor it inherited.
+	*  The loader's own stretch nests inside this one. */
+	task_nokill_begin();
+
 	b = (spawn_args *)malloc(sizeof(spawn_args));
-	if (b == 0) return -TOS_ENOMEM;
+	if (b == 0)
+	{
+		task_nokill_end();
+		return -TOS_ENOMEM;
+	}
 
 	used = 0;
 	argc = 0;
@@ -362,6 +375,7 @@ int sys_spawnv(struct regs *r)
 	if (rc != 0)
 	{
 		free(b);
+		task_nokill_end();
 		return rc;
 	}
 
@@ -372,7 +386,11 @@ int sys_spawnv(struct regs *r)
 	                     TASK_PRIORITY_NORMAL);
 	free(b);
 
-	if (pid < 0) return spawn_errno(path);
+	if (pid < 0)
+	{
+		task_nokill_end();
+		return spawn_errno(path);
+	}
 
 	irq = sysproc_irq_save();
 	slots[pid].parent     = self->pid;
@@ -394,6 +412,8 @@ int sys_spawnv(struct regs *r)
 	*  notices a dead owner by itself -- the shell's own program start does
 	*  the same. */
 	taskmgr_task_start(pid);
+
+	task_nokill_end();
 	return pid;
 }
 

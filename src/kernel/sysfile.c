@@ -21,6 +21,19 @@
 *  answer straight back. Nothing is cached at this level: every call takes
 *  the FAT lock, and the kernel shell and the program loader see the same
 *  files a program does.
+*
+*  A KILL WAITS wherever a node reference lives in a local only. open()
+*  takes the node before there is a descriptor for it -- and with O_TRUNC
+*  holds it through a truncation that writes the FAT for every cluster --
+*  and stat() and chdir() borrow the node of an open file for the length of
+*  the call (fat_node_use() in fat.c), across the disk reads a directory's
+*  size takes. A program killed in there -- Ctrl+C, kill() -- never runs
+*  again, the reference is never given back, and the file stays EBUSY for
+*  every rename and delete until the next boot. Those calls are
+*  task_nokill_begin()/_end() stretches (system.h): from before the node is
+*  taken until it sits in the descriptor table or has been put back. The
+*  calls that only name a path -- mkdir, rmdir, unlink, rename -- hold no
+*  reference, and a kill in them leaves the FAT lock to fat_lock_reap().
 */
 #include <system.h>
 #include <string.h>
@@ -297,8 +310,15 @@ int sys_file_open(struct regs *r)
 	if ((flags & TOS_O_TRUNC) && acc != TOS_O_RDONLY)
 		how |= FAT_OPEN_TRUNC;
 
+	/* From the node to the descriptor: see the head of this file. */
+	task_nokill_begin();
+
 	rc = fat_open_node(path, how, &n);
-	if (rc < 0) return rc;
+	if (rc < 0)
+	{
+		task_nokill_end();
+		return rc;
+	}
 
 	dir = fat_node_is_dir(n);
 	f = kfile_new(dir ? KF_DIR : KF_FILE, dir ? &dir_ops : &file_ops, n,
@@ -306,12 +326,15 @@ int sys_file_open(struct regs *r)
 	if (f == 0)
 	{
 		fat_node_put(n);
+		task_nokill_end();
 		return -TOS_ENFILE;
 	}
 
 	rc = proc_fd_install(p, f, 0,
 	                     (flags & TOS_O_CLOEXEC) ? PROC_FD_CLOEXEC : 0);
 	if (rc < 0) kfile_put(f);
+
+	task_nokill_end();
 	return rc;
 }
 
@@ -334,7 +357,11 @@ int sys_file_stat(struct regs *r)
 	rc = proc_path(p, 0, (uint32_t)r->ebx, &path);
 	if (rc < 0) return rc;
 
+	/* fat_stat_path() borrows the node of an open file: see the head of
+	*  this file. */
+	task_nokill_begin();
 	rc = fat_stat_path(path, &fs);
+	task_nokill_end();
 	if (rc < 0) return rc;
 
 	memset(&st, 0, sizeof(st));
@@ -431,7 +458,10 @@ int sys_file_chdir(struct regs *r)
 	rc = proc_path(p, 0, (uint32_t)r->ebx, &path);
 	if (rc < 0) return rc;
 
+	/* As in stat(). */
+	task_nokill_begin();
 	rc = fat_stat_path(path, &fs);
+	task_nokill_end();
 	if (rc < 0) return rc;
 	if (!fs.is_dir) return -TOS_ENOTDIR;
 
