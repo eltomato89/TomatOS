@@ -243,31 +243,34 @@ extern char usertext_end[];
 *
 *  Where a command that is not built in is looked for, and what its file is
 *  called: the Makefile copies every user program into /BIN as NAME.ELF, an
-*  upper case 8.3 name, and the shell builds that same name in run_path()
-*  and nowhere else -- what the user types is lower case, the path it asks
-*  for is upper case 8.3.
+*  upper case 8.3 name, and run_path() turns a typed word into that same
+*  name -- what the user types is lower case, the path it asks for is upper
+*  case with the extension.
 *
-*  That is a convention now rather than a constraint. fat.c reads VFAT long
+*  The 8.3 part is a convention, not a constraint. fat.c reads VFAT long
 *  names and ignores case in a lookup, so a program copied in under a lower
-*  case or a longer name would be on the disk and found by either of its
-*  names; what keeps /BIN in 8.3 is that run_path() builds an 8.3 path,
-*  into a buffer sized for one. */
+*  case or a longer name is found by any spelling of either of its names,
+*  and run_path() makes a path of a word of any length. */
 #define BIN_DIR          "/BIN/"
 #define BIN_EXT          ".ELF"
 
-/* The "8" of 8.3, and therefore the longest command name run_path() makes a
-*  path of -- the shell's limit, not the volume's. */
-#define BIN_NAME_MAX     8
+/* The longest path run_path() makes: the longest the system has. A word
+*  is far shorter -- prmv() keeps 99 characters of one -- but the buffer is
+*  a static (see run_path()), so being generous costs no stack. */
+#define BIN_PATH_MAX     TOS_PATH_MAX
 
-/* "/BIN/" plus eight characters plus ".ELF" plus the terminator. */
-#define BIN_PATH_MAX     18
+/* The longest program name "help" lists as it is: the "8" of 8.3. A file
+*  with a longer long name is listed by its 8.3 alias instead, which runs it
+*  just as well, so every name fits the columns below. Typing has no such
+*  limit. */
+#define BIN_LIST_MAX     8
 
 /* Upper bound on the walk over /BIN that "help" does. fat_readdir() says when
 *  it is done, so this is not how the loop normally ends -- it is the guard
 *  that keeps a damaged or looping directory from hanging the shell. */
 #define BIN_MAX_ENTRIES  4096
 
-/* The listing "help" prints. A name is at most BIN_NAME_MAX characters once
+/* The listing "help" prints. A name is at most BIN_LIST_MAX characters once
 *  the extension is off, so ten leaves two spaces between columns, and six of
 *  those plus the leading tab stay inside eighty columns. */
 #define BIN_NAME_WIDTH   10
@@ -894,7 +897,7 @@ static void fs_df(void);
 
 static int  run_name_char(char c);
 static char run_upper(char c);
-static int  run_path(const char *word, char *path);
+static const char *run_path(const char *word);
 static const char *run_arguments(char *cmd);
 static void run_wait(int pid, const char *name);
 static void run_not_found(const char *word, const char *path);
@@ -3338,39 +3341,37 @@ void diskfree(char *cmd)
 *  /BIN/LS.ELF is found here, and it is typed exactly as it was before.
 *
 *  Three things had to be got right for that to be usable rather than merely
-*  present, and they are the three routines below: the name has to be turned
-*  into something a FAT volume can actually hold (run_path), the rest of the
-*  line has to reach the program intact (run_arguments), and the shell has to
-*  wait rather than print its prompt into somebody's output (run_wait). */
+*  present, and they are the three routines below: the word has to be turned
+*  into the path of a file (run_path), the rest of the line has to reach the
+*  program intact (run_arguments), and the shell has to wait rather than
+*  print its prompt into somebody's output (run_wait). */
 
-/* Whether a character may stand in an 8.3 short name.
+/* Whether a character may stand in a file name on this volume.
 *
-*  The set is FAT's, not this file's invention: letters, digits and the
-*  handful of punctuation marks DOS left alone. Everything else is excluded
-*  for a reason worth being precise about -- the space and the dot end a name
-*  field, '/' is the separator this shell builds the path with, and
-*  "*+,:;<=>?[\]| and the quote are reserved. A word containing any of them
-*  can never name a file here, so building a path out of it would only produce
-*  a nonsense string to fail on later. */
+*  The set is VFAT's, not this file's invention: everything but the control
+*  characters and "*:<>?\| and the quote, which Windows reserves and fat.c
+*  refuses in a new name for that reason. '/' passes too, because it is the
+*  separator of a word that is a path. A word with any of the rest can never
+*  name a file here, so building a path out of it would only produce a
+*  nonsense string to fail on later. */
 static int run_name_char(char c)
 {
-	static const char allowed[] = "$%'-_@~`!(){}^#&";
+	static const char reserved[] = "\"*:<>?\\|";
 	int i;
 
-	if(c >= 'A' && c <= 'Z') return 1;
-	if(c >= 'a' && c <= 'z') return 1;
-	if(c >= '0' && c <= '9') return 1;
+	if((unsigned char)c < 0x20 || c == 0x7F) return 0;
 
-	for(i = 0; allowed[i] != EOS; i++)
+	for(i = 0; reserved[i] != EOS; i++)
 	{
-		if(allowed[i] == c) return 1;
+		if(reserved[i] == c) return 0;
 	}
 
-	return 0;
+	return 1;
 }
 
-/* ASCII case folding, which is all an 8.3 name needs -- everything outside
-*  a..z is already what it has to be. */
+/* ASCII case folding, for the spelling of a path rather than for finding
+*  the file -- fat.c folds case itself. Everything outside a..z, UTF-8
+*  included, is left as it is. */
 static char run_upper(char c)
 {
 	if(c >= 'a' && c <= 'z') return (char)(c - 'a' + 'A');
@@ -3378,57 +3379,81 @@ static char run_upper(char c)
 	return c;
 }
 
+/* The path run_path() builds. A static rather than a local, because a path
+*  may be as long as the system allows and the kernel stack is 4 KiB; the
+*  shell is a single task, and the only one that comes here. */
+static char run_path_buf[BIN_PATH_MAX];
+
 /* The one place that turns a typed word into the path of a program.
 *
-*  Returns 1 and fills path (BIN_PATH_MAX bytes) when the word can name a file
-*  in BIN_DIR, and 0 when it cannot -- too long for the eight characters an
-*  8.3 name has, empty, or carrying a character run_name_char() refuses. A
-*  refusal is not an error to report: nothing on this volume can be called
-*  that, so the answer to "is there a program of that name" is simply no.
+*  Returns the path, or 0 when no file could be called that -- an empty word,
+*  or one carrying a character run_name_char() refuses. A refusal is not an
+*  error to report: nothing on this volume can be called that, so the answer
+*  to "is there a program of that name" is simply no. The path stays valid
+*  until the next call.
+*
+*  A word is a name in BIN_DIR, or, once it has a '/' in it, a path of its
+*  own, from the root: the shell has no working directory, and a program it
+*  starts begins in "/". A name is upper-cased the way the Makefile names the
+*  files and a path is kept as typed; neither decides anything, because
+*  fat.c ignores case in a lookup and finds a long name and its 8.3 alias
+*  alike. So "wdemo", "WDemo.elf", "bin/wdemo" and "/BIN/WDEMO.ELF" all name
+*  /BIN/WDEMO.ELF, and a long name in /BIN is typed like any other.
 *
 *  The extension belongs to the mechanism rather than to the command, and
 *  that cuts both ways: "cat" becomes /BIN/CAT.ELF, and a "cat.elf" that was
-*  typed anyway has the extension taken off again instead of becoming
-*  /BIN/CAT.ELF.ELF. It is not a name this shell would ever print -- "help"
+*  typed anyway gets no second one, so it does not become /BIN/CAT.ELF.ELF.
+*  It is not a name this shell would ever print -- "help"
 *  lists the programs without it -- but it is what somebody who has just read
 *  a module list or a directory listing will type, and the module lookup in
 *  exec.c ignores the extension for exactly the same reason. The two halves
 *  of "is there a program called this" have to agree on what the name is, or
 *  the same word finds a program on one machine and not on the next. */
-static int run_path(const char *word, char *path)
+static const char *run_path(const char *word)
 {
 	int len;
+	int ext;
+	int is_path;
 	int at;
 	int i;
 
 	len = (int)strlen(word);
+	if(len < 1) return 0;
 
-	/* The extension off before anything else, so that BIN_NAME_MAX still
-	*  bounds the eight characters of the 8.3 name and not the twelve a
-	*  fully spelled out "hello.elf" would occupy. */
-	if(len > (int)strlen(BIN_EXT) && word[len - 4] == '.'
-	   && run_upper(word[len - 3]) == 'E' && run_upper(word[len - 2]) == 'L'
-	   && run_upper(word[len - 1]) == 'F')
-		len -= (int)strlen(BIN_EXT);
-
-	if(len < 1 || len > BIN_NAME_MAX) return 0;
-
+	is_path = 0;
 	for(i = 0; i < len; i++)
 	{
 		if(!run_name_char(word[i])) return 0;
+		if(word[i] == '/') is_path = 1;
 	}
 
-	strcpy(path, BIN_DIR);
-	at = (int)strlen(path);
+	ext = (len > (int)strlen(BIN_EXT) && word[len - 4] == '.'
+	       && run_upper(word[len - 3]) == 'E' && run_upper(word[len - 2]) == 'L'
+	       && run_upper(word[len - 1]) == 'F');
+
+	at = 0;
+	if(!is_path)
+	{
+		/* A name gets BIN_EXT in its canonical spelling: the extension
+		*  comes off here and goes back on below. */
+		if(ext) len -= (int)strlen(BIN_EXT);
+		ext = 0;
+
+		strcpy(run_path_buf, BIN_DIR);
+		at = (int)strlen(BIN_DIR);
+	}
+
+	if(at + len + (ext ? 0 : (int)strlen(BIN_EXT)) >= BIN_PATH_MAX) return 0;
 
 	for(i = 0; i < len; i++)
 	{
-		path[at + i] = run_upper(word[i]);
+		run_path_buf[at + i] = is_path ? word[i] : run_upper(word[i]);
 	}
+	run_path_buf[at + len] = EOS;
 
-	strcpy(path + at + len, BIN_EXT);
+	if(!ext) strcpy(run_path_buf + at + len, BIN_EXT);
 
-	return 1;
+	return run_path_buf;
 }
 
 /* Everything after the command word, as one string, or 0 when there is
@@ -3609,8 +3634,8 @@ static void run_wait(int pid, const char *name)
 *  fact about the machine -- but it is one of two lines rather than the whole
 *  answer, and it no longer stands where the reason should be.
 *
-*  path is the file this word would have named, or 0 when no 8.3 name on a FAT
-*  volume could ever be spelled that way. */
+*  path is the file this word would have named, or 0 when no file on a FAT
+*  volume could ever be called that. */
 static void run_not_found(const char *word, const char *path)
 {
 	int mods;
@@ -3637,8 +3662,9 @@ static void run_not_found(const char *word, const char *path)
 		       BIN_DIR);
 		fs_explain_unmounted();
 	} else if(path == 0) {
-		printf("      - disk: no 8.3 file name can be spelled that way, so\n");
-		printf("        nothing in %s could ever carry it.\n", BIN_DIR);
+		printf("      - disk: no file can be called that, so nothing in %s\n",
+		       BIN_DIR);
+		printf("        could ever carry it.\n");
 	} else {
 		printf("      - disk: there is no %s on the mounted volume.\n", path);
 	}
@@ -3652,7 +3678,7 @@ static void run_not_found(const char *word, const char *path)
 		printf("      Everything this machine can run came with its boot image,\n");
 		printf("      so a missing program is one that was not built into it.\n");
 	} else if(fat_mounted()) {
-		printf("      Put the program in %s as an 8.3 %s file to add it.\n",
+		printf("      Put the program in %s as a %s file to add it.\n",
 		       BIN_DIR, BIN_EXT);
 	}
 
@@ -3662,15 +3688,18 @@ static void run_not_found(const char *word, const char *path)
 /* A word the built-in list did not know: look for a program of that name and
 *  run it, and only say "Unknown command" when there is none.
 *
-*  Two places hold programs and they are asked in this order: the file in
-*  BIN_DIR first, the bootloader modules second. That order is the one a
-*  machine with a disk already had, and it is kept deliberately -- a program
-*  copied onto the volume is the one somebody put there most recently, and a
-*  module is what the image was built with months ago, so the disk is the
-*  place an update can appear. A machine with no volume simply never gets a
-*  hit in the first place and falls through to the second, which is the whole
-*  point: the module path must not sit behind a "nothing is mounted" check
-*  that gives up before reaching it.
+*  Two places hold programs and they are asked in this order: the file
+*  run_path() names first, the bootloader module of the same name second --
+*  the order and the fallback spawnv() has too (exec_spawn_vec()), and the
+*  module is found the same way, by exec_module_for_path(), so a word and the
+*  path it stands for find the same program from the Terminal and from a
+*  program. That order is the one a machine with a disk already had, and it
+*  is kept deliberately -- a program copied onto the volume is the one
+*  somebody put there most recently, and a module is what the image was built
+*  with months ago, so the disk is the place an update can appear. A machine
+*  with no volume simply never gets a hit in the first place and falls
+*  through to the second, which is the whole point: the module path must not
+*  sit behind a "nothing is mounted" check that gives up before reaching it.
 *
 *  The file is looked up with fat_size() before exec_spawn_path() is asked to
 *  load it, and that is not a redundant walk of the directory. It separates
@@ -3682,12 +3711,12 @@ static void run_not_found(const char *word, const char *path)
 *  command. */
 static void run_program(const char *word, char *cmd)
 {
-	char path[BIN_PATH_MAX];
+	const char *path;
 	const char *args;
 	const char *from;
 	uint32_t size;
-	int have_path;
 	int index;
+	int len;
 	int pid;
 
 	/* Read before anything is spawned, because it points into the caller's
@@ -3696,21 +3725,28 @@ static void run_program(const char *word, char *cmd)
 	   able to tell from its own argv. */
 	args = run_arguments(cmd);
 
-	have_path = run_path(word, path);
+	/* prmv() keeps 99 characters of a word and drops the rest without a
+	   word, and a name cut short could be the whole name of some other
+	   file. The line starts with the word -- the dispatch never gets here
+	   for a line that starts with a blank -- so the character behind it in
+	   the line says whether it arrived whole. */
+	len  = (int)strlen(word);
+	path = (cmd[len] == EOS || cmd[len] == ' ') ? run_path(word) : 0;
 
-	if(have_path && fat_mounted() && fat_size(path, &size) == 0)
+	if(path != 0 && fat_mounted() && fat_size(path, &size) == 0)
 	{
 		from = path;
 		pid  = exec_spawn_path(path, args, TASK_PRIORITY_NORMAL);
 	}
-	else if((index = exec_module_lookup(word)) >= 0)
+	else if((index = (path != 0) ? exec_module_for_path(path)
+	                             : exec_module_lookup(word)) >= 0)
 	{
 		from = "the module of that name";
 		pid  = exec_spawn(index, args, TASK_PRIORITY_NORMAL);
 	}
 	else
 	{
-		run_not_found(word, have_path ? path : 0);
+		run_not_found(word, path);
 		return;
 	}
 
@@ -3764,7 +3800,7 @@ static void run_program(const char *word, char *cmd)
 *  "gui: desktop up". */
 static void run_autostart(const char *word)
 {
-	char path[BIN_PATH_MAX];
+	const char *path;
 	char cmd[16];
 	uint32_t size;
 	int found;
@@ -3773,8 +3809,8 @@ static void run_autostart(const char *word)
 		return;
 
 	found = (exec_module_lookup(word) >= 0);
-	if(!found && run_path(word, path) && fat_mounted() &&
-	   fat_size(path, &size) == 0)
+	path  = found ? 0 : run_path(word);
+	if(path != 0 && fat_mounted() && fat_size(path, &size) == 0)
 		found = 1;
 
 	if(!found)
@@ -9553,7 +9589,7 @@ static void help_programs(void)
 {
 	fat_dirent ent;
 	char name[FAT_NAME_MAX];
-	char found[BIN_NAME_MAX + 5];
+	char found[BIN_LIST_MAX + 5];
 	int index;
 	int shown;
 	int mods;
@@ -9603,9 +9639,9 @@ static void help_programs(void)
 
 	for(index = 0; index < BIN_MAX_ENTRIES; index++)
 	{
-		/* The long name when there is one that fits - and a name that
-		   does not fit would not fit run_path() either - else the 8.3
-		   name. Either way the name the file can be started by. */
+		/* The long name when there is one that fits the column, else the
+		   8.3 name. Either way a name the file can be started by: run_path()
+		   takes a long name of any length, and its alias just as well. */
 		rc = fat_readdir_name(BIN_DIR, index, &ent, found,
 		                      (uint32_t)sizeof(found));
 

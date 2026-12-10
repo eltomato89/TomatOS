@@ -198,10 +198,10 @@ LDFLAGS  := -m elf_i386 -T $(LINKER_SCRIPT) -nostdlib -no-pie
 # Programs that live on the disk rather than in the kernel. "make disk" copies
 # each one into /BIN as NAME.ELF, and the shell runs an unknown command by
 # looking for it there -- so adding a name here is all it takes to add a
-# command. Keep the names to eight characters: they end up as 8.3 entries on a
-# FAT16 volume, and the kernel shell builds the path it looks for as an 8.3
-# name (run_path() in src/kernel/main.c). A longer name would get a VFAT long
-# name entry, which the kernel reads, but the shell could not run it by name.
+# command. A name of up to eight characters becomes a plain 8.3 entry; a
+# longer one gets a VFAT long name as well, and the shell runs it by that
+# name just the same (run_path() in src/kernel/main.c), as spawnv() does.
+# "help" lists such a program by its 8.3 alias, which runs it too.
 #
 # USER_PROGS are ALSO carried in the boot image's reserved sectors as
 # Multiboot modules, for the machine that cannot read its own medium (see

@@ -58,6 +58,13 @@ extern uint32_t exec_module_size(int index);
 *  medium a machine booted from must not change what has to be typed. */
 extern int exec_module_lookup(const char *name);
 
+/* The module that stands in for the file at path when the file cannot be
+*  read: the one named like path's last component, by the rules above, so
+*  "/BIN/HELLO.ELF" finds "hello". -1 if there is none. What spawnv() falls
+*  back to, and the kernel shell after it, so that both find the same
+*  program for the same path. */
+extern int exec_module_for_path(const char *path);
+
 /* Index of the module with that name, or -- when there is a mounted volume
 *  and no such module -- of a file of that name registered on the way out.
 *  -1 if neither exists. The same name rules as exec_module_lookup(). */

@@ -358,12 +358,12 @@ static void name_from_path(const char *path, char *dest, int max)
 *
 *  One program has two names on this machine, and they are not spelled the
 *  same. On a FAT volume it is HELLO.ELF, upper case with an extension,
-*  because /BIN keeps its programs under 8.3 short names -- fat.c reads long
-*  names as well, but the shell's run_path() builds an 8.3 path and the
-*  Makefile names the files to match. As a module it is whatever word the
-*  bootloader's command line begins with, and both grub.cfg and our own stage
-*  2 write that in lower case and without an extension. A user types neither
-*  of those. A user types "hello".
+*  because the Makefile copies the programs into /BIN under 8.3 names -- a
+*  convention, since fat.c reads long names and ignores case, and the
+*  shell's run_path() finds a longer one just as well. As a module it is
+*  whatever word the bootloader's command line begins with, and both
+*  grub.cfg and our own stage 2 write that in lower case and without an
+*  extension. A user types neither of those. A user types "hello".
 *
 *  So names are compared by what they mean rather than by how they are
 *  spelled: case is folded, and a trailing ".elf" is not part of the name at
@@ -704,8 +704,8 @@ uint32_t exec_module_size(int index)
 
 /* A module of that name, and nothing else. Separate from exec_module_find()
 *  because the shell already does its own, better, file lookup: it knows the
-*  /BIN convention and turns a typed word into the 8.3 path the programs are
-*  kept under there, which this file deliberately does not know about. A caller
+*  /BIN convention and turns a typed word into the path of a program kept
+*  there, which this file deliberately does not know about. A caller
 *  that has already asked the disk and been told no wants the remaining half
 *  of the question answered, not the same half asked again in a weaker form.
 *
@@ -1822,14 +1822,23 @@ int exec_spawn(int index, const char *args, int prio)
 
 /* The module a path names when the file is not there: its last component
 *  without ".ELF", so that "/BIN/HELLO.ELF" finds the module "hello" on the
-*  machine that cannot read its own disk. -1 when there is none. */
-static int module_for_path(const char *path)
+*  machine that cannot read its own disk. -1 when there is none.
+*
+*  The buffer holds a module's longest name with ".ELF" behind it and room
+*  to spare. A last component that fills it is longer than any module's
+*  name, and is refused rather than compared cut short: the front of a long
+*  name may well be a module's whole one. */
+int exec_module_for_path(const char *path)
 {
-	char name[EXEC_NAME_MAX];
+	char name[EXEC_NAME_MAX + 8];
 	int  len;
 
-	name_from_path(path, name, EXEC_NAME_MAX);
+	if (path == 0) return -1;
+
+	name_from_path(path, name, (int)sizeof(name));
 	len = (int)strlen(name);
+	if (len >= (int)sizeof(name) - 1) return -1;
+
 	if (len > 4 && name_fold(name[len - 4]) == '.' &&
 	    name_fold(name[len - 3]) == 'e' && name_fold(name[len - 2]) == 'l' &&
 	    name_fold(name[len - 1]) == 'f')
@@ -1920,7 +1929,7 @@ int exec_spawn_vec(const char *path, const char *const *argv, int argc,
 	}
 	else
 	{
-		index = module_for_path(path);
+		index = exec_module_for_path(path);
 		if (index < 0)
 		{
 			free(words);

@@ -39,7 +39,10 @@ exactly the file the kernel would open.
 | Pointer the program cannot read | | `EFAULT` |
 
 There is one volume and `/` is its root. There is no `/dev`, `/tmp` or
-`/etc`. Programs live in `/BIN`, under their 8.3 names (`HELLO.ELF`).
+`/etc`. Programs live in `/BIN`, under their 8.3 names (`HELLO.ELF`). The
+Terminal runs a program in `/BIN` by its name, long or short, in any case
+and with or without `.elf`, and any other program by its path from the
+root (`/fstest/mytool.elf`, or `/fstest/mytool`, which gets `.ELF` added).
 
 **The working directory.** `chdir()` checks that the directory exists and
 is one, then stores the normalised path in the process. Nothing is held
