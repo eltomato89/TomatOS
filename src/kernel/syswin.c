@@ -818,7 +818,13 @@ static int win_of_fd(int fd, kwin **out)
 *  terminated, and no control characters -- the desktop draws it into its
 *  title bar and its Window menu, and a newline or an escape in there is
 *  nothing anybody meant. UTF-8 is passed through; the desktop's text
-*  drawing turns a broken sequence into U+FFFD by itself. */
+*  drawing turns a broken sequence into U+FFFD by itself.
+*
+*  All TOS_WIN_TITLE_MAX bytes of dst are written, the terminator and
+*  everything after it zero. The title travels as a whole array -- into
+*  the window, then out to the desktop in every TOS_WM_TITLE notice -- so
+*  whatever lay in dst past the end of the text would go with it, and for
+*  win_title()'s buffer on the kernel stack that is the stack. */
 static void title_clean(char *dst, const char *src)
 {
 	unsigned char c;
@@ -829,7 +835,8 @@ static void title_clean(char *dst, const char *src)
 		c = (unsigned char)src[i];
 		dst[i] = (c < 0x20 || c == 0x7F) ? '?' : (char)c;
 	}
-	dst[i] = '\0';
+	for (; i < TOS_WIN_TITLE_MAX; i++)
+		dst[i] = '\0';
 }
 
 /* ------------------------------------------------------------------ */
