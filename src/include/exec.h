@@ -109,4 +109,10 @@ extern int exec_spawn_vec(const char *path, const char *const *argv, int argc,
 *  print. */
 extern const char *exec_last_error(void);
 
+/* The same as a positive TOS_E* number where the words name one -- E2BIG,
+*  ENOMEM, EAGAIN (no task slot), EBADF -- and 0 where they do not, which
+*  for spawnv() means ENOENT or ENOEXEC, depending on whether the file is
+*  there. */
+extern int exec_last_errno(void);
+
 #endif

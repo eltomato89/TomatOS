@@ -279,6 +279,15 @@ static int         file_next = 0;
 
 static char last_error[EXEC_ERROR_MAX] = "";
 
+/* The same failure as a TOS_E* number, for spawnv() (sysproc.c), which has to
+*  answer with an errno rather than a sentence. Set only where the words
+*  alone would leave the caller guessing -- no memory, no task slot, too many
+*  arguments, a descriptor that is not open -- and 0 everywhere else. 0 is
+*  left for the caller to split, because it can do so without help: a file
+*  that is not there is ENOENT, and one that is there but did not load is
+*  ENOEXEC. Cleared with the words, by exec_set_error(""). */
+static int last_errno = 0;
+
 /* --- Small helpers -------------------------------------------------------- */
 
 /* Bounded copy, always terminated. There is no strncpy() in the kernel, and
@@ -298,6 +307,7 @@ static void copy_bounded(char *dest, const char *src, int max)
 static void exec_set_error(const char *msg)
 {
 	copy_bounded(last_error, msg, EXEC_ERROR_MAX);
+	if (msg[0] == '\0') last_errno = 0;
 }
 
 /* Two part message. Exists for the handful of errors that have to name the
@@ -733,6 +743,11 @@ const char *exec_last_error(void)
 	return last_error;
 }
 
+int exec_last_errno(void)
+{
+	return last_errno;
+}
+
 /* --- The image, the one thing both sources have to answer ----------------- */
 
 /* len bytes at offset off of the image, into dest. Returns 0 on success.
@@ -955,6 +970,7 @@ static int load_segment(addrspace_t space, const exec_image *img,
 			if (frame == 0)
 			{
 				exec_set_error("out of physical memory while loading a segment");
+				last_errno = TOS_ENOMEM;
 				return -1;
 			}
 
@@ -979,6 +995,7 @@ static int load_segment(addrspace_t space, const exec_image *img,
 			{
 				pmm_free_frame(frame);
 				exec_set_error("no memory for a page table");
+				last_errno = TOS_ENOMEM;
 				return -1;
 			}
 
@@ -1476,6 +1493,7 @@ static int stack_build(addrspace_t space, uint32_t page,
 
 too_big:
 	exec_set_error("the arguments do not fit on the user stack");
+	last_errno = TOS_E2BIG;
 	return -1;
 }
 
@@ -1529,6 +1547,7 @@ static int spawn_image(const exec_image *img, const char *name,
 	if (pid < 0)
 	{
 		exec_set_error("no free task slot or no memory for the address space");
+		last_errno = TOS_EAGAIN;
 		return -1;
 	}
 
@@ -1593,6 +1612,7 @@ static int spawn_image(const exec_image *img, const char *name,
 		exec_set_error(rc == -TOS_EBADF
 		               ? "a descriptor handed to the program is not open"
 		               : "no memory for the program's descriptor table");
+		last_errno = -rc;
 		taskmgr_task_abort(pid, EXEC_ABORT_ERRNO, last_error);
 		return -1;
 	}
@@ -1649,11 +1669,13 @@ static int words_from_args(const char *name, const char *args,
 	if (n == -1)
 	{
 		exec_set_error("too many arguments");
+		last_errno = TOS_E2BIG;
 		return -1;
 	}
 	if (n < 0)
 	{
 		exec_set_error("the arguments do not fit on the user stack");
+		last_errno = TOS_E2BIG;
 		return -1;
 	}
 	*argc = n;
@@ -1789,6 +1811,7 @@ int exec_spawn_vec(const char *path, const char *const *argv, int argc,
 	if (argc < 0 || envc < 0 || argc > TOS_ARGV_MAX || envc > TOS_ARGV_MAX)
 	{
 		exec_set_error("too many arguments");
+		last_errno = TOS_E2BIG;
 		return -1;
 	}
 
@@ -1799,6 +1822,7 @@ int exec_spawn_vec(const char *path, const char *const *argv, int argc,
 	if (words == 0)
 	{
 		exec_set_error("no memory for the argument vector");
+		last_errno = TOS_ENOMEM;
 		return -1;
 	}
 
