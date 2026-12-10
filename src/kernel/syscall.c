@@ -1518,11 +1518,31 @@ static int sys_exit(struct regs *r)
 
 /* write(text) -- prints a NUL terminated string and returns the number of
 *  characters written, or SYS_EFAULT if the pointer does not survive
-*  user_string_len(). */
+*  user_string_len().
+*
+*  ONE CALL IS ONE PIECE OF OUTPUT, as the user library says it is
+*  (user/lib/lib.c, above LIB_CON_CHUNK): the text goes through puts(),
+*  which holds the console lock for the whole of it. It used to go through
+*  putch() a character at a time, which takes the lock per character, and
+*  a timer tick between two of them let another task print into the middle
+*  of the line -- two copies of fputest finishing together wrote their OK
+*  lines through each other often enough to fail the smoke test now and
+*  then.
+*
+*  In pieces of SYS_WRITE_PIECE, copied out first: the lock is interrupts
+*  off, and a line of the console mirrored to a serial port at 115200 baud
+*  costs about 90 microseconds a character, so a whole SYS_WRITE_MAX would
+*  hold them off for most of a tenth of a second. The library writes in
+*  chunks of 128, so every write it makes is still one piece. */
+#define SYS_WRITE_PIECE 128
+
 static int sys_write(struct regs *r)
 {
+	char piece[SYS_WRITE_PIECE + 1];
 	uint32_t addr;
 	int len;
+	int done;
+	int n;
 	int i;
 
 	addr = (uint32_t)r->ebx;
@@ -1531,9 +1551,14 @@ static int sys_write(struct regs *r)
 	if(len < 0) return SYS_EFAULT;
 
 	/* Validated above, so the bytes can be read without further checks. */
-	for(i = 0; i < len; i++)
+	for(done = 0; done < len; done += n)
 	{
-		putch(*(const volatile unsigned char *)(addr + (uint32_t)i));
+		n = len - done;
+		if(n > SYS_WRITE_PIECE) n = SYS_WRITE_PIECE;
+		for(i = 0; i < n; i++)
+			piece[i] = *(const volatile char *)(addr + (uint32_t)(done + i));
+		piece[n] = 0;
+		puts(piece);
 	}
 
 	return len;
