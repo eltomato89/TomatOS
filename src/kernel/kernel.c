@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <hardware.h>
+#include <cpu.h>
 #include <mm.h>
 #include <syscall.h>
 #include <vmm.h>
@@ -1155,6 +1156,11 @@ int kernel(uint32_t magic, multiboot_info *mbi_phys)
 		panic("An unsupported CPU ID has been detected\nTomatOS requires a i386 or above");
 		return 0;
 	   }
+
+	/* The feature bits, and the FPU for programs (cpu.c). Before the memory
+	*  managers because nothing here needs them, and before the first task
+	*  because the clean FPU state every task starts from is captured here. */
+	cpu_init();
 	/* Set up memory management. The size now comes from the bootloader's
 	*  memory map - no more destructive test writes across the address
 	*  space.

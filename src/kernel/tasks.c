@@ -3,6 +3,7 @@
 #include <mm.h>
 #include <vmm.h>
 #include "string.h"
+#include <cpu.h>
 
 #define MAX_TASKS 64
 #define NUM_OF_PRIORITIES 4
@@ -147,6 +148,26 @@ static addrspace_t task_space[MAX_TASKS];
 static addrspace_t pending_space;
 
 static struct regs* task_states[MAX_TASKS];
+
+/* Each task's FPU and SSE registers, while it is not the one running (see
+*  cpu.c for why programs have them at all). 32 KiB for 64 slots, in the bss
+*  because FXSAVE wants 16 byte alignment and the kernel heap gives 8.
+*
+*  fpu_owner is the slot whose registers are in the processor right now. It
+*  is tracked apart from current_task because the two are not the same thing
+*  at every moment: the swap happens at the end of schedule(), and a slot can
+*  be recycled while its previous occupant's registers are still loaded.
+*
+*  fpu_fresh marks a slot whose area holds the clean state occupy_slot() put
+*  there and which has not run since. It covers exactly that recycling case:
+*  if the processor still holds the DEAD occupant's registers, saving them
+*  would overwrite the new task's clean state with a corpse's, so a fresh
+*  slot's registers are never saved -- only loaded. */
+static uint8_t task_fpu[MAX_TASKS][FPU_STATE_SIZE] __attribute__((aligned(16)));
+static char task_fpu_fresh[MAX_TASKS];
+static int fpu_owner = -1;
+
+static void fpu_switch_to(int slot);
 
 //Indexed by TASK_STATE_*. TASK_STATE_NULL is -1 and deliberately has no entry:
 //every unused slot is filtered out first, because an unused slot is not a task
@@ -1254,6 +1275,11 @@ struct regs* schedule(struct regs* cpu)
 	//through the direct mapping vmm_init() completed long before mt_install().
 	//Nothing below this line reads user memory, which is the other half of the
 	//argument - the old user half is gone the moment CR3 changes.
+	//The elected task's FPU registers, for the same reason and with the same
+	//reach as the address space below: it covers the re-election branch as
+	//well as a real switch.
+	fpu_switch_to(current_task);
+
 	space = task_space[current_task];
 	if(space == 0) space = vmm_kernel_space();
 
@@ -1346,6 +1372,41 @@ static int find_free_slot()
 	return -1;
 }
 
+/* A new occupant starts with the clean FPU state, not with the registers
+*  its predecessor died with -- those would be one program's numbers handed
+*  to the next. Interrupts off for the copy: fresh is set first and the
+*  scheduler only ever reads this slot's area when it switches TO the slot,
+*  which a suspended task is not, but 512 bytes is too cheap to argue. */
+static void fpu_reset(int slot)
+{
+	uint32_t flags;
+
+	if(!cpu_fpu_enabled()) return;
+
+	__asm__ __volatile__ ("pushfl; popl %0; cli" : "=r" (flags) : : "memory");
+	task_fpu_fresh[slot] = 1;
+	memcpy(task_fpu[slot], cpu_fpu_clean_state(), FPU_STATE_SIZE);
+	if(flags & 0x200) __asm__ __volatile__ ("sti" : : : "memory");
+}
+
+/* Gives the processor the FPU state of the task that is about to run. Called
+*  from schedule() with interrupts off, after the election, so it covers
+*  every way a task can come to run: a real switch, the first election, and
+*  the re-election of a slot that was recycled underneath it. Eager on
+*  purpose -- see cpu.c. */
+static void fpu_switch_to(int slot)
+{
+	if(!cpu_fpu_enabled()) return;
+	if(slot == fpu_owner && !task_fpu_fresh[slot]) return;
+
+	if(fpu_owner >= 0 && !task_fpu_fresh[fpu_owner])
+		cpu_fpu_save(task_fpu[fpu_owner]);
+
+	cpu_fpu_restore(task_fpu[slot]);
+	task_fpu_fresh[slot] = 0;
+	fpu_owner = slot;
+}
+
 static void occupy_slot(int slot, const char *name, int prio)
 {
 	//The previous occupant may have been killed while it was blocked, in which
@@ -1395,6 +1456,8 @@ static void occupy_slot(int slot, const char *name, int prio)
 	tasks[slot].cpu_time = prio;
 	tasks[slot].error[0] = '\0';
 	tasks[slot].error_no = 0;
+
+	fpu_reset(slot);
 }
 
 int taskmgr_add_task( void* tfunct, const char *name, int prio)
