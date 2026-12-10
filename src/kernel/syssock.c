@@ -378,15 +378,19 @@ static int sysnet_resolve(const char *name, uint32_t *result)
 *  STATES. A socket starts NEW, and connect() moves it to CONNECTING when the
 *  SYN is out. From there it becomes OPEN when the handshake completes or
 *  FAILED when it does not -- refused, or nothing answered -- and an OPEN
-*  socket becomes FAILED if the connection is reset. Nothing tells a socket
-*  that its connection changed: tcp.c works from the card and from timers,
-*  and the socket looks (sock_update()) whenever somebody asks it anything.
-*  A socket that failed can be connected again, as on Linux.
+*  socket becomes FAILED once recv() or send() has reported that its
+*  connection was reset; until then what arrived before the reset can still
+*  be read. Nothing tells a socket that its connection changed: tcp.c works
+*  from the card and from timers, and the socket looks (sock_update())
+*  whenever somebody asks it anything. A socket that failed can be
+*  connected again, as on Linux.
 *
 *  ERRORS THAT HAPPEN WHILE NOBODY ASKS -- a non-blocking connect() refused
-*  while the program was in poll() -- are kept in error, which is SO_ERROR:
-*  getsockopt() hands it out and clears it, and so does the next call that
-*  reports it.
+*  while the program was in poll(), a reset while it waited for data -- are
+*  kept in error, which is SO_ERROR and what POLLERR stands for. Whichever
+*  call reports one first clears it -- getsockopt(SO_ERROR), recv() or
+*  send(). Each error is told once, as on Linux, and after it the stream
+*  has simply ended.
 *
 *  THE TCP HANDLE is tcp.c's own number, and its slot is the socket's until
 *  the socket gives it back -- sock_fail() or the last close. tcp.c never
@@ -446,6 +450,7 @@ typedef struct
 	uint16_t local_port;
 	int      error;        /* SO_ERROR: a positive TOS_E* number, or 0     */
 	int      shut;         /* SOCK_SHUT_* bits                             */
+	int      reset_seen;   /* OPEN: the reset is in error, or was told     */
 
 	/* Options a program may set and read back. None of them changes what
 	*  tcp.c does: it has no keepalive, never delays a segment to coalesce
@@ -487,13 +492,36 @@ static void sock_fail(ksock *s, int err)
 	s->error   = err;
 }
 
-/* Brings a connecting socket up to date with its connection. Under the
-*  network lock. */
+/* Brings a socket up to date with its connection. Under the network lock.
+*
+*  A connecting socket becomes OPEN or FAILED. An open one whose connection
+*  was reset gets ECONNRESET in error at the first look that sees it --
+*  whatever call that is, so that SO_ERROR, POLLERR and the next recv() or
+*  send() all say the same thing -- and only once: a program that has read
+*  SO_ERROR has been told, and the next look must not tell it again. The
+*  socket stays OPEN, so what arrived before the reset can still be read;
+*  recv() or send() makes it FAILED when they reach the end. A handle that
+*  no longer resolves counts as a reset: tcp.c does not free a slot a
+*  socket holds, so that is a connection taken away, not one that ended. */
 static void sock_update(ksock *s)
 {
 	uint16_t port;
 	int reset;
 	int st;
+
+	if(s->state == SOCK_OPEN)
+	{
+		if(s->reset_seen) return;
+
+		reset = 0;
+		st = tcp_conn_info(s->khandle, 0, 0, &reset);
+		if(st < 0 || (st == TCP_CLOSED && reset))
+		{
+			s->reset_seen = 1;
+			s->error      = TOS_ECONNRESET;
+		}
+		return;
+	}
 
 	if(s->state != SOCK_CONNECTING) return;
 
@@ -606,7 +634,10 @@ static int sock_recv_k(kfile *f, uint32_t ubuf, uint32_t len, int nonblock)
 
 			/* tcp_recv() says TCP_ECLOSED for the end of the stream and for
 			*  a reset alike, and only after everything that arrived first
-			*  has been read. The reset flag tells them apart. */
+			*  has been read. The reset flag tells them apart. A reset is
+			*  told once (sock_update()): ECONNRESET if nobody has asked for
+			*  it yet, and if SO_ERROR already said so, the end of the
+			*  stream. */
 			if(got == TCP_ECLOSED)
 			{
 				reset = 0;
@@ -616,11 +647,14 @@ static int sock_recv_k(kfile *f, uint32_t ubuf, uint32_t len, int nonblock)
 					net_unlock();
 					return 0;
 				}
+				e = sock_take_error(s);
 				sock_fail(s, 0);
 				net_unlock();
-				return -TOS_ECONNRESET;
+				return e != 0 ? -e : 0;
 			}
 
+			/* The handle stopped resolving: the connection, and whatever
+			*  it still held, is gone. */
 			if(got < 0)
 			{
 				sock_fail(s, 0);
@@ -684,13 +718,20 @@ static int sock_send_k(kfile *f, uint32_t ubuf, uint32_t len, int nonblock)
 		case SOCK_OPEN:
 			/* CLOSE_WAIT is the peer having finished, which leaves our
 			*  direction open; anything past it is a connection that is
-			*  over, ending in a reset if it was one. */
+			*  over. CLOSED without our own FIN -- SOCK_SHUT_WR is tested
+			*  above -- is a reset, which sock_update() has put in error.
+			*  It is told here unless SO_ERROR told it already, and then
+			*  this is a write to a stream that has ended. Bytes already
+			*  taken are answered first; the error stays for the next
+			*  call. */
 			st = tcp_state(s->khandle);
 			if(st < 0 || st == TCP_CLOSED)
 			{
-				sock_fail(s, 0);
+				e = sock_take_error(s);
+				sock_fail(s, done > 0 ? e : 0);
 				net_unlock();
-				return done > 0 ? (int)done : -TOS_ECONNRESET;
+				if(done > 0) return (int)done;
+				return -(e != 0 ? e : TOS_EPIPE);
 			}
 			if(st != TCP_ESTABLISHED && st != TCP_CLOSE_WAIT)
 			{
@@ -818,8 +859,11 @@ static int sock_poll(kfile *f, int events, const void **chan)
 
 		if(st < 0 || (st == TCP_CLOSED && reset))
 		{
-			/* recv() and send() will say ECONNRESET. */
-			mask = TOS_POLLIN | TOS_POLLOUT | TOS_POLLERR | TOS_POLLHUP;
+			/* Reset. recv() and send() will not wait, and POLLERR stands
+			*  for the ECONNRESET sock_update() put in error -- for as long
+			*  as it is there, so that SO_ERROR says what POLLERR said. */
+			mask = TOS_POLLIN | TOS_POLLOUT | TOS_POLLHUP;
+			if(s->error != 0) mask |= TOS_POLLERR;
 			break;
 		}
 
@@ -1005,6 +1049,7 @@ int sys_sock_connect(struct regs *r)
 	s->local_port = sock_local_port(khandle);
 	s->error      = 0;
 	s->shut       = 0;
+	s->reset_seen = 0;
 
 	net_unlock();
 
