@@ -7,6 +7,7 @@
 #include <mm.h>
 #include <vmm.h>
 #include <syscall.h>
+#include <syswin.h>
 #include <exec.h>
 #include <ata.h>
 #include <fat.h>
@@ -3501,7 +3502,15 @@ static const char *run_arguments(char *cmd)
 *  screen. When the desktop ends and the screen comes back, getch() hands
 *  the shell a Ctrl+R and the prompt is drawn again on the console. The exit
 *  test still comes first, so a dead owner the reaper has not yet got round
-*  to is not mistaken for a living one. */
+*  to is not mistaken for a living one.
+*
+*  AND SO DOES ONE THAT PUTS UP A WINDOW. Since v0.8 a program can have a
+*  window on the desktop without holding the screen (syswin.c), and such a
+*  program is just as much something the user is now doing beside the
+*  shell: the Terminal gets its prompt back as soon as the window exists,
+*  and "wdemo" typed twice gives two windows. Nothing wakes this loop when
+*  a window appears, and nothing has to: the wait's backstop, RUN_POLL_MS,
+*  is all the prompt can be late by. */
 static void run_wait(int pid, const char *name)
 {
 	int start;
@@ -3542,9 +3551,9 @@ static void run_wait(int pid, const char *name)
 			return;
 		}
 
-		/* Holding the screen: it runs beside the shell from now on. See the
-		   last paragraph above. */
-		if(syscall_fb_owner() == pid)
+		/* Holding the screen, or showing a window on it: it runs beside the
+		   shell from now on. See the last two paragraphs above. */
+		if(syscall_fb_owner() == pid || syswin_has_window(pid))
 		{
 			net_irq_restore(flags);
 			return;

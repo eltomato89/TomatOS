@@ -36,6 +36,7 @@
 #include <uaccess.h>
 #include <proc.h>
 #include <sysimpl.h>
+#include <syswin.h>
 
 /* The stub in start.asm. It pushes a dummy error code and the interrupt
 *  number, saves the registers and calls syscall_handler(). */
@@ -1185,6 +1186,14 @@ static void sysfb_drop(void)
 	sysnet_irq_restore(flags);
 
 	if(owner < 0) return;
+
+	/* The owner was the desktop, very likely, and was showing other
+	*  programs' windows: syswin.c takes its mappings of them down -- out of
+	*  its space when it is the caller, by reference only when it has ended,
+	*  by the same rule as the screen's pages below -- and tells those
+	*  programs that nobody shows them now. Before the repaint, so that a
+	*  program hears it as soon as the console does. */
+	syswin_desktop_gone(owner);
 
 	if(space != 0 && owner == taskmgr_get_currpid() &&
 	   taskmgr_task_space(owner) == space)
@@ -3517,8 +3526,21 @@ static int sysinput_take(sys_input_event *ev)
 *  is something" but "I have it", which cannot then be stolen between the test
 *  and the return.
 *
-*  It is deliberately not tied to SYS_MAPFB. A program that has not taken the
-*  screen may still want the pointer, and one that has may want neither.
+*  It is not tied to SYS_MAPFB while nobody holds the screen: a program that
+*  has not taken it may still want the pointer. Once somebody does, though,
+*  the pointer and the keys are that program's -- the desktop's -- and any
+*  other caller gets SYS_EBUSY. Since v0.8 the desktop hands them on itself,
+*  window-relative, to the program whose window is under the pointer or in
+*  front (syswin.c, wm_post()); a second reader of the same queue would only
+*  steal events from it at random.
+*
+*  AND THE DESKTOP WAITS FOR WINDOWS TOO. Besides the mouse it waits on
+*  syswin_desktop_channel(), which syswin.c wakes when a program's window
+*  has news -- drawn into, retitled, closed. The test that goes with that
+*  wait is syswin_desktop_pending(), made with interrupts off like the
+*  take, and when it is true the call returns 0 at once, exactly as if its
+*  time had run out: the desktop's loop does its window work on every turn
+*  anyway (user/gui/clients.c), it only needs to be woken for it.
 *
 *  What it shares with SYS_GETCH is the one key slot in kb.c: the console's own
 *  getch() takes from it too, so whoever looks first wins. In practice the
@@ -3534,6 +3556,7 @@ static int sysinput_take(sys_input_event *ev)
 static int sys_input(struct regs *r)
 {
 	sys_input_event ev;
+	const void *chans[2];
 	unsigned long flags;
 	uint32_t out;
 	uint32_t start;
@@ -3541,6 +3564,8 @@ static int sys_input(struct regs *r)
 	int timeout;
 	int chunk;
 	int got;
+	int news;
+	int pid;
 
 	out     = (uint32_t)r->ebx;
 	timeout = (int)r->ecx;
@@ -3548,6 +3573,12 @@ static int sys_input(struct regs *r)
 	if(!user_range_ok(out, (uint32_t)sizeof(sys_input_event), 1))
 		return SYS_EFAULT;
 	if(timeout < 0) return SYS_EINVAL;
+
+	pid = taskmgr_get_currpid();
+	if(sysfb_owner >= 0 && sysfb_owner != pid) return SYS_EBUSY;
+
+	chans[0] = mouse_wait_channel();
+	chans[1] = syswin_desktop_channel();
 
 	start = (uint32_t)timer_get_ticks();
 
@@ -3571,14 +3602,15 @@ static int sys_input(struct regs *r)
 		flags = sysnet_irq_save();
 
 		got = sysinput_take(&ev);
+		news = !got && syswin_desktop_pending(pid);
 
 		/* Only when there is something to wait for and somebody to wait. A
 		*  caller with no current task is answered "timed out" by task_wait()
 		*  at once, which would turn this into a spin; it is not reachable from
 		*  ring 3 and costs one comparison to keep out. chunk of 0 means the
 		*  budget is gone, and task_wait() would read that as "wait forever". */
-		if(!got && chunk > 0 && taskmgr_get_currpid() >= 0)
-			task_wait(mouse_wait_channel(), chunk);
+		if(!got && !news && chunk > 0 && pid >= 0)
+			task_wait_any(chans, 2, chunk);
 
 		sysnet_irq_restore(flags);
 
@@ -3588,7 +3620,7 @@ static int sys_input(struct regs *r)
 			return 1;
 		}
 
-		if(chunk == 0) return 0;
+		if(chunk == 0 || news) return 0;
 
 		/* No task: the wait above did not happen, so this is the fallback
 		*  sysnet_pump() uses for the same case -- sleep rather than spin. */
