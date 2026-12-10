@@ -22,6 +22,8 @@
 #include <ata.h>
 #include <blockdev.h>
 #include <ramdisk.h>
+#include <config.h>
+#include <netcfg.h>
 #include <fat.h>
 #include <pci.h>
 #include <rtl8139.h>
@@ -1418,6 +1420,12 @@ int kernel(uint32_t magic, multiboot_info *mbi_phys)
 	*  volume it was cut from, given back if something did. */
 	rd_settle();
 
+	/* The settings, now that there is a volume to read them from -- the
+	*  disk or the RAM disk, whichever rd_settle() left mounted. Everything
+	*  below that depends on one (the network at boot, the autostart, a
+	*  program's default environment) asks config.c from here on. */
+	config_load();
+
 	task_console = taskmgr_add_task( main, "CONSOLE", TASK_PRIORITY_REALTIME );
 	taskmgr_task_start(task_console);
 
@@ -1432,8 +1440,9 @@ int kernel(uint32_t magic, multiboot_info *mbi_phys)
 	*  held until the handover below like every other, and the first DISCOVER
 	*  goes out the moment that happens. Behind the console and the reaper for
 	*  the same reason the reaper is behind the console -- their slots stay
-	*  where they were. */
-	net_dhcp_boot();
+	*  where they were. Whether to ask at all, or to set the addresses from
+	*  /ETC/SYSTEM.CFG instead, is netcfg.c's to decide. */
+	netcfg_boot();
 
 	/* Nothing this function created has been runnable until now -- see the
 	*  block above boot_handed_over in tasks.c. This is the line that hands

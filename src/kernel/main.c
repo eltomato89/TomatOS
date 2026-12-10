@@ -25,6 +25,7 @@
 #include <usb.h>
 #include <blockdev.h>
 #include <uhci.h>
+#include <config.h>
 //#include <wmessages.h>
 
 #define NULL 0
@@ -292,10 +293,6 @@ extern char usertext_end[];
 *  run while the program holds the screen -- see run_wait(). */
 #define RUN_POLL_MS      10
 #define RUN_WAIT_MS      30000
-
-/* The program the shell starts by itself when the machine came up with a
-*  framebuffer: the desktop. See run_autostart(). */
-#define AUTOSTART_PROGRAM "gui"
 
 /* Longest autostart line, the program and its arguments. */
 #define RUN_AUTOSTART_MAX 128
@@ -1118,7 +1115,7 @@ void main()
 	   soon as the desktop has the screen, and the prompt below is then the
 	   one its Terminal shows. */
 	scan_prompt(SHELL_PROMPT);
-	run_autostart(AUTOSTART_PROGRAM);
+	run_autostart(config_autostart());
 
 	do{
 		printf("\n%s", SHELL_PROMPT);

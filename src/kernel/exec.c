@@ -139,6 +139,7 @@
 #include <multiboot.h>
 #include <elf.h>
 #include <exec.h>
+#include <config.h>
 #include <fat.h>
 #include <proc.h>
 
@@ -203,18 +204,10 @@
 typedef char exec_args_fit_the_page[
 	(EXEC_ARGS_MAX + EXEC_ARGS_SPARE + EXEC_STACK_MIN_FREE <= PAGE_SIZE) ? 1 : -1];
 
-/* The environment of a program nobody gave one: the shell is a kernel task
-*  and keeps no environment of its own, so this is what its programs start
-*  with. TZ is the rule timer.c applies to the RTC, written the POSIX way so
-*  the C library's localtime() agrees with the clock in the menu bar. */
-static const char *const exec_default_env[] =
-{
-	"PATH=/BIN",
-	"HOME=/",
-	"TZ=CET-1CEST,M3.5.0,M10.5.0/3",
-	"TERM=tomatos"
-};
-#define EXEC_DEFAULT_ENVC  ((int)(sizeof(exec_default_env) / sizeof(exec_default_env[0])))
+/* The environment of a program nobody gave one comes from config.c: the
+*  shell is a kernel task and keeps no environment of its own, and what TZ
+*  and LANG say is a setting (/ETC/SYSTEM.CFG). Room for that many words. */
+#define EXEC_DEFAULT_ENVC  CONFIG_ENV_MAX
 
 /* Where the bytes of a program image come from. The loader below never
 *  touches a module or a file directly, it asks this:
@@ -1127,17 +1120,21 @@ too_big:
 }
 
 /* The default environment as words, for the two spawn paths that have
-*  none of their own. env must hold EXEC_DEFAULT_ENVC entries. */
+*  none of their own. env must hold EXEC_DEFAULT_ENVC entries; the count
+*  filled is returned. */
 static int default_env_words(exec_word *env)
 {
+	const char *text[EXEC_DEFAULT_ENVC];
+	int n;
 	int i;
 
-	for (i = 0; i < EXEC_DEFAULT_ENVC; i++)
+	n = config_default_env(text, EXEC_DEFAULT_ENVC);
+	for (i = 0; i < n; i++)
 	{
-		env[i].text = exec_default_env[i];
-		env[i].len  = (uint32_t)strlen(exec_default_env[i]);
+		env[i].text = text[i];
+		env[i].len  = (uint32_t)strlen(text[i]);
 	}
-	return EXEC_DEFAULT_ENVC;
+	return n;
 }
 
 /* --- Spawning ------------------------------------------------------------- */

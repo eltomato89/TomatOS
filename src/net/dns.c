@@ -320,6 +320,11 @@ static uint32_t dns_finished_ms = 0;   /* when the state left QUERY        */
 /* Identity of the query in flight. All three are what a reply is matched
 *  against; see dns_receive(). */
 static uint32_t dns_server_addr = 0;
+
+/* A server set by hand -- "dns" in /ETC/SYSTEM.CFG, or a static network
+*  configuration (netcfg.c) -- which wins over the one the lease names.
+*  0 means none: ask the lease. */
+static uint32_t dns_server_set = 0;
 static uint16_t dns_id = 0;
 static uint16_t dns_bound_port = 0;    /* 0 = nothing bound */
 
@@ -1656,15 +1661,16 @@ static int dns_start(const char *name)
         return 0;
     }
 
-    /* The server comes from the lease. There is no configured fallback and
-    *  no public resolver hard coded here: a machine that has not been told
-    *  where to ask cannot guess, and pointing at somebody else's server by
-    *  default would send every name this machine looks up to a third party
-    *  the user never chose. */
-    dns_server_addr = dhcp_dns();
+    /* The server comes from the settings when they name one
+    *  (dns_set_server()), else from the lease. There is no public resolver
+    *  hard coded here: a machine that has not been told where to ask cannot
+    *  guess, and pointing at somebody else's server by default would send
+    *  every name this machine looks up to a third party the user never
+    *  chose. */
+    dns_server_addr = dns_server_set != 0 ? dns_server_set : dhcp_dns();
     if(dns_server_addr == 0 || dns_server_addr == IP_ADDR_BROADCAST)
     {
-        dns_error = "no DNS server known -- no lease has named one";
+        dns_error = "no DNS server known -- none is set and no lease has named one";
         return -1;
     }
 
@@ -2000,4 +2006,17 @@ uint32_t dns_replies_used(void)
 uint32_t dns_replies_dropped(void)
 {
     return dns_stat_dropped;
+}
+
+/* The server to ask from now on, host byte order; 0 goes back to the one
+*  the lease names. Takes effect with the next lookup that misses the
+*  cache. */
+void dns_set_server(uint32_t addr)
+{
+    dns_server_set = addr;
+}
+
+uint32_t dns_server(void)
+{
+    return dns_server_set != 0 ? dns_server_set : dhcp_dns();
 }

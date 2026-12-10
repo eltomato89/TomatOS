@@ -134,6 +134,11 @@ extern int dns_cache_get(int index, char *name, uint32_t size,
                          uint32_t *ip, uint32_t *ttl_left);
 extern void dns_cache_flush(void);
 
+/* The server set by hand, which wins over the lease's; 0 clears it. And the
+*  server a lookup would ask right now, 0 if none. */
+extern void dns_set_server(uint32_t addr);
+extern uint32_t dns_server(void);
+
 /* Counters, for the shell to show what actually moved. */
 extern uint32_t dns_queries_sent(void);
 extern uint32_t dns_replies_used(void);
