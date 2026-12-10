@@ -101,6 +101,13 @@
 #define SYS_TIME        27       /* time(sys_datetime *out)                    */
 #define SYS_SYSINFO     28       /* sysinfo(sys_sysinfo *out, size) -> bytes   */
 
+/* Unpredictable bytes from the kernel's generator (random.c), for keys. At
+*  most SYS_RANDOM_MAX per call; the return value is the number written. The
+*  call waits until the generator is seeded, which is a few hundred
+*  milliseconds after boot at the very most and in practice never. */
+#define SYS_GETRANDOM   29       /* getrandom(buf, len) -> bytes               */
+#define SYS_RANDOM_MAX  256
+
 /* Error returns. Negative so a valid result stays distinguishable. */
 #define SYS_ENOSYS       (-1)    /* no such call number                        */
 #define SYS_EFAULT       (-2)    /* argument pointer outside the caller's reach */

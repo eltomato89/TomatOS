@@ -32,6 +32,7 @@
 #include <netdev.h>
 #include <fbcon.h>
 #include <mouse.h>
+#include <random.h>
 
 /* The stub in start.asm. It pushes a dummy error code and the interrupt
 *  number, saves the registers and calls syscall_handler(). */
@@ -3535,6 +3536,40 @@ static int sys_sysinfo_call(struct regs *r)
 	return (int)want;
 }
 
+/* getrandom(buf, len) -- bytes from random.c's generator.
+*
+*  Bounded at SYS_RANDOM_MAX because the bytes are made on the kernel stack
+*  and copied out, and because a caller that wants more is a caller with a
+*  loop; nothing gains from one call holding interrupts off for a megabyte
+*  of ChaCha20. Before the generator is seeded the call waits for it rather
+*  than hand out numbers it does not trust. That is a quarter of a second
+*  after the timer starts at most, so no program will ever see it -- the
+*  first one runs seconds later -- but a key made from the boot-time seed
+*  alone is the one mistake this call exists to rule out. */
+static int sys_getrandom(struct regs *r)
+{
+	uint8_t bytes[SYS_RANDOM_MAX];
+	uint32_t out;
+	int len;
+
+	out = (uint32_t)r->ebx;
+	len = (int)r->ecx;
+
+	if(len < 0) return SYS_EINVAL;
+	if(len == 0) return 0;
+	if(len > SYS_RANDOM_MAX) len = SYS_RANDOM_MAX;
+
+	if(!user_range_ok(out, (uint32_t)len, 1)) return SYS_EFAULT;
+
+	while(!random_ready())
+		sleep(10);
+
+	random_bytes(bytes, (uint32_t)len);
+	copy_to_user(out, bytes, (uint32_t)len);
+	memset(bytes, 0, sizeof(bytes));
+	return len;
+}
+
 
 /* ------------------------------------------------------------------ */
 /* Dispatch                                                            */
@@ -3577,7 +3612,8 @@ static syscall_fn syscall_table[SYSCALL_MAX] =
 	sys_unmapfb,   /* SYS_UNMAPFB  25 */
 	sys_input,     /* SYS_INPUT    26 */
 	sys_time,      /* SYS_TIME     27 */
-	sys_sysinfo_call /* SYS_SYSINFO 28 */
+	sys_sysinfo_call, /* SYS_SYSINFO 28 */
+	sys_getrandom  /* SYS_GETRANDOM 29 */
 };
 
 /* Returns THE FRAME TO RETURN INTO: the one it was given, or the incoming

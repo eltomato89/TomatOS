@@ -66,6 +66,7 @@
 #include <net.h>
 #include <dhcp.h>
 #include <dns.h>
+#include <random.h>
 
 /* ------------------------------------------------------------------ */
 /* Protocol constants                                                  */
@@ -776,7 +777,7 @@ static int dns_name_decode(const uint8_t *msg, uint32_t len, uint32_t at,
 /* The transaction id and the source port                              */
 /* ------------------------------------------------------------------ */
 
-/* Where unpredictable numbers come from in a kernel that has none.
+/* Where the id and the port come from.
 *
 *  dhcp.c faced the same problem and reached a different conclusion, and the
 *  difference is the point. A DHCP transaction id only has to be UNIQUE: it
@@ -789,61 +790,19 @@ static int dns_name_decode(const uint8_t *msg, uint32_t len, uint32_t at,
 *  attacker this defends against is the one who CANNOT see the query -- the
 *  off-path forger who has to guess all four and get an answer in before the
 *  real server does. Every bit of the id and the port they cannot predict
-*  doubles the number of packets they must send. So the same mixer is used
-*  but the reasoning about what it must produce is stronger, and it is worth
-*  being plain that this falls short of it: the material below is a MAC
-*  address an attacker on the segment already knows, a wall clock they can
-*  guess to the second, a tick counter that is the uptime of the machine, and
-*  a counter. Against an off-path attacker the tick counter is the part that
-*  actually hides -- the millisecond at which a user typed a command -- and
-*  the rest mostly separates one lookup from the next.
+*  doubles the number of packets they must send: 16 bits of id and 14 bits of
+*  port, about 30 bits of matching material.
 *
-*  That is 16 bits of id and 14 bits of port, so about 30 bits of matching
-*  material, none of it from a real entropy source. It raises the bar a long
-*  way above a fixed id and a fixed port, which is what this replaces, and it
-*  is not cryptography. When this kernel grows a random source, this function
-*  is the one place to change.
-*
-*  The salt is what makes the id and the port independent rather than two
-*  views of the same number: they are drawn from the same inputs, and without
-*  it, guessing one would hand the attacker the other.
-*
-*  The pieces are multiplied into different parts of the word before being
-*  xored, not xored raw: a MAC and a small clock reading both carry most of
-*  their variation in the low bits, and xoring them as they are would pile it
-*  into the same place and cancel. The constant is Knuth's odd multiplier for
-*  32 bit hashing, which spreads a change in any input bit across the word. */
+*  For years those bits came from a hash of the MAC address, the wall clock
+*  and the uptime, and this comment said that was not cryptography and named
+*  this function as the place to change once there was a random source.
+*  random.c is that source now. The salt no longer separates anything -- two
+*  draws are independent without it -- and stays so the callers keep saying
+*  which number they draw. */
 static uint32_t dns_mix(uint32_t salt)
 {
-    static uint32_t sequence = 0;
-    const uint8_t *mac;
-    datetime now;
-    uint32_t x;
-    uint32_t clock;
-
-    mac = net_mac();
-    now = cmos_readtime();
-
-    x = ((uint32_t)mac[2] << 24) | ((uint32_t)mac[3] << 16) |
-        ((uint32_t)mac[4] <<  8) |  (uint32_t)mac[5];
-
-    clock = ((uint32_t)now.years  * 32UL + (uint32_t)now.months) * 32UL;
-    clock = (clock + (uint32_t)now.days) * 24UL + (uint32_t)now.hours;
-    clock = (clock * 60UL + (uint32_t)now.minutes) * 60UL + (uint32_t)now.seconds;
-
-    x ^= clock * 2654435761UL;
-    x ^= (uint32_t)timer_get_ticks() * 40503UL;
-    x ^= (++sequence) * 2654435761UL;
-    x ^= salt * 2246822519UL;
-
-    /* One more round of mixing, so that the low bits -- which is all the
-    *  port selection below keeps -- depend on the whole word rather than on
-    *  the low bits of the inputs. */
-    x ^= x >> 15;
-    x *= 2246822519UL;
-    x ^= x >> 13;
-
-    return x;
+    (void)salt;
+    return random_u32();
 }
 
 /* An id may be any of the 65536 values. Unlike DHCP's xid, zero is not worth

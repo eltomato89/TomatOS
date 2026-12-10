@@ -93,6 +93,7 @@
 #include <system.h>
 #include <net.h>
 #include <tcp.h>
+#include <random.h>
 #include <mm.h>
 
 /* ------------------------------------------------------------------ */
@@ -414,50 +415,21 @@ static uint32_t tcp_ms_since(uint32_t then)
     return (uint32_t)timer_get_ticks() - then;
 }
 
-/* A mixed 32 bit value, for the initial sequence number and the ephemeral
-*  port. This is dns_mix() in tcp.c's clothing and shares its honesty: the
-*  inputs are the MAC address, the wall clock, the tick counter and a
-*  counter, none of which is an entropy source. Against an off-path attacker
-*  the tick counter is the part that actually hides -- the millisecond at
-*  which a connection was opened -- and the rest separates one connection
-*  from the next.
+/* A random 32 bit value, for the initial sequence number and the ephemeral
+*  port. RFC 6528 asks for an ISN an off-path attacker cannot guess, because
+*  guessing it is what lets them inject data into a connection they cannot
+*  see, and the port is the other half of what they would have to guess.
 *
-*  For an ISN that matters more than it does for a DNS id. RFC 6528 asks for
-*  an ISN that an off-path attacker cannot guess, because guessing it is what
-*  lets them inject data into a connection they cannot see. The salt is the
-*  four tuple, so two connections opened in the same millisecond to different
-*  peers do not get neighbouring numbers.
-*
-*  When this kernel grows a real random source, this function and dns_mix()
-*  are the two places to change. */
+*  This used to be a hash of the MAC address, the wall clock, the uptime and
+*  a counter -- none of them an entropy source -- with a comment naming it
+*  the place to change once the kernel had a real one. random.c is that
+*  source. The salt no longer has a job: two draws from the generator are
+*  independent without one. It stays in the signature so the callers keep
+*  saying which number they are drawing. */
 static uint32_t tcp_mix(uint32_t salt)
 {
-    static uint32_t sequence = 0;
-    const uint8_t *mac;
-    datetime now;
-    uint32_t x;
-    uint32_t clock;
-
-    mac = net_mac();
-    now = cmos_readtime();
-
-    x = ((uint32_t)mac[2] << 24) | ((uint32_t)mac[3] << 16) |
-        ((uint32_t)mac[4] <<  8) |  (uint32_t)mac[5];
-
-    clock = ((uint32_t)now.years  * 32UL + (uint32_t)now.months) * 32UL;
-    clock = (clock + (uint32_t)now.days) * 24UL + (uint32_t)now.hours;
-    clock = (clock * 60UL + (uint32_t)now.minutes) * 60UL + (uint32_t)now.seconds;
-
-    x ^= clock * 2654435761UL;
-    x ^= (uint32_t)timer_get_ticks() * 40503UL;
-    x ^= (++sequence) * 2654435761UL;
-    x ^= salt * 2246822519UL;
-
-    x ^= x >> 15;
-    x *= 2246822519UL;
-    x ^= x >> 13;
-
-    return x;
+    (void)salt;
+    return random_u32();
 }
 
 /* The initial sequence number for one connection.
