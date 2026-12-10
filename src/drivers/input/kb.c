@@ -499,8 +499,9 @@ static void con_await_end(int pid);
 *  under the desktop. The question is asked again after every wake, because
 *  the screen changes hands while a reader waits. And the moment it comes
 *  back, a reader that had been waiting for the Terminal is handed Ctrl+R
-*  once: the shell takes it as "draw the line again", since the screen it
-*  printed its prompt on is gone. */
+*  once: the shell takes it as "draw the line again", because what the
+*  desktop printed as it ended -- its frame count, "Task N exited" -- is
+*  now on the console after the half-typed line. */
 unsigned char getch()
 {
     unsigned char ky;
@@ -727,8 +728,21 @@ int console_input(const unsigned char *keys, int n)
 	return i;
 }
 
+/* The screen has come back to the console (sysfb_drop()). Whatever the
+*  Terminal typed and nobody has read yet goes with the Terminal: from now
+*  on the console reads the keyboard, and nothing reads this queue until a
+*  program has the screen again -- when keys typed into one desktop session
+*  would turn up, unasked, as a command in the next. A line half typed in
+*  the Terminal is not lost by this; it is in scan()'s buffer already, and
+*  scan() prints it again. */
 void console_wake(void)
 {
+	unsigned long flags;
+
+	flags = kb_irq_save();
+	con_in_head = con_in_tail;
+	kb_irq_restore(flags);
+
 	task_wake(CON_IN_CHANNEL);
 }
 
@@ -813,9 +827,10 @@ int console_interrupted(void)
 *
 *  And Ctrl+R, which nobody types: getch() hands it over when the screen
 *  comes back to the console from a program that had it (CON_KEY_REDRAW in
-*  system.h). The line being typed was on the Terminal's window until then,
-*  and the console's screen has none of it, so the prompt and what is in
-*  the buffer are printed again on a line of their own. The prompt is the
+*  system.h). The line being typed is on the console too -- the shell's
+*  echo went there as well as to the Terminal -- but by then the desktop
+*  has printed its last lines after it, so the prompt and what is in the
+*  buffer are printed again on a line of their own. The prompt is the
 *  caller's, given to scan_prompt(); with none given the line alone is. */
 static const char *scan_redraw_prompt;
 
@@ -927,6 +942,8 @@ void scan(char* var)
 	strcpy(var, ret);
   }
   
+/* Forgets the keys waiting in the special slot. The ordinary slot is
+*  emptied by getchn(), which every caller of this calls after it. */
 void kb_flush()
 {
 	special_key = EOS;
