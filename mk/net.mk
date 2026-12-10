@@ -87,3 +87,10 @@ $(USER_TLS_OBJS): USER_CFLAGS += -I $(BEARSSL_DIR)/inc
 USER_LIBS_fetch := $(USER_HTTP_OBJ) $(USER_TLS_OBJS) $(BEARSSL_A)
 
 USER_MK_OBJS += $(USER_HTTP_OBJ) $(USER_TLS_OBJS) $(BEARSSL_OBJS)
+
+# --- The settings (v0.9) ------------------------------------------------------
+#
+# sysconf shows and changes what /ETC/SYSTEM.CFG says (src/kernel/config.c),
+# date prints the time in the zone it names. Both need nothing beyond
+# libtomatos and newlib.
+USER_PROGS += sysconf date
