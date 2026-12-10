@@ -1,6 +1,6 @@
 /* TomatOS - FAT12/FAT16/FAT32 filesystem
 *  Desc: Directories, files and long names on a real disk, for the shell, the
-*        legacy file calls and the POSIX descriptors in sysfile.c.
+*        program loader and the POSIX descriptors in sysfile.c.
 *
 *  Three formats rather than one, and that is not indecision. FAT12 carries the
 *  floppy path, the boot image is FAT16 by construction (see the geometry block
@@ -67,9 +67,10 @@ extern const char *fat_label(void);
 *  the same 32 bits, past what a 32-bit LBA can address at all.
 *
 *  Renamed rather than quietly re-scaled. A function that keeps its name and
-*  changes its unit breaks every caller silently, and two of them in syscall.c
-*  compare a byte offset against this -- exactly the arithmetic that would go
-*  wrong without a word from the compiler.
+*  changes its unit breaks every caller silently, and two of them -- the
+*  legacy SYS_FWRITE and SYS_TRUNCATE, retired in v0.8 -- compared a byte
+*  offset against this: exactly the arithmetic that would have gone wrong
+*  without a word from the compiler.
 *
 *  Rounded DOWN, both of them. A free count that rounds up says there is room
 *  for a file that will not fit. */

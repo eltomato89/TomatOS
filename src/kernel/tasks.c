@@ -170,13 +170,6 @@ static struct regs* task_states[MAX_TASKS];
 static uint32_t task_brk_base[MAX_TASKS];
 static uint32_t task_brk[MAX_TASKS];
 
-/* Options a program sets for itself through system calls -- TASK_UFLAG_* in
-*  system.h. Kept here rather than in the file that reads them because this
-*  is where a slot starts over: occupy_slot() clears them, so a program never
-*  inherits the options of whoever had its pid before. Written only by the
-*  task itself, like the break. */
-static uint32_t task_uflags[MAX_TASKS];
-
 /* Each task's FPU and SSE registers, while it is not the one running (see
 *  cpu.c for why programs have them at all). 32 KiB for 64 slots, in the bss
 *  because FXSAVE wants 16 byte alignment and the kernel heap gives 8.
@@ -942,9 +935,10 @@ static void reaper_task(void)
 		*  costs one pass over 64 states. */
 		task_wait(taskmgr_exit_channel(), REAPER_BACKSTOP_MS);
 
-		/* What a task held through system calls first -- its network
-		*  connections, aborted at once rather than at the next network
-		*  call somebody happens to make -- then its address space. */
+		/* What a task held through system calls first -- its descriptors,
+		*  and with them the connections of an aborted program's sockets,
+		*  reset at once rather than when the slot is next given out --
+		*  then its address space. */
 		syscall_reap_tasks();
 		reap_dead_spaces();
 		reap_pending_space();
@@ -1694,7 +1688,6 @@ static void occupy_slot(int slot, const char *name, int prio, addrspace_t space)
 	*  loader says where its image ends. */
 	task_brk_base[slot] = 0;
 	task_brk[slot] = 0;
-	task_uflags[slot] = 0;
 
 	fpu_reset(slot);
 }
@@ -2337,23 +2330,6 @@ void taskmgr_brk_set(uint32_t brk)
 	if(pid < 0 || task_brk_base[pid] == 0) return;
 
 	task_brk[pid] = brk;
-}
-
-//The calling task's TASK_UFLAG_* options, and a way to change some of them.
-//No task (the boot path) has none and cannot set any.
-uint32_t taskmgr_uflags(void)
-{
-	if(current_task < 0) return 0;
-
-	return task_uflags[current_task];
-}
-
-void taskmgr_uflags_set(uint32_t mask, uint32_t value)
-{
-	if(current_task < 0) return;
-
-	task_uflags[current_task] = (task_uflags[current_task] & ~mask) |
-	                            (value & mask);
 }
 
 //What state a slot is in, for a caller that has to wait for a task rather than

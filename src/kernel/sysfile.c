@@ -19,7 +19,7 @@
 *
 *  The FAT driver answers in -TOS_E* already, so most calls here hand its
 *  answer straight back. Nothing is cached at this level: every call takes
-*  the FAT lock, and the kernel shell and the legacy calls see the same
+*  the FAT lock, and the kernel shell and the program loader see the same
 *  files a program does.
 */
 #include <system.h>

@@ -313,12 +313,6 @@ extern int taskmgr_task_set_brk_base(int pid, uint32_t end);
 extern int taskmgr_brk_get(uint32_t *base, uint32_t *brk);
 extern void taskmgr_brk_set(uint32_t brk);
 
-/* Options a program sets for itself, cleared when its slot is taken. */
-#define TASK_UFLAG_NET_NOWAIT  0x00000001u   /* network calls do not wait */
-
-extern uint32_t taskmgr_uflags(void);
-extern void taskmgr_uflags_set(uint32_t mask, uint32_t value);
-
 /* syscall.c: gives back what ended tasks held through system calls. Called
 *  by the reaper each time a task ends. */
 extern void syscall_reap_tasks(void);

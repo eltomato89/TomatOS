@@ -1,21 +1,24 @@
 /* TomatOS - the network calls
-*  Desc: The legacy network handles of SYS_RESOLVE .. SYS_CLOSE, SYS_NETOPT
-*        and SYS_NETSTATE, and BSD sockets as descriptors.
+*  Desc: BSD sockets as descriptors, and the name lookup behind
+*        getaddrinfo().
 *
-*  The legacy calls moved here from syscall.c unchanged, comments and all,
-*  so that everything a program can do with the network is in one file and
-*  shares one set of helpers: the wait (sysnet_pump()), the checks that the
-*  network is there at all (sysnet_down()), the identity test that keeps a
-*  recycled TCP handle from leaking another program's bytes
-*  (sysnet_identity_ok()), and the clean-up when a task ends. They keep
-*  their numbers, their SYS_E* answers and their place in syscall.c's
-*  table; syssock.h declares them for it.
+*  Everything a program can do with the network is in this file. Until v0.8
+*  that included a second, older interface: the handles of SYS_RESOLVE ..
+*  SYS_CLOSE, SYS_NETOPT and SYS_NETSTATE, small numbers indexing a table
+*  of this file's own. Every program moved to sockets, and those calls were
+*  retired -- their numbers answer SYS_ENOSYS and are never given out again.
+*  What the two had in common stays at the top, shared by the calls below:
+*  the wait (sysnet_pump()), the check that the network is there at all
+*  (sysnet_down()) and the lookup (sysnet_resolve()).
+*
+*  Nothing here needs a clean-up of its own when a task ends. A socket is a
+*  descriptor, proc.c releases a program's descriptors when it ends however
+*  it ends, and sock_release() decides how the connection behind one goes.
 */
 #include <system.h>
 #include <stdio.h>
 #include <string.h>
 #include <mm.h>
-#include <syscall.h>
 #include <net.h>
 #include <tcp.h>
 #include <dns.h>
@@ -24,9 +27,8 @@
 #include <uaccess.h>
 #include <proc.h>
 #include <sysimpl.h>
-#include <syssock.h>
 
-/* Longest host name SYS_RESOLVE accepts, terminator included.
+/* Longest host name resolve4() takes, terminator included.
 *
 *  DNS_NAME_MAX is the protocol's own limit on a whole name, so anything
 *  longer is not a name the resolver could encode -- dns_lookup() would refuse
@@ -35,37 +37,21 @@
 *  user_string_len() gives: at that point the argument is not a host name, and
 *  guessing where it ends is not the kernel's job.
 *
-*  256 bytes is four times what SYS_PATH_MAX costs and it lands on the same 4
-*  KiB kernel stack, which is why it is worth saying that it fits: the deepest
-*  this call goes below itself is dns_lookup(), which works out of static
-*  buffers of its own and does not recurse. */
-#define SYS_HOST_MAX (DNS_NAME_MAX + 1)
-
-/* Most bytes a single SYS_SEND or SYS_RECV may move.
-*
-*  Same argument as SYS_READ_MAX, and the same number for the same reason: one
-*  page is one mapping, one validation walk, and a bound on how long ring 3 can
-*  keep the kernel inside a single trap by passing a big length. It also sits at
-*  or below both connection buffers -- TCP_SND_BUF is 4096 and TCP_RCV_BUF is
-*  8192 -- so it never promises a transfer the stack below could not perform in
-*  one call anyway.
-*
-*  Larger requests are answered short rather than refused. That is what both
-*  calls already have to do (tcp_send() takes what fits, tcp_recv() returns what
-*  has arrived), so a caller that loops until it has what it wants works without
-*  knowing the cap exists. */
-#define SYS_NET_XFER_MAX 4096
+*  256 bytes land on a 4 KiB kernel stack, which is why it is worth saying
+*  that they fit: the deepest this call goes below itself is dns_lookup(),
+*  which works out of static buffers of its own and does not recurse. */
+#define SOCK_HOST_MAX (DNS_NAME_MAX + 1)
 
 /* How long a network call waits before it gives up, in milliseconds, and how
 *  long it sleeps between two looks.
 *
-*  Every one of these five calls blocks, so every one of them needs a number
-*  here: a task waiting on a machine that answers nothing must end in
-*  SYS_ETIMEDOUT rather than never returning at all. The bounds are backstops
-*  wherever the layer below has a schedule of its own -- the useful failure is
-*  the one the resolver or the TCP retransmission timer reports, because it
-*  knows why -- so each is set above that schedule rather than in competition
-*  with it.
+*  A task waiting on a machine that answers nothing must end in ETIMEDOUT
+*  rather than never returning at all, wherever POSIX does not let it wait as
+*  long as it likes -- send() and recv() may, see WAITING at the head of the
+*  sockets. The bounds are backstops wherever the layer below has a schedule
+*  of its own -- the useful failure is the one the resolver or the TCP
+*  retransmission timer reports, because it knows why -- so each is set above
+*  that schedule rather than in competition with it.
 *
 *  SYS_NET_POLL is the LONGEST one wait may last, not the interval between two
 *  looks -- a frame that arrives sooner wakes the wait and the look happens at
@@ -96,83 +82,17 @@
 *  leave. Short enough that a wrong address reads as a failure rather than as a
 *  hung shell, which a minute would not.
 *
-*  SYS_NET_SEND_MS is the wait for room in the send buffer. That buffer only
-*  stays full while the peer stops acknowledging, so this is not really a
-*  bandwidth limit but a liveness one: ten seconds without a single
-*  acknowledgement, on a link that normally answers in under a millisecond, is a
-*  peer that is gone.
-*
-*  SYS_NET_RECV_MS is longer than the rest on purpose, because it is the only
-*  one waiting on somebody else's thinking. A server that has taken the request
-*  and produced nothing at all for fifteen seconds is not about to; fifteen is
-*  chosen to sit above a slow origin and below the point where a user decides
-*  the machine has crashed. It bounds silence, not the transfer -- each call
-*  brings its own fresh budget, so a download that keeps trickling never trips
-*  it.
-*
-*  There is no bound for close, because close no longer waits: see
-*  sys_close().
-*
-*  NONE OF THESE APPLY to a task that has switched to not waiting
-*  (SYS_NETOPT_NOWAIT). Its calls come back at once, and how long it is
-*  prepared to keep asking is the program's own business. */
+*  A socket in non-blocking mode does not wait for its handshake at all: its
+*  connect() comes back at once, and how long it is prepared to keep asking
+*  is the program's own business. */
 #define SYS_NET_POLL             50
 #define SYS_NET_RESOLVE_MS    10000
 #define SYS_NET_RESOLVE_BUSY   8000
 #define SYS_NET_CONNECT_MS    10000
-#define SYS_NET_SEND_MS       10000
-#define SYS_NET_RECV_MS       15000
-
-/* Largest port number, and the largest handle ring 3 can be given. A handle is
-*  its slot in sysnet_conns[] plus one, so that 0 is never a valid handle --
-*  see sysnet_slot_of(). */
-#define SYS_PORT_MAX          65535
-#define SYS_NET_HANDLE_MAX    TCP_MAX_CONNS
 
 /* ------------------------------------------------------------------ */
-/* Network connections owned by ring 3                                 */
+/* What every call shares: waiting, the network, names                */
 /* ------------------------------------------------------------------ */
-
-/* What one open connection is, from this gate's point of view.
-*
-*  The table exists because a TCP handle from tcp.c is a number and nothing
-*  else. Handing that number straight to ring 3 would make every one of the
-*  eight connections on the machine reachable by every program, since a handle
-*  another task obtained is a small integer and guessing it takes a few tries.
-*  So the number ring 3 is given indexes THIS table, the table records who
-*  opened the entry, and the kernel handle never crosses the gate in either
-*  direction.
-*
-*  owner is the pid that called SYS_CONNECT. sysnet_slot_of() refuses an entry
-*  whose owner is not the caller, which is what makes the answer to "can a
-*  program reach a connection another task opened" a no rather than a hope.
-*
-*  peer, peer_port and local_port are not bookkeeping for the shell -- they are
-*  an identity. See sysnet_identity_ok() for what they defend against. */
-typedef struct
-{
-	int      used;
-	int      khandle;      /* the handle tcp.c gave us                     */
-	int      owner;        /* pid that opened it                           */
-	uint32_t peer;         /* host order, as passed to tcp_connect()       */
-	uint16_t peer_port;
-	uint16_t local_port;   /* 0 if tcp_conn_get() would not say            */
-} sysnet_conn;
-
-/* One entry per connection tcp.c can hold, so the table is never the tighter
-*  limit of the two and a refusal always means the same thing. */
-static sysnet_conn sysnet_conns[SYS_NET_HANDLE_MAX];
-
-/* sysnet_conns[] is read and written under the network lock (net.h), like
-*  everything below it: two tasks connecting at once would otherwise both find
-*  the same free entry, since the timer can stop either between the test and
-*  the claim.
-*
-*  There used to be a second lock here, around SYS_RESOLVE, because dns.c has
-*  one resolver for the machine and its answer could be taken by whoever
-*  started the next lookup before the first task had read it. dns.c now hands
-*  the resolver to one task at a time itself (dns_lookup()), which covers the
-*  shell's lookups too -- this lock never did. */
 
 /* Milliseconds elapsed since a timer_get_ticks() snapshot.
 *
@@ -217,11 +137,11 @@ static void sysnet_irq_restore(unsigned long flags)
 *  Both polls are called from every wait, not just from the wait that cares
 *  about them. Neither does anything when it has nothing to do -- dns_poll()
 *  returns at once unless a query is in flight, tcp_poll() walks eight slots --
-*  and calling both means a task blocked in SYS_RECV keeps another task's
+*  and calling both means a task blocked in recv() keeps another task's
 *  handshake and retransmission timers running rather than freezing them for
-*  fifteen seconds. Nothing else moves them: the receive path only reacts to
-*  segments that do arrive, and the interesting failure is the one where none
-*  does.
+*  as long as it waits. The drain task runs them too (net.c, NET_TIMER_MS),
+*  and nothing else does: the receive path only reacts to segments that do
+*  arrive, and the interesting failure is the one where none does.
 *
 *  WAKING AND POLLING ARE NOT THE SAME WAIT, and reconciling them is the whole
 *  design of this function. A wake says "a frame was processed, look again"; it
@@ -316,311 +236,55 @@ static void sysnet_pump(void)
 	sysnet_irq_restore(flags);
 }
 
-/* Drops everything a task owns: its connections, and the resolver if it was
-*  holding it.
-*
-*  Called from sys_exit() so that a program which returns without closing does
-*  not leak a connection -- there are eight on the machine, and a shell that has
-*  run "fetch" eight times would otherwise have none left. tcp_abort() rather
-*  than tcp_close() is deliberate and is what tcp.h describes it for: this is a
-*  caller that has given up, the peer should learn the connection failed rather
-*  than ended, and the slot has to come back now rather than after TIME_WAIT.
-*
-*  The resolver is dns.c's to give back, and it is told.
-*
-*  Also called from sys_spawn() on the pid it was just handed. Task slots are
-*  reused -- find_free_slot() in tasks.c takes an aborted one -- so a pid is not
-*  unique over time, and an entry left behind by a task that died without
-*  reaching sys_exit() would otherwise be inherited by whoever next gets that
-*  number. Clearing at the moment a pid is issued is the one point where that
-*  can be done without a death notification tasks.c does not offer. */
-void sysnet_release_task(int pid)
-{
-	int i;
-
-	if(pid < 0) return;
-
-	net_lock();
-
-	for(i = 0; i < SYS_NET_HANDLE_MAX; i++)
-	{
-		if(!sysnet_conns[i].used) continue;
-		if(sysnet_conns[i].owner != pid) continue;
-
-		tcp_abort(sysnet_conns[i].khandle);
-		sysnet_conns[i].used = 0;
-	}
-
-	dns_release_task(pid);
-
-	net_unlock();
-}
-
-/* Collects after tasks that died without saying so.
-*
-*  sys_exit() is the polite path and it is not the only one: a task aborted by
-*  a page fault, or by taskmgr_killall(), never runs another instruction, so
-*  whatever it held is held forever unless somebody notices. Every network call
-*  starts with this sweep, which costs a state lookup per connection.
-*
-*  ABORTED and NULL only. A SUSPENDED task is alive -- the shell suspends
-*  tasks, and exec.c creates them suspended -- and taking its connections away
-*  would be a bug of this file's own making. */
-void sysnet_reap(void)
-{
-	int i;
-	int state;
-
-	net_lock();
-
-	for(i = 0; i < SYS_NET_HANDLE_MAX; i++)
-	{
-		if(!sysnet_conns[i].used) continue;
-
-		/* Both endings release: a task that exited normally holds a
-		*  connection no less firmly than one that was aborted, and it is the
-		*  ordinary case -- a program that returns without closing. */
-		state = taskmgr_task_state(sysnet_conns[i].owner);
-		if(state != TASK_STATE_ABORTED && state != TASK_STATE_EXITED
-		   && state != TASK_STATE_NULL) continue;
-
-		tcp_abort(sysnet_conns[i].khandle);
-		sysnet_conns[i].used = 0;
-	}
-
-	/* The resolver needs nothing from here: dns.c notices an owner that has
-	*  ended by itself, at the next lookup anybody makes. */
-
-	net_unlock();
-}
-
-/* The table slot a handle from ring 3 names, or -1.
-*
-*  This is the hostile-input check for the one argument of three of these five
-*  calls, and it asks three things in order.
-*
-*  Is it in range. The handle is the slot plus one, so 0 -- the value an
-*  uninitialised variable in a user program holds, and the value a failed
-*  connect() left in it -- names nothing and is refused rather than quietly
-*  meaning the first connection. Everything outside 1..TCP_MAX_CONNS is refused
-*  on arithmetic, before the table is touched.
-*
-*  Is it open. A handle that was closed, or was never opened, indexes an entry
-*  with used = 0.
-*
-*  Is it the caller's. This is the one that matters. Without it the check above
-*  would be satisfied by any of the eight small integers, and a program could
-*  read from -- or write into -- a connection a different task opened simply by
-*  counting to eight. With it, a handle is only ever usable by the pid that
-*  obtained it, and a program that guesses learns nothing but SYS_EINVAL: the
-*  same answer it gets for a handle that does not exist, so guessing does not
-*  even reveal that somebody else's connection is there.
-*
-*  A pid of -1 (no task running, i.e. the kernel called this itself) matches no
-*  entry, because every entry is owned by a task that called SYS_CONNECT. */
-static int sysnet_slot_of(int handle)
-{
-	int slot;
-
-	if(handle < 1 || handle > SYS_NET_HANDLE_MAX) return -1;
-
-	slot = handle - 1;
-	if(!sysnet_conns[slot].used) return -1;
-	if(sysnet_conns[slot].owner != taskmgr_get_currpid()) return -1;
-
-	return slot;
-}
-
-/* Non-zero if the kernel handle in this slot is still the connection we opened.
-*
-*  The ownership test above settles who may name a slot. It does not settle
-*  what the slot still points at, and those are different questions, because
-*  the kernel handle inside it can be recycled underneath us. A connection that
-*  the peer resets reaches TCP_CLOSED and its slot in tcp.c becomes free; if
-*  another task connects before this one wakes from its fifty millisecond sleep,
-*  the same small integer now names that task's connection -- and a tcp_recv()
-*  on it would hand this program the other program's bytes. Nothing in the
-*  ownership check sees that, because our table entry never changed.
-*
-*  So identity is checked rather than assumed, out of what tcp.h already
-*  publishes: tcp_conn_get() reports the peer address, the peer port and the
-*  local port of every open connection. The local port is the strong part -- it
-*  is ephemeral and a new connection picks a different one -- and the peer pair
-*  catches the rest. A tuple that does not match the one recorded at connect
-*  time means the handle is not ours any more, whatever it is.
-*
-*  The enumeration walks TCP_MAX_CONNS indices and trusts tcp_conn_get()'s
-*  return value rather than tcp_conn_count(), so it is right whether that count
-*  is the number of live connections or the size of the table.
-*
-*  Not being listed at all is deliberately NOT treated as proof. It is the
-*  ordinary answer for a connection that has been freed, and it is also what a
-*  stack that does not fill the enumeration in would say about every connection
-*  there is -- and this test failing wrongly would break every transfer. So the
-*  fallback is the weaker question tcp_state() answers, which is the check this
-*  file would have had without any of the above: gone if the handle is closed or
-*  refused, still ours otherwise. The strong test costs nothing when it works
-*  and costs nothing when it does not. */
-static int sysnet_identity_ok(int slot)
-{
-	int i;
-	int found;
-	int state;
-	uint32_t peer;
-	uint16_t peer_port;
-	uint16_t local_port;
-
-	for(i = 0; i < TCP_MAX_CONNS; i++)
-	{
-		found     = -1;
-		peer      = 0;
-		peer_port = 0;
-		local_port = 0;
-
-		if(tcp_conn_get(i, &found, &peer, &peer_port, &local_port, 0, 0, 0) != 0)
-			continue;
-		if(found != sysnet_conns[slot].khandle) continue;
-
-		if(peer != sysnet_conns[slot].peer) return 0;
-		if(peer_port != sysnet_conns[slot].peer_port) return 0;
-		if(sysnet_conns[slot].local_port != 0 &&
-		   local_port != sysnet_conns[slot].local_port) return 0;
-
-		return 1;
-	}
-
-	state = tcp_state(sysnet_conns[slot].khandle);
-	if(state < 0 || state == TCP_CLOSED) return 0;
-
-	return 1;
-}
-
-/* Records what the connection just opened is, so that sysnet_identity_ok() has
-*  something to compare against. The local port is asked of tcp.c rather than
-*  guessed; a stack that will not say leaves it 0, which the comparison then
-*  skips rather than failing on. */
-static void sysnet_remember(int slot, int khandle, uint32_t ip, uint16_t port)
-{
-	int i;
-	int found;
-	uint16_t local_port;
-
-	sysnet_conns[slot].khandle    = khandle;
-	sysnet_conns[slot].peer       = ip;
-	sysnet_conns[slot].peer_port  = port;
-	sysnet_conns[slot].local_port = 0;
-
-	for(i = 0; i < TCP_MAX_CONNS; i++)
-	{
-		found      = -1;
-		local_port = 0;
-
-		if(tcp_conn_get(i, &found, 0, 0, &local_port, 0, 0, 0) != 0) continue;
-		if(found != khandle) continue;
-
-		sysnet_conns[slot].local_port = local_port;
-		return;
-	}
-}
-
-
-/* Why a network call cannot even be attempted, or 0 if it can.
+/* Why a network call cannot even be attempted -- -TOS_ENETDOWN -- or 0 if
+*  it can.
 *
 *  Three separate things have to be true before any of this works and none of
 *  them is a program's fault: a card was found, an address was configured, and
 *  -- for a name -- a resolver was learned. They collapse to one error code
-*  because syscall.h offers one, but they are asked in order so that the
+*  because to a program they are one, but they are asked in order so that the
 *  earliest missing piece is the one that decides, and they are asked BEFORE
 *  anything is attempted so that "there is no network" comes back immediately
 *  instead of after a ten second timeout.
 *
-*  That immediacy is the point of the whole function. SYS_ENETDOWN and
-*  SYS_ETIMEDOUT are the two answers a program most needs to tell apart: the
-*  first means asking again later is pointless until something is configured,
-*  the second means this particular host did not answer and another one might.
-*  A machine with no card that timed out would look exactly like a network with
-*  a dead server. */
+*  That immediacy is the point of the whole function. ENETDOWN and ETIMEDOUT
+*  are the two answers a program most needs to tell apart: the first means
+*  asking again later is pointless until something is configured, the second
+*  means this particular host did not answer and another one might. A machine
+*  with no card that timed out would look exactly like a network with a dead
+*  server. */
 static int sysnet_down(int need_dns)
 {
-	if(!net_up()) return SYS_ENETDOWN;
-	if(net_ip() == IP_ADDR_ANY) return SYS_ENETDOWN;
-	if(need_dns && dhcp_dns() == IP_ADDR_ANY) return SYS_ENETDOWN;
+	if(!net_up()) return -TOS_ENETDOWN;
+	if(net_ip() == IP_ADDR_ANY) return -TOS_ENETDOWN;
+	if(need_dns && dhcp_dns() == IP_ADDR_ANY) return -TOS_ENETDOWN;
 
 	return 0;
 }
 
-/* Non-zero when the calling task asked for its network calls not to wait. */
-static int sysnet_nowait(void)
-{
-	return (taskmgr_uflags() & TASK_UFLAG_NET_NOWAIT) != 0;
-}
-
-/* For a caller that will not wait: parse whatever has arrived, once, so the
-*  answer it gets is as fresh as it can be. The drain task would do the same
-*  within a few milliseconds; a program asking every 20 ms would otherwise be
-*  that much behind on every question. Never blocks. */
-static void sysnet_fresh(void)
-{
-	net_queue_drain();
-}
-
-static int sysnet_resolve(const char *name, uint32_t *result, int nowait);
-
-/* resolve(name, uint32_t *ip) -- a host name to an address, in host order.
-*
-*  The address is written through a user pointer, so both arguments are checked
-*  before anything reaches the wire, and for the reason sys_stat() gives: a bad
-*  pointer should cost the caller an error code, not a lookup.
+/* The lookup behind resolve4(): name to *result, host order. 0, or -TOS_E*.
 *
 *  The cache is asked first even though dns_lookup() would consult it too.
-*  That is not a duplicated optimisation -- it is what keeps a cached name from
-*  having to queue behind another task's lookup for the resolver dns.c only has
-*  one of. A hit answers without blocking at all, which is the common case for
-*  the second and third connection a program makes.
+*  That is not a duplicated optimisation -- it is what keeps a cached name
+*  from having to queue behind another task's lookup for the resolver dns.c
+*  only has one of. A hit answers without blocking at all, which is the
+*  common case for the second and third connection a program makes.
 *
-*  The two waits are separate and bounded separately: getting the resolver, and
-*  then getting an answer out of it. See the SYS_NET_RESOLVE_* comments for the
-*  numbers.
+*  The two waits are separate and bounded separately: getting the resolver,
+*  and then getting an answer out of it. See the SYS_NET_RESOLVE_* comments
+*  for the numbers. Every way out of the loop leaves the resolver free -- an
+*  answer or a failure gives it back in dns.c, running out of time abandons
+*  it here -- so a program that is done asking never holds it.
 *
-*  DNS_STATE_FAILED is answered with SYS_ENOENT rather than SYS_ETIMEDOUT, and
-*  the distinction is worth keeping even though dns.c cannot make it fully.
-*  SYS_ETIMEDOUT is reserved for OUR bound running out, so a caller can tell
-*  "the resolver reached a conclusion and it was no" from "nobody concluded
-*  anything in the time allowed". What dns.c collapses into that one state is a
-*  name that does not exist and a server that never answered; separating those
-*  needs an error code dns.h does not have, and only dns_last_error() has the
-*  words. */
-int sys_resolve(struct regs *r)
-{
-	char name[SYS_HOST_MAX];
-	uint32_t out;
-	uint32_t ip;
-	int rc;
-
-	out = (uint32_t)r->ecx;
-
-	if(copy_string_from_user((uint32_t)r->ebx, name, SYS_HOST_MAX) < 0)
-		return SYS_EFAULT;
-	if(!user_range_ok(out, (uint32_t)sizeof(uint32_t), 1)) return SYS_EFAULT;
-
-	rc = sysnet_resolve(name, &ip, sysnet_nowait());
-	if(rc != 0) return rc;
-
-	/* Checked once on the way in and once here. The invariant that makes one
-	*  check enough elsewhere in this file -- only the caller edits the caller's
-	*  half, and the caller is parked inside this call -- still holds, but it is
-	*  being leaned on for up to eighteen seconds rather than for the length of
-	*  a disk read, and the re-test is two compares and a page table walk. */
-	if(!user_range_ok(out, (uint32_t)sizeof(ip), 1)) return SYS_EFAULT;
-
-	copy_to_user(out, &ip, (uint32_t)sizeof(ip));
-	return 0;
-}
-
-/* The lookup itself, for SYS_RESOLVE above and resolve4() below: name to
-*  *ip, host order. 0, or a SYS_E* code. nowait is the SYS_NETOPT_NOWAIT
-*  behaviour: one step, SYS_EAGAIN while the answer is still out. */
-static int sysnet_resolve(const char *name, uint32_t *result, int nowait)
+*  DNS_STATE_FAILED is answered with ENOENT rather than ETIMEDOUT, and the
+*  distinction is worth keeping even though dns.c cannot make it fully.
+*  ETIMEDOUT is reserved for OUR bound running out, so a caller can tell "the
+*  resolver reached a conclusion and it was no" from "nobody concluded
+*  anything in the time allowed". What dns.c collapses into that one state is
+*  a name that does not exist and a server that never answered; separating
+*  those needs an error code dns.h does not have, and only dns_last_error()
+*  has the words. */
+static int sysnet_resolve(const char *name, uint32_t *result)
 {
 	uint32_t ip;
 	uint32_t start;
@@ -629,9 +293,7 @@ static int sysnet_resolve(const char *name, uint32_t *result, int nowait)
 	int state;
 	int ours;
 
-	if(name[0] == '\0') return SYS_EINVAL;
-
-	sysnet_reap();
+	if(name[0] == '\0') return -TOS_EINVAL;
 
 	down = sysnet_down(1);
 	if(down != 0) return down;
@@ -639,31 +301,10 @@ static int sysnet_resolve(const char *name, uint32_t *result, int nowait)
 	ip = dns_lookup_cached(name);
 	if(ip != IP_ADDR_ANY)
 	{
-		/* Usually how a no-wait lookup ends: the drain task parsed the
-		*  answer into the cache, and the resolver is still ours. */
+		/* Gives the resolver back if it was ours for this very name -- a
+		*  lookup whose answer the drain task cached before anybody came
+		*  back for it. A comparison when it was not. */
 		dns_lookup_collected(name);
-		*result = ip;
-		return 0;
-	}
-
-	/* Not waiting: one step. The lookup goes on without us -- the drain task
-	*  polls the resolver -- and the next call collects it. */
-	if(nowait)
-	{
-		sysnet_fresh();
-
-		state = dns_lookup(name, &ip, 0);
-
-		if(state == DNS_STATE_FAILED) return SYS_ENOENT;
-		if(state == DNS_STATE_QUERY || state == DNS_BUSY) return SYS_EAGAIN;
-		if(state != DNS_STATE_DONE)
-		{
-			down = sysnet_down(1);
-			if(down != 0) return down;
-			return SYS_EINVAL;
-		}
-		if(ip == IP_ADDR_ANY) return SYS_ENOENT;
-
 		*result = ip;
 		return 0;
 	}
@@ -682,7 +323,7 @@ static int sysnet_resolve(const char *name, uint32_t *result, int nowait)
 		state = dns_lookup(name, &ip, 0);
 
 		if(state == DNS_STATE_DONE) break;
-		if(state == DNS_STATE_FAILED) return SYS_ENOENT;
+		if(state == DNS_STATE_FAILED) return -TOS_ENOENT;
 
 		if(state == -1)
 		{
@@ -692,13 +333,13 @@ static int sysnet_resolve(const char *name, uint32_t *result, int nowait)
 			down = sysnet_down(1);
 			if(down != 0) return down;
 
-			return SYS_EINVAL;
+			return -TOS_EINVAL;
 		}
 
 		if(state == DNS_BUSY)
 		{
 			if(sysnet_ms_since(start) >= SYS_NET_RESOLVE_BUSY)
-				return SYS_ETIMEDOUT;
+				return -TOS_ETIMEDOUT;
 		}
 		else
 		{
@@ -714,443 +355,16 @@ static int sysnet_resolve(const char *name, uint32_t *result, int nowait)
 				*  for would hold the resolver against the next caller for
 				*  the rest of its own schedule. */
 				dns_lookup_abandon();
-				return SYS_ETIMEDOUT;
+				return -TOS_ETIMEDOUT;
 			}
 		}
 
 		sysnet_pump();
 	}
 
-	if(ip == IP_ADDR_ANY) return SYS_ENOENT;
+	if(ip == IP_ADDR_ANY) return -TOS_ENOENT;
 
 	*result = ip;
-	return 0;
-}
-
-/* connect(ip, port) -- opens a connection and waits for the handshake.
-*
-*  tcp_connect() does not wait: it puts a SYN on the wire and the handshake
-*  finishes from the card's interrupt. So the kernel side of this call is the
-*  loop tcp.h describes -- watch tcp_state(), call tcp_poll(), sleep -- with a
-*  bound on it, because the interesting failure is a port that is filtered
-*  rather than refused and therefore answers nothing at all.
-*
-*  The table entry is reserved BEFORE tcp_connect() rather than after. A
-*  connection that is opened and then has nowhere to be recorded would have to
-*  be torn down again, and doing that in the window where the peer may already
-*  have answered is more moving parts than reserving a slot that costs nothing
-*  to give back.
-*
-*  Address zero and the broadcast address are refused. Neither is a host: one
-*  is "no address" and the other is delivered to every station on the wire,
-*  where a TCP handshake means nothing. Everything else is passed through,
-*  including addresses that will never answer -- that is what the timeout is
-*  for, and it is not this file's business to have opinions about which parts
-*  of the address space are worth talking to. */
-int sys_connect(struct regs *r)
-{
-	uint32_t ip;
-	uint32_t start;
-	int port;
-	int slot;
-	int khandle;
-	int state;
-	int down;
-	int i;
-
-	ip   = (uint32_t)r->ebx;
-	port = (int)r->ecx;
-
-	if(ip == IP_ADDR_ANY || ip == IP_ADDR_BROADCAST) return SYS_EINVAL;
-	if(port <= 0 || port > SYS_PORT_MAX) return SYS_EINVAL;
-
-	sysnet_reap();
-
-	down = sysnet_down(0);
-	if(down != 0) return down;
-
-	net_lock();
-
-	slot = -1;
-	for(i = 0; i < SYS_NET_HANDLE_MAX; i++)
-	{
-		if(!sysnet_conns[i].used)
-		{
-			slot = i;
-			break;
-		}
-	}
-	if(slot < 0)
-	{
-		net_unlock();
-		return SYS_ENOMEM;
-	}
-
-	memset(&sysnet_conns[slot], 0, sizeof(sysnet_conns[slot]));
-	sysnet_conns[slot].used  = 1;
-	sysnet_conns[slot].owner = taskmgr_get_currpid();
-
-	khandle = tcp_connect(ip, (uint16_t)port);
-	if(khandle < 0)
-	{
-		sysnet_conns[slot].used = 0;
-		net_unlock();
-
-		/* TCP_ENOCONN is "all of them are in use", which is the same shape of
-		*  failure as a full task table and is what SYS_ENOMEM says here.
-		*  Anything else out of tcp_connect() means the stack below is not in a
-		*  state to open anything, since the arguments were checked above. */
-		if(khandle == TCP_ENOCONN) return SYS_ENOMEM;
-		return SYS_ENETDOWN;
-	}
-
-	sysnet_remember(slot, khandle, ip, (uint16_t)port);
-
-	net_unlock();
-
-	/* Not waiting: the SYN is out and the handle is the program's. Whether
-	*  the handshake completes, is refused or times out (tcp.c gives up on its
-	*  own after its SYN retries) is what SYS_NETSTATE answers from now on. */
-	if(sysnet_nowait()) return slot + 1;
-
-	start = (uint32_t)timer_get_ticks();
-
-	for(;;)
-	{
-		state = tcp_state(khandle);
-
-		if(state == TCP_ESTABLISHED) break;
-
-		/* Reaching TCP_CLOSED during a handshake is a refusal: a RST came
-		*  back, or tcp.c gave up on its own. The slot is dropped without
-		*  calling tcp_abort(), and that is deliberate rather than an
-		*  omission. tcp.h says a handle stays valid until TCP_CLOSED, so at
-		*  TCP_CLOSED it is already tcp.c's to reuse -- and aborting a number
-		*  that has since been handed to another task's connect() would tear
-		*  down a stranger's connection. Not reclaiming something that is
-		*  already free is the safe side of that trade. */
-		if(state < 0 || state == TCP_CLOSED)
-		{
-			net_lock();
-			sysnet_conns[slot].used = 0;
-			net_unlock();
-			return SYS_ECONNRESET;
-		}
-
-		if(sysnet_ms_since(start) >= SYS_NET_CONNECT_MS)
-		{
-			/* Half open on this side and unknown on the other. tcp_abort()
-			*  frees the slot at once and tells a peer that did hear the SYN
-			*  that the connection failed, rather than leaving it to time out
-			*  a connection we have already given up on. */
-			net_lock();
-			tcp_abort(khandle);
-			sysnet_conns[slot].used = 0;
-			net_unlock();
-			return SYS_ETIMEDOUT;
-		}
-
-		sysnet_pump();
-	}
-
-	/* The local port is only final once the connection exists, so identity is
-	*  recorded again now that it does. */
-	net_lock();
-	sysnet_remember(slot, khandle, ip, (uint16_t)port);
-	net_unlock();
-
-	return slot + 1;
-}
-
-/* send(handle, buf, len) -- queues data, returns how many bytes were taken.
-*
-*  A short return is the contract, not a failure: tcp_send() takes what fits in
-*  a send buffer that only empties when the peer acknowledges, so a caller
-*  loops. What this call adds is that it does not return ZERO -- it waits until
-*  at least one byte could be taken, or until the bound runs out. A send that
-*  could return 0 would leave a user program with nothing to do but call again
-*  immediately, which is a busy loop in ring 3, and ring 3 has no way to sleep
-*  between attempts that is any better than the one this loop already uses.
-*
-*  The user buffer is handed to tcp_send() directly rather than bounced through
-*  the kernel stack, for the reason sys_read() gives about fat_read(): every
-*  page of it has just been validated as readable from ring 3, tcp_send() copies
-*  it into the connection's own buffer synchronously, and the only code that
-*  could invalidate the mapping is the caller -- which is parked in this call. */
-int sys_send(struct regs *r)
-{
-	uint32_t buf;
-	uint32_t len;
-	uint32_t start;
-	int slot;
-	int khandle;
-	int state;
-	int took;
-
-	buf = (uint32_t)r->ecx;
-	len = (uint32_t)r->edx;
-
-	slot = sysnet_slot_of((int)r->ebx);
-	if(slot < 0) return SYS_EINVAL;
-
-	if(len > SYS_NET_XFER_MAX) len = SYS_NET_XFER_MAX;
-	if(!user_range_ok(buf, len, 0)) return SYS_EFAULT;
-
-	/* Nothing to take, and no reason to wait for room to put it in. Zero is
-	*  unambiguous here in a way it is not for SYS_RECV: this call's zero means
-	*  "no bytes moved", which is exactly what happened. */
-	if(len == 0) return 0;
-
-	if(sysnet_nowait()) sysnet_fresh();
-
-	khandle = sysnet_conns[slot].khandle;
-	start   = (uint32_t)timer_get_ticks();
-
-	for(;;)
-	{
-		/* The identity test and the send are one step under the network
-		*  lock, so the handle cannot change hands between them. */
-		net_lock();
-
-		if(!sysnet_identity_ok(slot))
-		{
-			net_unlock();
-			return SYS_ECONNRESET;
-		}
-
-		/* TCP_CLOSE_WAIT is not an error to send in: the peer has closed its
-		*  direction and ours is still open, which is a half open connection
-		*  and a legal one. TCP_SYN_SENT is "not yet", which only a program
-		*  that did not wait for its connect can see. Anything else means the
-		*  stream is finished. */
-		state = tcp_state(khandle);
-		if(state != TCP_ESTABLISHED && state != TCP_CLOSE_WAIT &&
-		   state != TCP_SYN_SENT)
-		{
-			net_unlock();
-			return SYS_ECONNRESET;
-		}
-
-		took = 0;
-		if(state != TCP_SYN_SENT)
-			took = tcp_send(khandle, (const void *)buf, len);
-
-		net_unlock();
-
-		if(took > 0) return took;
-		if(took < 0) return SYS_ECONNRESET;
-
-		if(sysnet_nowait()) return SYS_EAGAIN;
-
-		if(sysnet_ms_since(start) >= SYS_NET_SEND_MS) return SYS_ETIMEDOUT;
-
-		sysnet_pump();
-	}
-}
-
-/* recv(handle, buf, len) -- bytes read, or 0 once the stream has ended.
-*
-*  This call exists to map two different kernel answers onto one user-visible
-*  convention, and getting that mapping backwards is the difference between a
-*  program that hangs forever and one that truncates every page it fetches.
-*
-*  tcp_recv() says three things with numbers that look alike:
-*    - a positive count: this much arrived and was copied.
-*    - 0: nothing RIGHT NOW. The connection is open, the peer simply has not
-*      sent anything yet. This is not an answer to give back to ring 3 -- a
-*      program that read 0 as "the stream ended" would stop at the first pause
-*      in the transfer and truncate whatever it was fetching.
-*    - TCP_ECLOSED: the peer has closed AND everything it sent has been read.
-*      This is the end, and it is deliberately the LAST thing tcp_recv() says
-*      rather than the first: data that arrived before the FIN is still handed
-*      over first, so the tail of the stream is not lost to the close.
-*
-*  So the loop below returns the count for a count, waits when told 0, and
-*  returns 0 only for TCP_ECLOSED. The zero that crosses the gate means the
-*  stream ended -- the one thing a caller can loop on until it stops -- and the
-*  zero that comes up from tcp.c never does.
-*
-*  A zero LENGTH request is refused with SYS_EINVAL rather than answered with
-*  0, which is the one place this call departs from read(). Here 0 is not "no
-*  bytes moved", it is "there will never be any more", and a call that returned
-*  it for an empty buffer would be telling a caller the connection is finished
-*  when it is not. read() has the same ambiguity and lives with it because its
-*  0 is rarer; this one is the whole signal.
-*
-*  What this cannot distinguish is an orderly close from a reset that arrived
-*  after everything readable had been read: tcp.h reports both as TCP_ECLOSED,
-*  so both end the stream here. SYS_NETSTATE tells them apart (SYS_NET_RESET),
-*  which is the separate query this needed rather than a fourth meaning for
-*  this return value.
-*
-*  A task that does not wait gets SYS_EAGAIN where this would have waited,
-*  which keeps 0 meaning the end of the stream in both modes. */
-int sys_recv(struct regs *r)
-{
-	uint32_t buf;
-	uint32_t len;
-	uint32_t start;
-	int slot;
-	int khandle;
-	int got;
-
-	buf = (uint32_t)r->ecx;
-	len = (uint32_t)r->edx;
-
-	slot = sysnet_slot_of((int)r->ebx);
-	if(slot < 0) return SYS_EINVAL;
-
-	if(len == 0) return SYS_EINVAL;
-	if(len > SYS_NET_XFER_MAX) len = SYS_NET_XFER_MAX;
-	if(!user_range_ok(buf, len, 1)) return SYS_EFAULT;
-
-	if(sysnet_nowait()) sysnet_fresh();
-
-	khandle = sysnet_conns[slot].khandle;
-	start   = (uint32_t)timer_get_ticks();
-
-	for(;;)
-	{
-		/* Asked before the read, not after. A handle that has been recycled
-		*  under us would otherwise have already copied somebody else's bytes
-		*  into this program's buffer by the time we noticed. A connection the
-		*  peer has merely closed is still listed and still ours, so this does
-		*  not swallow the end of the stream -- tcp.c only frees the slot once
-		*  we close as well. */
-		net_lock();
-
-		if(!sysnet_identity_ok(slot))
-		{
-			net_unlock();
-			return SYS_ECONNRESET;
-		}
-
-		got = tcp_recv(khandle, (void *)buf, len);
-
-		net_unlock();
-
-		if(got > 0) return got;
-		if(got == TCP_ECLOSED) return 0;
-		if(got < 0) return SYS_ECONNRESET;
-
-		if(sysnet_nowait()) return SYS_EAGAIN;
-
-		if(sysnet_ms_since(start) >= SYS_NET_RECV_MS) return SYS_ETIMEDOUT;
-
-		sysnet_pump();
-	}
-}
-
-/* close(handle) -- closes our direction and gives the handle back.
-*
-*  Two things end here and they end at different times. The HANDLE ends now:
-*  the entry is released and the number ring 3 was holding stops naming
-*  anything. The CONNECTION ends when TCP says so -- our FIN has to be
-*  acknowledged, the peer has to close its side, and TIME_WAIT runs after
-*  that so a lost final acknowledgement can still be resent.
-*
-*  This call used to wait for the first of those, up to two seconds, and then
-*  abort -- which meant every connection whose peer kept its side open (an
-*  HTTP server with keep-alive is exactly that) cost two seconds and ended in
-*  a reset. It did not have a choice: nothing outside a network system call
-*  drove the TCP timers, so a connection left behind would never have
-*  finished. The drain task drives them now, so the connection is handed to
-*  tcp_disown() and the call returns at once, in either mode. tcp.c finishes
-*  the close, resets a peer that keeps sending into it, and gives the slot
-*  back when it is done or when a new connection needs it.
-*
-*  The return is 0 whatever happens. The caller closed; the close happened.
-*  How gracefully it ends is information no program could act on -- there is
-*  no handle left to retry with. */
-int sys_close(struct regs *r)
-{
-	int slot;
-
-	slot = sysnet_slot_of((int)r->ebx);
-	if(slot < 0) return SYS_EINVAL;
-
-	net_lock();
-
-	if(sysnet_identity_ok(slot))
-		tcp_disown(sysnet_conns[slot].khandle);
-
-	sysnet_conns[slot].used = 0;
-
-	net_unlock();
-
-	return 0;
-}
-
-/* netopt(option, value) -- sets one of the calling task's network options and
-*  answers what it was before. There is one: SYS_NETOPT_NOWAIT, 0 or 1. It
-*  belongs to the task and goes with it; the next program to get the pid
-*  starts with everything off (tasks.c clears it with the slot). */
-int sys_netopt(struct regs *r)
-{
-	uint32_t was;
-
-	if((int)r->ebx != SYS_NETOPT_NOWAIT) return SYS_EINVAL;
-	if((int)r->ecx != 0 && (int)r->ecx != 1) return SYS_EINVAL;
-
-	was = taskmgr_uflags() & TASK_UFLAG_NET_NOWAIT;
-	taskmgr_uflags_set(TASK_UFLAG_NET_NOWAIT,
-	                   r->ecx ? TASK_UFLAG_NET_NOWAIT : 0);
-
-	return was ? 1 : 0;
-}
-
-/* netstate(handle, sys_connstate *out) -- what a connection is doing, without
-*  waiting for anything.
-*
-*  The question an event loop asks before it decides whether to call send or
-*  recv at all, and the only way a program that did not wait for its connect
-*  learns how the handshake went. The tcp.c state is folded into four answers
-*  a program can act on; a connection whose handle no longer names it -- see
-*  sysnet_identity_ok() -- is SYS_NET_CLOSED, which is the truth from the
-*  program's side. */
-int sys_netstate(struct regs *r)
-{
-	sys_connstate st;
-	uint32_t out;
-	uint32_t readable;
-	uint32_t writable;
-	int slot;
-	int state;
-	int reset;
-
-	out = (uint32_t)r->ecx;
-
-	slot = sysnet_slot_of((int)r->ebx);
-	if(slot < 0) return SYS_EINVAL;
-	if(!user_range_ok(out, (uint32_t)sizeof(st), 1)) return SYS_EFAULT;
-
-	sysnet_fresh();
-
-	memset(&st, 0, sizeof(st));
-	readable = 0;
-	writable = 0;
-	reset    = 1;
-	state    = TCP_ENOCONN;
-
-	net_lock();
-	if(sysnet_identity_ok(slot))
-		state = tcp_conn_info(sysnet_conns[slot].khandle, &readable,
-		                      &writable, &reset);
-	net_unlock();
-
-	switch(state)
-	{
-	case TCP_SYN_SENT:    st.state = SYS_NET_CONNECTING;  break;
-	case TCP_ESTABLISHED: st.state = SYS_NET_OPEN;        break;
-	case TCP_CLOSE_WAIT:  st.state = SYS_NET_PEER_CLOSED; break;
-	default:              st.state = SYS_NET_CLOSED;      break;
-	}
-
-	st.readable = readable;
-	st.writable = writable;
-	st.flags    = reset ? SYS_NET_RESET : 0;
-
-	copy_to_user(out, &st, (uint32_t)sizeof(st));
 	return 0;
 }
 
@@ -1176,13 +390,13 @@ int sys_netstate(struct regs *r)
 *
 *  THE TCP HANDLE is tcp.c's own number. It carries a generation, so one
 *  that outlived its connection stops resolving rather than naming somebody
-*  else's: the identity test the legacy handles need (sysnet_identity_ok())
-*  is not needed here, and every "the connection is gone" answer below comes
-*  from tcp.c saying TCP_ENOCONN.
+*  else's -- the socket needs no identity test of its own on top of it --
+*  and every "the connection is gone" answer below comes from tcp.c saying
+*  TCP_ENOCONN.
 *
-*  WAITING. Every blocking call waits the way the legacy calls do, in
-*  sysnet_pump(), which also drives the TCP timers. connect() keeps its ten
-*  second bound. send() and recv() have none: a peer that stops
+*  WAITING. Every blocking call waits in sysnet_pump(), which also drives
+*  the TCP timers. connect() keeps its ten second bound, resolve4() its
+*  two (SYS_NET_RESOLVE_*). send() and recv() have none: a peer that stops
 *  acknowledging is given up on by tcp.c, which resets the connection, and a
 *  peer that simply sends nothing is something POSIX lets a program wait for
 *  as long as it likes -- poll() is how it waits for less. The shell's Ctrl+C
@@ -1215,10 +429,6 @@ int sys_netstate(struct regs *r)
 *  into the program's own, so no reason to ask the program to come back for
 *  each page of it. Sends are capped at TOS_IO_MAX by the call itself. */
 #define SOCK_RECV_MAX    TCP_RCV_BUF
-
-/* Longest host name resolve4() takes, terminator included -- SYS_HOST_MAX,
-*  for SYS_HOST_MAX's reasons. */
-#define SOCK_HOST_MAX    SYS_HOST_MAX
 
 typedef struct
 {
@@ -1336,24 +546,6 @@ static ksock *sock_of(int fd, kfile **fp, int *err)
 
 	if(fp != 0) *fp = f;
 	return (ksock *)f->obj;
-}
-
-/* A legacy SYS_E* answer from the shared helpers, as a TOS_E* one. */
-static int sock_errno_of(int sys_code)
-{
-	switch(sys_code)
-	{
-	case 0:              return 0;
-	case SYS_EFAULT:     return -TOS_EFAULT;
-	case SYS_ENOENT:     return -TOS_ENOENT;
-	case SYS_EINVAL:     return -TOS_EINVAL;
-	case SYS_ENOMEM:     return -TOS_ENOMEM;
-	case SYS_ENETDOWN:   return -TOS_ENETDOWN;
-	case SYS_ETIMEDOUT:  return -TOS_ETIMEDOUT;
-	case SYS_ECONNRESET: return -TOS_ECONNRESET;
-	case SYS_EAGAIN:     return -TOS_EAGAIN;
-	default:             return -TOS_EIO;
-	}
 }
 
 /* ------------------------------------------------------------------ */
@@ -1770,15 +962,15 @@ int sys_sock_connect(struct regs *r)
 	ip   = ntohl(sa.addr);
 	port = ntohs(sa.port);
 
-	/* Neither is a host -- see sys_connect() -- and port 0 is nobody. */
+	/* Neither is a host: address zero is "no address", and the broadcast
+	*  address reaches every station on the wire, where a handshake means
+	*  nothing. Port 0 is nobody. Every other address is tried -- one that
+	*  never answers is what the timeout is for. */
 	if(ip == IP_ADDR_ANY || ip == IP_ADDR_BROADCAST) return -TOS_ENETUNREACH;
 	if(port == 0) return -TOS_ECONNREFUSED;
 
-	/* Dead tasks' legacy handles hold TCP slots this may need. */
-	sysnet_reap();
-
 	down = sysnet_down(0);
-	if(down != 0) return sock_errno_of(down);
+	if(down != 0) return down;
 
 	net_lock();
 	sock_update(s);
@@ -2133,8 +1325,7 @@ static int sock_dotted_quad(const char *name, uint32_t *ip)
 
 /* resolve4(name, uint32_t *addr) -- a host name to its IPv4 address, in
 *  network order, for getaddrinfo(). A dotted quad answers itself; anything
-*  else is a DNS lookup, which waits -- SYS_NETOPT_NOWAIT is the legacy
-*  calls' option and does not apply. ENOENT: no such name, or the server
+*  else is a DNS lookup, which waits. ENOENT: no such name, or the server
 *  would not say. */
 int sys_resolve4(struct regs *r)
 {
@@ -2156,8 +1347,8 @@ int sys_resolve4(struct regs *r)
 
 	if(!sock_dotted_quad(name, &ip))
 	{
-		rc = sysnet_resolve(name, &ip, 0);
-		if(rc != 0) return sock_errno_of(rc);
+		rc = sysnet_resolve(name, &ip);
+		if(rc != 0) return rc;
 	}
 
 	ip = htonl(ip);

@@ -22,8 +22,8 @@
 /* Call numbers. Keep them stable, user code encodes them literally.
 *
 *  Arguments live in ebx, ecx, edx, esi, edi in that order -- the first three
-*  are the original convention, esi and edi were added for SYS_READ, which
-*  genuinely needs four. */
+*  are the original convention, esi and edi were added for the legacy
+*  SYS_READ, which needed four. */
 #define SYS_EXIT         0       /* exit(status)            -- does not return */
 #define SYS_WRITE        1       /* write(text)             -- prints a string */
 #define SYS_GETPID       2       /* getpid()                                   */
@@ -35,53 +35,23 @@
 #define SYS_CLS          8       /* cls()                                      */
 #define SYS_SETCOLOR     9       /* setcolor(foreground, background)           */
 #define SYS_FSINFO      10       /* fsinfo(sys_fsinfo *out)                    */
-#define SYS_STAT        11       /* stat(path, uint32_t *size)                 */
-#define SYS_READ        12       /* read(path, offset, len, buf) -> bytes read */
-#define SYS_READDIR     13       /* readdir(path, index, sys_dirent *out)      */
 #define SYS_SPAWN       14       /* spawn(path, args, prio) -> pid             */
 
-/* Networking. These are what let a program do something on its own behalf
-*  rather than asking the shell to do it -- the reason "fetch" is a program on
-*  the disk and not another command compiled into the kernel.
+/* Retired in v0.8 -- never reuse these numbers.
 *
-*  By default all five BLOCK, with a timeout of their own: the task is
-*  descheduled while it waits (vector 0x80 is a trap gate) and everything else
-*  keeps running. That suits a program that does one thing at a time, like
-*  "fetch".
+*    11..13  stat, read, readdir     the file calls by path and offset,
+*    20..23  fcreate, fwrite,        with no descriptor. They gave way to
+*            unlink, truncate        open() and the descriptor calls from 40
+*                                    up (sysfile.c, proc.c).
+*    15..19  resolve, connect,       the network handles of a table of the
+*            send, recv, close       kernel's own, and the option and query
+*    31, 32  netopt, netstate        that went with them. They gave way to
+*                                    the BSD sockets (syssock.c).
 *
-*  A program with an event loop -- a window that has to keep answering the
-*  mouse while a page loads -- cannot sit in a call for fifteen seconds, and
-*  this kernel has no call that waits for "a key OR a packet". So such a
-*  program switches its network calls to NOT WAITING with SYS_NETOPT, and then
-*  asks again on every turn of its loop:
-*    - resolve answers from the cache, or starts or continues a lookup and
-*      answers SYS_EAGAIN until there is an address -- one name at a time,
-*      as asking for another gives the first up;
-*    - connect sends the SYN and hands back the handle at once; SYS_NETSTATE
-*      says when it is open, or that it was refused;
-*    - send and recv move what they can and answer SYS_EAGAIN instead of
-*      waiting when that is nothing.
-*  close never waits, in either mode: the kernel finishes the close itself.
-*/
-#define SYS_RESOLVE     15       /* resolve(name, uint32_t *ip)                */
-#define SYS_CONNECT     16       /* connect(ip, port) -> handle                */
-#define SYS_SEND        17       /* send(handle, buf, len) -> bytes taken      */
-#define SYS_RECV        18       /* recv(handle, buf, len) -> bytes, 0 = ended */
-#define SYS_CLOSE       19       /* close(handle)                              */
-
-/* Writing to the filesystem. Deliberately the same shape as SYS_READ -- a
-*  path, an offset and a length, no handle -- so that the read and write sides
-*  of a file look alike and neither needs a descriptor table in the kernel.
-*
-*  The cost of that symmetry is that every call re-walks the directory and the
-*  cluster chain, which for a program writing a page in 4 KB pieces is a real
-*  cost. It is accepted for the same reason as on the read side: a descriptor
-*  table is per-task state to allocate, validate, inherit and leak, and this is
-*  a filesystem a shell writes files to, not a database. */
-#define SYS_FCREATE     20       /* fcreate(path)                              */
-#define SYS_FWRITE      21       /* fwrite(path, offset, len, buf) -> written   */
-#define SYS_UNLINK      22       /* unlink(path)                               */
-#define SYS_TRUNCATE    23       /* truncate(path, size)                       */
+*  Their entries in syscall.c's table are empty, so a program from before
+*  v0.8 that still makes one is answered SYS_ENOSYS. Giving one of the
+*  numbers to a new call would have such a program's arguments read as
+*  that call's instead. */
 
 /* The screen, and what the user does to it.
 *
@@ -93,10 +63,9 @@
 *  why it is an ownership transfer rather than a mapping: the kernel's own
 *  console lives on that screen too, and the two cannot both have it.
 *
-*  Ownership is released by SYS_UNMAPFB, and by the task ending -- the same
-*  cleanup on exit the network calls already do, and for the same reason. A
-*  program that crashes must not leave the machine with a screen nobody
-*  repaints. */
+*  Ownership is released by SYS_UNMAPFB, and by the task ending, however it
+*  ends. A program that crashes must not leave the machine with a screen
+*  nobody repaints. */
 #define SYS_MAPFB       24       /* mapfb(sys_fbinfo *out)                     */
 #define SYS_UNMAPFB     25       /* unmapfb()                                  */
 #define SYS_INPUT       26       /* input(sys_input_event *out, timeout_ms)    */
@@ -132,21 +101,18 @@
 *  fault, and every system call that takes a buffer wants it present. */
 #define SYS_BRK         30       /* brk(addr) -> break                         */
 
-/* The network calls' mode, and what a connection is doing -- see the note at
-*  SYS_RESOLVE. SYS_NETOPT sets an option for the calling task alone and
-*  answers its previous value; it is cleared when the task ends. */
-#define SYS_NETOPT      31       /* netopt(option, value) -> previous value    */
-#define SYS_NETSTATE    32       /* netstate(handle, sys_connstate *out)        */
-
-#define SYS_NETOPT_NOWAIT  1     /* 1 = network calls answer SYS_EAGAIN        */
-
 /* The console as a terminal sees it: what it printed, as a byte stream from
 *  a position the caller keeps, and keys typed into it by the program that
 *  has the screen. See "The console for a Terminal window" in syscall.c. */
 #define SYS_CONREAD     33       /* conread(&pos, buf, len) -> bytes           */
 #define SYS_CONWRITE    34       /* conwrite(keys, len) -> keys taken          */
 
-/* Error returns. Negative so a valid result stays distinguishable. */
+/* Error returns. Negative so a valid result stays distinguishable.
+*
+*  Several are only produced by calls retired in v0.8 -- EIO, the network
+*  three, EEXIST, EROFS, ENOSPC, EAGAIN. They stay all the same: the list is
+*  the legacy convention as a whole, user/include/syscall.h carries the same
+*  one, and legacy_errno() in syscall.c translates every value of it. */
 #define SYS_ENOSYS       (-1)    /* no such call number                        */
 #define SYS_EFAULT       (-2)    /* argument pointer outside the caller's reach */
 #define SYS_ENOENT       (-3)    /* no such file, or nothing is mounted        */
@@ -172,18 +138,8 @@
 *  so that no padding is inserted, and nothing is ever appended in the middle.
 *  The same declarations exist in user/include/syscall.h and have to move in step --
 *  see the note at the top of that file for why they are copies and not a
-*  shared include. */
-
-#define SYS_NAME_MAX     16      /* 8.3 plus dot plus terminator, rounded up  */
-
-#define SYS_DIRENT_DIR   0x01    /* the entry is a directory                  */
-
-typedef struct
-{
-	char     name[SYS_NAME_MAX];
-	uint32_t size;               /* bytes; 0 for a directory                 */
-	uint32_t flags;              /* SYS_DIRENT_DIR                           */
-} sys_dirent;
+*  shared include. The structures of the calls retired in v0.8, sys_dirent
+*  and sys_connstate, have no kernel side any more. */
 
 /* What SYS_MAPFB hands back. Everything a program needs to put a pixel down
 *  without guessing anything: where the memory is IN ITS OWN address space, how
@@ -296,22 +252,6 @@ typedef struct
 	char     kernel_version[16]; /* "0.5"                                    */
 	char     kernel_build[16];   /* build stamp                              */
 } sys_sysinfo;
-
-/* What SYS_NETSTATE hands back about one connection. */
-#define SYS_NET_CONNECTING   1   /* the handshake is under way                 */
-#define SYS_NET_OPEN         2   /* both directions open                       */
-#define SYS_NET_PEER_CLOSED  3   /* the peer has finished sending; ours is open */
-#define SYS_NET_CLOSED       4   /* over: refused, reset, or given up on       */
-
-#define SYS_NET_RESET     0x01   /* flags: it ended in a reset or a refusal    */
-
-typedef struct
-{
-	int32_t  state;              /* SYS_NET_*                                  */
-	uint32_t readable;           /* bytes recv() would hand over now           */
-	uint32_t writable;           /* bytes send() would take now                */
-	uint32_t flags;              /* SYS_NET_RESET                              */
-} sys_connstate;
 
 /* Installs the IDT gate for 0x80 with DPL 3. Call after idt_install(). */
 extern void syscall_install(void);

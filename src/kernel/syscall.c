@@ -3,10 +3,11 @@
 *  Desc: System call implementation -- the kernel side of "int 0x80"
 *
 *  The assembly stub in start.asm saves the register set and hands it here.
-*  eax holds the call number, ebx/ecx/edx/esi the arguments, and the result is
-*  written back into r->eax so that the iret delivers it to the caller. esi
-*  joined the set for SYS_READ, whose (path, offset, len, buffer) genuinely
-*  does not fit in three registers.
+*  eax holds the call number, ebx/ecx/edx/esi/edi the arguments, and the
+*  result is written back into r->eax so that the iret delivers it to the
+*  caller. esi and edi joined the set for the legacy SYS_READ, whose (path,
+*  offset, len, buffer) did not fit in three registers; the v0.8 calls use
+*  all five.
 *
 *  Everything in this file runs on behalf of ring 3, and -- just as important
 *  since tasks own separate page directories -- it runs *in the caller's
@@ -38,7 +39,6 @@
 #include <sysimpl.h>
 #include <syswin.h>
 #include <tty.h>
-#include <syssock.h>
 
 /* The stub in start.asm. It pushes a dummy error code and the interrupt
 *  number, saves the registers and calls syscall_handler(). */
@@ -68,11 +68,10 @@ extern int exec_spawn_path(const char *path, const char *args, int prio);
 *  inside an interrupt handler forever. */
 #define SYS_WRITE_MAX 1024
 
-/* Longest path the filesystem calls accept, and longest command line
-*  SYS_SPAWN passes on, terminators included. Both bounds exist for the same
-*  reason as SYS_WRITE_MAX -- a user "string" is only a string once someone
-*  has proved it ends -- but they are much tighter, because these two are also
-*  the size of a buffer.
+/* Longest path and longest command line SYS_SPAWN accepts, terminators
+*  included. Both bounds exist for the same reason as SYS_WRITE_MAX -- a user
+*  "string" is only a string once someone has proved it ends -- but they are
+*  much tighter, because these two are also the size of a buffer.
 *
 *  The buffer lives on the kernel stack, which is KERNEL_STACK_SIZE (4 KiB)
 *  per task in tasks.c and also has to carry every interrupt frame that lands
@@ -80,44 +79,11 @@ extern int exec_spawn_path(const char *path, const char *args, int prio);
 *  wrong: vector 0x80 is a trap gate, the timer preempts a call in progress,
 *  and a second task can be inside this very handler before the first one has
 *  finished -- one shared buffer between them is a data race with a filename
-*  in it. 64 bytes is roomy for the 8.3 names fat.c deals in, nested a few
-*  directories deep, and nothing more. */
+*  in it. 64 bytes is what the legacy calls always allowed and what a v0.7
+*  program passes; a program that needs a longer path spawns with spawnv(),
+*  which takes TOS_PATH_MAX into the proc's own buffers (proc.h, rule 6). */
 #define SYS_PATH_MAX 64
 #define SYS_ARGS_MAX 128
-
-/* Most bytes a single SYS_READ may move.
-*
-*  Same argument as SYS_WRITE_MAX, one layer down: the length comes from ring
-*  3, this runs inside an interrupt handler, and fat_read() reaches the disk
-*  through PIO, one 16 bit word per inb. An uncapped length would let a user
-*  program decide how long the kernel spends in a single trap, which is a
-*  denial of service with no exploit needed -- just a big number.
-*
-*  A page is the natural bound: it is one mapping, one validation walk, and it
-*  keeps the call cheap enough that the timer tick that preempts it is never
-*  far away. Larger requests are answered short rather than refused, which is
-*  the ordinary read() contract and lets a caller loop without knowing the
-*  limit. */
-#define SYS_READ_MAX 4096
-
-/* Most bytes a single SYS_FWRITE may move.
-*
-*  The same argument as SYS_READ_MAX and the same number, one direction over:
-*  the length comes from ring 3, this runs inside an interrupt handler, and
-*  fat_write() reaches the disk through PIO. An uncapped length would let a
-*  user program decide how long the kernel spends inside a single trap, which
-*  is a denial of service that needs no exploit -- just a big number.
-*
-*  The write side has one extra reason for the cap and one fewer objection to
-*  it. The extra reason: a write is not only a transfer. It allocates clusters,
-*  rewrites FAT entries in both copies and updates the directory entry, so a
-*  page of it is already several sector writes rather than one long read, and
-*  it is the operation during which the volume is briefly inconsistent. The
-*  absent objection: answering short needs no new contract here, because
-*  fat_write() can already return short on its own when the volume fills up.
-*  A caller that loops until everything has been written -- the only correct
-*  way to use this call -- therefore works without knowing the cap is there. */
-#define SYS_FWRITE_MAX 4096
 
 /* Where the framebuffer is put in the CALLING TASK's address space.
 *
@@ -302,10 +268,11 @@ static int user_byte_ok(uint32_t addr)
 
 /* Non-zero if a single byte at addr may be *written* on behalf of ring 3.
 *
-*  This is the question the calls added this round raise for the first time.
-*  Everything before them returned its answer in eax and touched nothing the
-*  caller owns; SYS_FSINFO, SYS_STAT, SYS_READ and SYS_READDIR all store
-*  through a pointer ring 3 chose, and a readable page is not a writable one.
+*  This is the question the first file calls raised. Everything before them
+*  returned its answer in eax and touched nothing the caller owns; SYS_FSINFO
+*  and the legacy SYS_STAT, SYS_READ and SYS_READDIR stored through a pointer
+*  ring 3 chose, as nearly every call since does, and a readable page is not
+*  a writable one.
 *
 *  Read-only user pages are not hypothetical here. exec.c maps a PT_LOAD that
 *  carries no PF_W as PAGE_USER without PAGE_WRITE, and main.c's ring 3 demo
@@ -326,9 +293,10 @@ static int user_byte_ok(uint32_t addr)
 *
 *  And the silent version is one bit away. CR0.WP is set in vmm.c, not here; a
 *  check that is only correct because another file happens to set a flag is a
-*  check that stops being correct the day it does not. Then SYS_READ would
-*  overwrite code the page tables were told to protect, and the system call
-*  would have become exactly the write primitive they exist to deny.
+*  check that stops being correct the day it does not. Then a read() into a
+*  buffer would overwrite code the page tables were told to protect, and the
+*  system call would have become exactly the write primitive they exist to
+*  deny.
 *
 *  vmm.h offers vmm_is_user_mapped() and no writable sibling, so the two level
 *  walk is repeated here with PAGE_WRITE added to the mask. Both levels have to
@@ -384,7 +352,7 @@ static int user_byte_writable(uint32_t addr)
 *  3 -- read only, or read and written when writable is set.
 *
 *  A buffer is a range, not a byte, and that distinction is the whole of this
-*  function. A mapping covers one page, and SYS_READ is handed a length the
+*  function. A mapping covers one page, and read() is handed a length the
 *  caller picked. A check that looked only at the first byte would let a
 *  program map a single page, ask for a megabyte and have the kernel walk
 *  straight out the far end -- into whatever the next page happens to hold, or
@@ -407,8 +375,8 @@ static int user_byte_writable(uint32_t addr)
 *  allowed to get that far. Once the test is passed, addr + len - 1 is an
 *  ordinary address below KERNEL_VIRTUAL_BASE and the loop cannot wrap either.
 *
-*  A zero length range is accepted and touches nothing. The two callers that
-*  can produce one say at their call site what they do about it. */
+*  A zero length range is accepted and touches nothing. A caller that can
+*  produce one decides at its call site what an empty request means. */
 int user_range_ok(uint32_t addr, uint32_t len, int writable)
 {
 	uint32_t page;
@@ -757,7 +725,7 @@ static void sysfb_drop(void)
 }
 
 /* Gives the screen back if the task holding it has ended. The screen's version
-*  of sysnet_reap(), and the same three states mean the same thing here:
+*  of proc_reap_dead(), and the same three states mean the same thing here:
 *  ABORTED for a task that faulted or was killed, EXITED for one that returned,
 *  NULL for a slot that names nobody. A SUSPENDED task is alive and keeps its
 *  screen -- taking it away would repaint the console over a picture whose
@@ -776,7 +744,7 @@ static void sysfb_reap(void)
 }
 
 /* Drops what one particular pid holds. Called from sys_exit() next to
-*  sysnet_release_task(), and from sys_spawn() on the pid it was just handed,
+*  proc_release(), and from sys_spawn() on the pid it was just handed,
 *  for exactly the two reasons given there: a program that returns without
 *  calling SYS_UNMAPFB is the ordinary case rather than the exceptional one,
 *  and a pid is not unique over time, so a record left behind by a task that
@@ -981,19 +949,20 @@ static int sys_exit(struct regs *r)
 		return 0;
 	}
 
-	/* Anything the task still holds on the network side goes back now, while
-	*  there is still a pid to look it up by. A program that returns without
-	*  closing is the ordinary case, not the exceptional one, and eight
-	*  connections is few enough that leaking one matters. */
-	sysnet_release_task(pid);
-
 	/* The program's descriptors, working directory and the rest of its
 	*  struct proc (proc.c) -- here, standing in its own address space, for
 	*  the same reason as the screen below: a window's buffer is unmapped
 	*  from the space it was mapped into, and this is the last moment that
 	*  space is certainly the active one. The parent's exit record is
 	*  written on the way, which is why the status goes in first: the task
-	*  manager only learns it below, after the release. */
+	*  manager only learns it below, after the release.
+	*
+	*  The network goes with the descriptors. A program that returns without
+	*  closing its sockets is the ordinary case, not the exceptional one, and
+	*  the last close of each hands its connection to tcp.c to finish, as on
+	*  other systems (syssock.c, CLOSING). Nothing on the network side is
+	*  recorded against the pid itself any more: the legacy connection
+	*  handles were, and they are retired. */
 	proc_note_exit(status);
 	proc_release(pid);
 
@@ -1372,164 +1341,6 @@ static int sys_statfs(struct regs *r)
 	return 0;
 }
 
-/* stat(path, size) -- the size of a file in bytes.
-*
-*  Both arguments are checked before anything reaches the disk. That ordering
-*  is deliberate: a bad pointer should cost the caller an error code, not a
-*  directory walk, and a call that faults on its output pointer after having
-*  read a sector has done work on behalf of an argument that was never valid.
-*
-*  fat.c collapses every failure into -1 and describes it only in
-*  fat_last_error(), a string. So the distinction this call can honestly make
-*  is the one it can ask about directly -- whether anything is mounted -- and
-*  everything else is SYS_ENOENT, which covers the missing file, the path that
-*  is a directory, and a disk that would not read. Splitting those apart needs
-*  error codes fat.h does not have yet. */
-static int sys_stat(struct regs *r)
-{
-	char path[SYS_PATH_MAX];
-	uint32_t out;
-	uint32_t size;
-
-	out = (uint32_t)r->ecx;
-
-	if(copy_string_from_user((uint32_t)r->ebx, path, SYS_PATH_MAX) < 0)
-		return SYS_EFAULT;
-	if(!user_range_ok(out, (uint32_t)sizeof(uint32_t), 1)) return SYS_EFAULT;
-
-	if(!fat_mounted()) return SYS_ENOENT;
-
-	size = 0;
-	if(fat_size(path, &size) != 0) return SYS_ENOENT;
-
-	copy_to_user(out, &size, (uint32_t)sizeof(size));
-	return 0;
-}
-
-/* read(path, offset, len, buf) -- up to len bytes from offset, into buf.
-*  Returns how many bytes were actually read.
-*
-*  This is the call the range checking above was written for. buf is a user
-*  pointer the kernel WRITES through, len is a number ring 3 chose, and the two
-*  together are the only place in this file where a single argument decides how
-*  much memory the kernel touches.
-*
-*  The order is: clamp, then validate, then work. Clamping first matters --
-*  user_range_ok() is asked about the length that will actually be written, so
-*  a caller asking for four gigabytes is not refused for a buffer it never
-*  needed, it is answered with SYS_READ_MAX bytes into a buffer that only has
-*  to be that big. A short return is the ordinary read() contract, so a loop
-*  that keeps calling until it gets 0 works without knowing the cap exists.
-*
-*  offset + len is never formed. That sum is where an obvious implementation
-*  would overflow -- offset near 4 GiB plus a large len wraps to a small number
-*  that looks like it is inside the file -- and it is avoided by never needing
-*  it: fat_read() compares offset against the file size first and returns 0
-*  past the end, then derives the length from the *difference*, which cannot
-*  wrap because offset is already known to be smaller. The buffer check on this
-*  side uses buf and len alone and does its own no-wrap test. There is no third
-*  place where the two are added. */
-static int sys_read(struct regs *r)
-{
-	char path[SYS_PATH_MAX];
-	uint32_t offset;
-	uint32_t len;
-	uint32_t buf;
-	uint32_t unused;
-	int got;
-
-	offset = (uint32_t)r->ecx;
-	len    = (uint32_t)r->edx;
-	buf    = (uint32_t)r->esi;
-
-	if(copy_string_from_user((uint32_t)r->ebx, path, SYS_PATH_MAX) < 0)
-		return SYS_EFAULT;
-
-	if(len > SYS_READ_MAX) len = SYS_READ_MAX;
-
-	if(!user_range_ok(buf, len, 1)) return SYS_EFAULT;
-
-	/* A zero length read touches nothing, so it is answered without reaching
-	*  the disk at all -- including for a path that does not exist. That is the
-	*  same trade read() makes everywhere: asking for no bytes is not a way to
-	*  ask whether a file is there, SYS_STAT is. */
-	if(len == 0) return 0;
-
-	if(!fat_mounted()) return SYS_ENOENT;
-
-	/* fat_read() writes at most len bytes and never more: it clamps len
-	*  against the remaining file size before it starts and copies sector
-	*  fragments bounded by len - done. The destination is the caller's buffer
-	*  directly rather than a bounce buffer, because every page of it has just
-	*  been validated as writable from ring 3, and the only code that could
-	*  invalidate that mapping is the caller -- which is parked in this call. */
-	got = fat_read(path, offset, len, (void *)buf);
-	if(got < 0)
-	{
-		/* fat.c reports a missing file and a disk that would not read with the
-		*  same -1. Asking for the size afterwards separates them: if the file
-		*  cannot be found either, this was SYS_ENOENT; if it can, the entry
-		*  exists and the layer below refused to hand over its contents, which
-		*  is what SYS_EIO is for. The extra directory walk is on the error
-		*  path only. */
-		if(fat_size(path, &unused) != 0) return SYS_ENOENT;
-		return SYS_EIO;
-	}
-
-	return got;
-}
-
-/* readdir(path, index, out) -- entry number index of a directory.
-*
-*  Index based rather than an open/read/close trio, which is what makes the
-*  call stateless: there is no handle to allocate, nothing to leak when a task
-*  is aborted mid-listing, and no per-task table for the kernel to keep.
-*
-*  Running past the last entry is SYS_ENOENT, and that is how a caller knows to
-*  stop -- fat_readdir() distinguishes "no more entries" (1) from an error
-*  (negative), but both mean the same thing to a loop, and the header offers
-*  one code for "no such file, or nothing is mounted" rather than two. */
-static int sys_readdir(struct regs *r)
-{
-	char path[SYS_PATH_MAX];
-	fat_dirent entry;
-	sys_dirent result;
-	char shown[sizeof(result.name)];
-	uint32_t out;
-	int index;
-
-	index = (int)r->ecx;
-	out   = (uint32_t)r->edx;
-
-	if(copy_string_from_user((uint32_t)r->ebx, path, SYS_PATH_MAX) < 0)
-		return SYS_EFAULT;
-	if(!user_range_ok(out, (uint32_t)sizeof(sys_dirent), 1)) return SYS_EFAULT;
-
-	if(index < 0) return SYS_EINVAL;
-	if(!fat_mounted()) return SYS_ENOENT;
-
-	/* The long name when it fits the sixteen bytes the struct has, the 8.3
-	*  name when it does not. Both open the file again, so a program from
-	*  before long names lists and copies everything it could before, and
-	*  sees "Notes.txt" where it used to see NOTES.TXT. */
-	memset(&entry, 0, sizeof(entry));
-	if(fat_readdir_name(path, index, &entry, shown,
-	                    (uint32_t)sizeof(shown)) != 0) return SYS_ENOENT;
-
-	/* Built here and copied out in one go, rather than written field by field
-	*  through the user pointer. The two are not the same: fat_dirent is 13
-	*  bytes of name and sys_dirent is 16, the flags word does not exist on the
-	*  filesystem side at all, and a translation done in place would be a
-	*  sequence of stores into memory that was checked once at the start. */
-	memset(&result, 0, sizeof(result));
-	field_copy(result.name, (int)sizeof(result.name), shown);
-	result.size  = entry.is_dir ? 0u : entry.size;
-	result.flags = entry.is_dir ? (uint32_t)SYS_DIRENT_DIR : 0u;
-
-	copy_to_user(out, &result, (uint32_t)sizeof(result));
-	return 0;
-}
-
 /* spawn(path, args, prio) -- loads a program from disk and starts it as a task
 *  of its own. Returns the new pid; it does not wait for the program.
 *
@@ -1575,13 +1386,14 @@ static int sys_spawn(struct regs *r)
 	pid = exec_spawn_path(path, argp, prio);
 	if(pid < 0)
 	{
-		/* Same split as SYS_READ, and for the same reason: exec.c reports one
-		*  negative value and puts the detail in exec_last_error(). A path that
-		*  cannot be found at all is SYS_ENOENT; a path that can is a program
-		*  that failed to load, and out of memory or out of task slots is what
-		*  the header's SYS_ENOMEM was written for. A malformed ELF ends up in
-		*  the same bucket, which is as fine a distinction as this file can
-		*  make without error codes in exec.h. */
+		/* exec.c reports one negative value and puts the detail in
+		*  exec_last_error(), so the split is made by asking a second
+		*  question, on the error path only. A path that cannot be found at
+		*  all is SYS_ENOENT; a path that can is a program that failed to
+		*  load, and out of memory or out of task slots is what the header's
+		*  SYS_ENOMEM was written for. A malformed ELF ends up in the same
+		*  bucket, which is as fine a distinction as this file can make
+		*  without error codes in exec.h. */
 		if(fat_size(path, &unused) != 0) return SYS_ENOENT;
 		return SYS_ENOMEM;
 	}
@@ -1589,8 +1401,12 @@ static int sys_spawn(struct regs *r)
 	/* The pid may be a reused slot, and a slot is reused after its previous
 	*  occupant was aborted -- which is the one way a task leaves without
 	*  passing through sys_exit(). Anything still recorded against this number
-	*  belongs to that dead task and must not be inherited by this one. */
-	sysnet_release_task(pid);
+	*  belongs to that dead task and must not be inherited by this one: the
+	*  screen, and the resolver, which dns.c lends to one pid at a time and
+	*  which a program killed in the middle of a lookup still holds. dns.c
+	*  takes it back by itself once it sees that owner ended -- but a slot
+	*  given out again in between reads as alive. */
+	dns_release_task(pid);
 	sysfb_release_task(pid);
 
 	/* exec_spawn_path() hands the task back SUSPENDED on purpose, so that the
@@ -1605,492 +1421,23 @@ static int sys_spawn(struct regs *r)
 }
 
 
-/* The network calls -- the legacy handles of SYS_RESOLVE, SYS_CONNECT,
-*  SYS_SEND, SYS_RECV, SYS_CLOSE, SYS_NETOPT and SYS_NETSTATE, and the BSD
-*  sockets of v0.8 -- are in syssock.c, declared in syssock.h. */
+/* Retired in v0.8, and gone from the table below: the legacy file calls --
+*  SYS_STAT, SYS_READ, SYS_READDIR and SYS_FCREATE .. SYS_TRUNCATE -- whose
+*  path-and-offset shape gave way to descriptors (sysfile.c and proc.c), and
+*  the legacy network handles -- SYS_RESOLVE .. SYS_CLOSE, SYS_NETOPT and
+*  SYS_NETSTATE -- which gave way to the BSD sockets of syssock.c. Their
+*  numbers answer SYS_ENOSYS and are never given to another call. */
 
 
-/* The task manager's reaper calls this whenever a task has ended, so the
-*  connections a program left open are aborted then rather than whenever the
-*  next network call happens to sweep. */
+/* The task manager's reaper calls this whenever a task has ended, so what a
+*  program held through its descriptors -- files, sockets, windows -- goes
+*  back then rather than when its slot is next given out. It is also what
+*  resets an aborted program's connections: the release runs in the reaper,
+*  a kernel task, and sock_release() takes that as the sign (proc.h, rule
+*  3). */
 void syscall_reap_tasks(void)
 {
-	sysnet_reap();
 	proc_reap_dead();
-}
-
-
-/* ------------------------------------------------------------------ */
-/* Writing to the filesystem                                           */
-/* ------------------------------------------------------------------ */
-
-/* These four are the first calls in this file that can DESTROY something.
-*
-*  Everything above this line is additive, or is the caller's own. SYS_WRITE
-*  prints, SYS_SPAWN creates a task, a network call touches nobody else's data,
-*  and the worst a mistaken SYS_READ does is fill the caller's own buffer with
-*  the wrong bytes. A path handed to SYS_UNLINK names a file that is gone
-*  afterwards; a path handed to SYS_FWRITE names bytes that are overwritten.
-*  fat.c writes sectors, and there is no undo below this line.
-*
-*  So these calls have to answer a question the read side never raised: WHAT
-*  MAY RING 3 NAME?
-*
-*  The honest answer on this kernel is "anything the filesystem accepts", and
-*  it is worth being blunt about why, because that answer looks negligent
-*  until the alternatives have been looked at.
-*
-*  There are no permissions here. No owner, no mode bits, no read-only
-*  attribute honoured, no notion of a file the system needs -- fat.c has none
-*  of that and neither does tasks.c, so there is nothing for this file to
-*  consult. A program is at this gate because somebody typed its name at the
-*  shell, so it acts with exactly the authority that person has, which is all
-*  of it. That is the bargain MS-DOS made, and it is the bargain any system
-*  without accounts is making whether it admits it or not.
-*
-*  Concretely, and the case worth stating rather than leaving to be discovered:
-*  a program CAN unlink /BIN/LS.ELF, and afterwards the shell will not find
-*  "ls" any more. The obvious response is to special case that directory here.
-*  It was considered and turned down, for two reasons.
-*
-*  It would be the shape of a boundary and not a boundary. The only rule
-*  available at this gate is a comparison against a path, and a path has many
-*  spellings: /bin/ls.elf, //BIN/LS.ELF, /BIN/../BIN/LS.ELF. fat.c's resolver
-*  folds those together and a comparison here would not, so the check would
-*  turn down the honest caller and let through the one that is trying. A check
-*  that is defeated by typing the argument differently is worse than no check
-*  at all, because everybody who comes afterwards reads it as protection.
-*
-*  And it would protect the wrong verb. Denying SYS_UNLINK on /BIN still leaves
-*  SYS_TRUNCATE and SYS_FWRITE, either of which turns the same file into
-*  something the loader refuses -- the command is just as gone. Covering all
-*  four means teaching this file what fat.c means by a path, which is a second
-*  implementation of the filesystem's own name rules, kept in step by hand.
-*
-*  What IS enforced here is the boundary this gate actually owns, and it is
-*  unchanged from the read side: a path is a bounded, terminated string in the
-*  CALLER's address space, and a buffer is a range of the caller's own pages.
-*  Ring 3 cannot make the kernel read kernel memory, cannot make it walk off
-*  the end of a mapping, and cannot make it spend an unbounded time inside one
-*  trap. Memory isolation is a promise this file can keep on its own. Data
-*  protection is not, and twenty lines of path matching pretending otherwise
-*  would only be discovered to be absent at the worst moment.
-*
-*  The real next step is not a check here. It is an attribute in fat.c and an
-*  owner in tasks.c -- a permission system -- and until there is one the kernel
-*  should say plainly that there is not. */
-
-/* Copies the path argument of one of the four calls below into dst, which
-*  holds SYS_PATH_MAX bytes. Returns 0, or the error the caller should return.
-*
-*  The copy is the read side's -- see copy_string_from_user() for why the bytes
-*  are taken across rather than the pointer -- plus the one rule about names
-*  that belongs at this gate rather than in fat.c: an empty path, and the root
-*  directory spelled as "/", are refused. Both are how fat.c names the root,
-*  and the root is not a file to create, write into, empty or remove. They are
-*  turned down here rather than left to fail below because failing below costs
-*  a directory walk and comes back as a -1 whose meaning this file would then
-*  have to guess.
-*
-*  Every other rule about a name -- eight characters, an optional dot and three
-*  more, the character set FAT allows -- stays in fat.c, which refuses a name
-*  it cannot represent instead of mangling it (see fat.h). A second copy of
-*  those rules here would buy nothing and would be one edit away from
-*  disagreeing with the first. */
-static int sysfs_path(uint32_t addr, char *dst)
-{
-	if(copy_string_from_user(addr, dst, SYS_PATH_MAX) < 0) return SYS_EFAULT;
-
-	if(dst[0] == '\0') return SYS_EINVAL;
-	if(dst[0] == '/' && dst[1] == '\0') return SYS_EINVAL;
-
-	return 0;
-}
-
-/* Whether there is anything to write to at all, asked of the one function that
-*  answers exactly that.
-*
-*  Nothing mounted is the ORDINARY case on this kernel, not an exceptional one:
-*  "make run" boots with no disk and every one of these four calls has to have
-*  a sensible answer there. SYS_EROFS is that answer, and it is a different
-*  thing from the SYS_ENOENT the read side gives -- "there is no file" invites
-*  a program to try another name, "there is nowhere to write" tells it to stop
-*  asking.
-*
-*  fat_writable() rather than fat_mounted(), and the difference is not
-*  theoretical: fat.h defines it as mounted AND the drive answered an identify
-*  AND the geometry left room to write back. A volume that is mounted and
-*  cannot be written to would pass the weaker test and then fail after the
-*  caller had already been told to go ahead, which fat.h calls out as the worse
-*  answer of the two. */
-static int sysfs_rofs(void)
-{
-	if(!fat_writable()) return SYS_EROFS;
-
-	return 0;
-}
-
-/* Non-zero if the path names a directory.
-*
-*  All four calls below need this on their error path, and they need it because
-*  of a property of fat_size(): it answers about FILES. A path that names a
-*  directory is refused by it exactly as a path that names nothing is, so the
-*  existence probe the read side uses -- ask for the size, and take a failure to
-*  mean the file is not there -- reports SYS_ENOENT for a directory that is
-*  plainly there. That is not a limitation worth passing on to ring 3: telling a
-*  program that /BIN does not exist when what happened is that /BIN cannot be
-*  unlinked sends it looking for the wrong problem.
-*
-*  fat_readdir() is the one function in fat.h that answers about a directory as
-*  such. It takes a directory path and refuses anything else, so index 0 is a
-*  type test: 0 or 1 (filled in, or an empty directory) means a directory, and
-*  negative means it is not one -- including the path that names nothing, which
-*  is why the probe is asked FIRST and the size probe only afterwards. The walk
-*  costs the same as the one fat_size() would have done, and it happens on the
-*  error path only.
-*
-*  fat_dirent is filled in and thrown away. It is 24 bytes on a 4 KiB kernel
-*  stack, in a function that calls nothing deeper than fat.c's own directory
-*  walk -- the same cost sys_readdir() already carries on its ordinary path.
-*
-*  Worth stating because it is a difference between the two halves of this
-*  file: the READ side does not do this. SYS_STAT and SYS_READ answer
-*  SYS_ENOENT for a directory, and say in their own comments that they cannot
-*  do better with the error codes fat.h offers -- which was true when they were
-*  written, and is why cat.c re-asks with sys_readdir() out in ring 3. The
-*  write side can do better because it already has to ask a second question on
-*  its error path, so the probe is nearly free here, and because getting it
-*  wrong is worse: telling a program that a path it can plainly see does not
-*  exist, on the one call that would have destroyed it, is the kind of answer
-*  somebody acts on. The two sides therefore disagree about a directory until
-*  the read side is brought up to this, and a caller must not assume they
-*  agree. */
-static int sysfs_is_dir(const char *path)
-{
-	fat_dirent entry;
-
-	return fat_readdir(path, 0, &entry) >= 0;
-}
-
-/* Non-zero when a byte count is at or past the end of a volume of "kib"
-*  kibibytes -- that is, exactly when bytes >= kib * 1024.
-*
-*  The multiplication is never performed, and that is the whole point of the
-*  function. fat.h reports a volume in kibibytes precisely because its size in
-*  bytes does not fit in 32 bits any more, so forming kib * 1024 here would
-*  wrap for every volume of 4 GiB or more and hand the guards below a bound
-*  smaller than the offset they are meant to admit -- a check that refuses the
-*  writes it exists to allow. Converting the other way, offset / 1024, cannot
-*  overflow: dividing only ever makes a number smaller.
-*
-*  Dividing loses the low ten bits of the offset, and it is worth saying why
-*  that costs nothing. Write bytes = q * 1024 + rem with rem < 1024. If
-*  q >= kib then bytes >= kib * 1024 as well, since rem is not negative. If
-*  q < kib then q <= kib - 1, so bytes <= (kib - 1) * 1024 + 1023, which is
-*  less than kib * 1024. The two directions meet, so "q >= kib" is not an
-*  approximation of "bytes >= kib * 1024" but the same test, off-by-one
-*  included: the last byte of the volume passes and the first byte past it
-*  does not.
-*
-*  A volume too large for a 32-bit byte offset to reach at all -- 4 GiB and up,
-*  which is what FAT32 is for -- makes this false for every possible argument,
-*  because bytes / 1024 tops out at 4194303 and kib is larger. That is the
-*  right answer rather than a hole in the guard: no offset a caller can express
-*  is outside such a volume, so there is nothing to refuse. */
-static int fs_past_volume_end(uint32_t bytes, uint32_t kib)
-{
-	return (bytes / 1024u) >= kib;
-}
-
-/* fcreate(path) -- creates an empty file. Returns 0 or a negative code.
-*
-*  Fails when the file is already there, which is fat_create()'s contract kept
-*  rather than smoothed over. A "create" that quietly meant "create or empty"
-*  is how a program destroys a file it only meant to name, and the caller is
-*  the one with the context to decide: SYS_EEXIST is a code it acts on, by
-*  asking, by picking another name, or by saying truncate(path, 0) and meaning
-*  it.
-*
-*  fat.c reports every failure as -1 and puts the words in fat_last_error(), so
-*  the split here is made by asking a second question: does the path name
-*  something now? A file of that name, or a directory of that name, both mean
-*  the create failed because the name is taken, and both are SYS_EEXIST -- a
-*  caller acts on either of them the same way, by choosing another name.
-*
-*  What is left is SYS_EINVAL: a name that does not survive the 8.3 conversion,
-*  a directory on the way to it that does not exist, or a root directory with no
-*  free slot left. The first is much the most likely and is genuinely an
-*  argument that makes no sense; splitting the other two out needs error codes
-*  fat.h does not have, the same limit sys_stat() records. */
-static int sys_fcreate(struct regs *r)
-{
-	char path[SYS_PATH_MAX];
-	uint32_t unused;
-	int err;
-
-	err = sysfs_path((uint32_t)r->ebx, path);
-	if(err != 0) return err;
-
-	err = sysfs_rofs();
-	if(err != 0) return err;
-
-	if(fat_create(path) != 0)
-	{
-		if(fat_size(path, &unused) == 0) return SYS_EEXIST;
-		if(sysfs_is_dir(path)) return SYS_EEXIST;
-
-		return SYS_EINVAL;
-	}
-
-	return 0;
-}
-
-/* fwrite(path, offset, len, buf) -- writes len bytes at offset. Returns how
-*  many bytes were written.
-*
-*  SYS_READ's mirror image, and the three places where a mirror image is not a
-*  copy are what this comment is about.
-*
-*  FIRST, the direction of the pointer. buf is READ through, never written
-*  through, so the check is user_range_ok(buf, len, 0) -- the readable one,
-*  user_byte_ok() per page, PAGE_PRESENT and PAGE_USER and no PAGE_WRITE.
-*  SYS_READ's writable check is not the stricter version of that, it is the
-*  answer to a different question, and using it here would be wrong twice over.
-*  It would ask something this call does not raise: the kernel never stores
-*  into this buffer, so whether the CALLER may store into it is none of the
-*  kernel's business. And it would refuse the ordinary case -- exec.c maps a
-*  PT_LOAD without PF_W as PAGE_USER and not PAGE_WRITE, so a program writing a
-*  string literal out of its own read-only data would be handed SYS_EFAULT for
-*  a pointer that is perfectly good to read from. The direction of the copy
-*  picks the check; nothing else does.
-*
-*  SECOND, the length. Capped at SYS_FWRITE_MAX, for the reason set out there,
-*  and capped BEFORE the range check for the reason sys_read() gives: the
-*  question put to user_range_ok() is about the bytes that will actually be
-*  touched, so a caller asking for four gigabytes is not refused over a buffer
-*  it never needed -- it is answered with a page out of a buffer that only has
-*  to be a page long.
-*
-*  THIRD, and the one that decides whether a program can use this call at all:
-*  a SHORT WRITE IS NOT AN ERROR. fat_write() returns how many bytes landed,
-*  which is short exactly when the volume filled up in the middle, and that
-*  number is the only thing telling a caller where to carry on from. It is
-*  passed through untouched. Folding it into an error code would tell a program
-*  nothing was written when most of it was -- and would tell it that after the
-*  bytes had already reached the disk, so the file and the return value would
-*  disagree.
-*
-*  The one count that does not cross unchanged is zero out of a request for
-*  bytes, which becomes SYS_ENOSPC. Zero is not partial progress a caller can
-*  build on, it is no progress at all, and as a return value it would be
-*  indistinguishable from the zero length request handled below -- so the
-*  obvious loop, "write what is left and advance by the result", would call
-*  again with the same arguments forever. fat.c reports its failures
-*  negatively, so a zero out of a non-zero request leaves one cause, and it is
-*  the one SYS_ENOSPC names. The pair of rules is what matters: never turn a
-*  short write into an error, and never turn a stall into a zero.
-*
-*  offset + len is never formed, for the reason sys_read() spells out. The
-*  buffer check uses buf and len alone and does its own no-wrap test, and the
-*  offset is compared against the size of the volume rather than added to
-*  anything. */
-static int sys_fwrite(struct regs *r)
-{
-	char path[SYS_PATH_MAX];
-	uint32_t offset;
-	uint32_t len;
-	uint32_t buf;
-	uint32_t total_kib;
-	uint32_t unused;
-	int err;
-	int wrote;
-
-	offset = (uint32_t)r->ecx;
-	len    = (uint32_t)r->edx;
-	buf    = (uint32_t)r->esi;
-
-	err = sysfs_path((uint32_t)r->ebx, path);
-	if(err != 0) return err;
-
-	if(len > SYS_FWRITE_MAX) len = SYS_FWRITE_MAX;
-
-	if(!user_range_ok(buf, len, 0)) return SYS_EFAULT;
-
-	err = sysfs_rofs();
-	if(err != 0) return err;
-
-	/* Nothing to write, so nothing is written and the file is neither created
-	*  nor extended on the way past.
-	*
-	*  Unlike SYS_READ this is answered AFTER the mount test rather than before
-	*  it, and the difference is deliberate. A zero length read asks for no
-	*  bytes and gets none, which is true whatever the disk is doing. A zero
-	*  length write answered 0 on a machine with no disk would be reporting
-	*  success from a call whose entire purpose is to put bytes somewhere, and
-	*  the program that writes an empty buffer first to see whether it may write
-	*  at all deserves to be told SYS_EROFS. */
-	if(len == 0) return 0;
-
-	/* An offset past the end of the volume can never be inside a file on it,
-	*  so the write must fail -- but fat_write() would find that out by
-	*  zero-filling the gap, which means spending every free cluster on the
-	*  disk on zeroes before returning 0. A typo in an offset would consume the
-	*  whole volume. Refusing here costs one comparison and is the same answer.
-	*
-	*  Guarded on total being non-zero so that a filesystem which does not
-	*  report a size cannot turn every write into SYS_ENOSPC. What is left
-	*  unbounded is the legitimate case -- an offset just inside the volume
-	*  still zero-fills up to the end of it -- and that bound belongs in fat.c,
-	*  which is the only code that knows how far it has got.
-	*
-	*  The offset is in bytes and the volume is in kibibytes, so the comparison
-	*  goes through fs_past_volume_end(), which does it without ever forming
-	*  the volume's size in bytes. Doing it the obvious way -- total_kib * 1024
-	*  -- would wrap on exactly the media the unit was changed for and leave
-	*  this line refusing legitimate writes. */
-	total_kib = fat_total_kib();
-	if(total_kib != 0 && fs_past_volume_end(offset, total_kib)) return SYS_ENOSPC;
-
-	/* The caller's buffer is handed to fat_write() directly rather than bounced
-	*  through the kernel stack, for the reason sys_read() gives: every page of
-	*  it has just been validated as readable from ring 3, and the only code
-	*  that could invalidate that mapping is the caller -- which is parked
-	*  inside this call. */
-	wrote = fat_write(path, offset, len, (const void *)buf);
-	if(wrote < 0)
-	{
-		/* The same split as SYS_READ, on the same evidence, with the directory
-		*  asked about first for the reason sysfs_is_dir() gives: a directory is
-		*  not a file to write bytes into and saying so is more use than
-		*  SYS_ENOENT about a path that is plainly there. Then, if the path
-		*  cannot be sized either, there was no file to write to; and if it can,
-		*  the entry exists and the layer below refused to store the bytes,
-		*  which is what SYS_EIO is for. All of it is on the error path only. */
-		if(sysfs_is_dir(path)) return SYS_EINVAL;
-		if(fat_size(path, &unused) != 0) return SYS_ENOENT;
-
-		return SYS_EIO;
-	}
-
-	if(wrote == 0) return SYS_ENOSPC;
-
-	return wrote;
-}
-
-/* unlink(path) -- removes a file. Returns 0 or a negative code.
-*
-*  The call the section header above is really about: the one that destroys
-*  rather than changes. Everything this kernel can honestly say about which
-*  files ring 3 may do that to is said there.
-*
-*  fat_delete() refuses a directory, and this call does not try to work around
-*  that. There is no fat_rmdir() to pair with, and emptying a directory from
-*  inside a system call is a recursive walk over a filesystem being modified
-*  underneath it -- with no handle, no depth bound and a 4 KiB kernel stack.
-*  A directory is an argument that makes no sense for a call that removes
-*  files, and is answered as one.
-*
-*  The split asks afterwards what the path actually names. A directory is
-*  SYS_EINVAL, which is the case this call is most likely to be handed by
-*  mistake. Nothing at all is SYS_ENOENT, and that is a distinction a caller
-*  acts on -- removing a name that was already gone is a different situation
-*  from a removal that could not be performed. A file that is still there was
-*  not removed by a drive that refused the write, which is SYS_EIO. */
-static int sys_unlink(struct regs *r)
-{
-	char path[SYS_PATH_MAX];
-	uint32_t unused;
-	int err;
-
-	err = sysfs_path((uint32_t)r->ebx, path);
-	if(err != 0) return err;
-
-	err = sysfs_rofs();
-	if(err != 0) return err;
-
-	if(fat_delete(path) != 0)
-	{
-		if(sysfs_is_dir(path)) return SYS_EINVAL;
-		if(fat_size(path, &unused) != 0) return SYS_ENOENT;
-
-		return SYS_EIO;
-	}
-
-	return 0;
-}
-
-/* truncate(path, size) -- sets the length of a file. Returns 0 or negative.
-*
-*  Two operations wearing one name, and the shrinking one is the ordinary case:
-*  truncate(path, 0) is how a program overwrites a file it did not create, and
-*  it is what SYS_FCREATE's SYS_EEXIST points a caller at.
-*
-*  The growing one is where the argument needs the same suspicion SYS_FWRITE's
-*  length gets. Growing zero-fills, and a zero fill is written to the disk, so
-*  truncate(path, 0xFFFFFFFF) is a request to write four gigabytes of zeroes by
-*  PIO from inside a single trap. Unlike a length, a size cannot simply be
-*  capped: a truncate that quietly produced a different size than it was asked
-*  for would be lying to its caller about the one thing it does.
-*
-*  What can be done is to refuse the sizes that could never be reached. A file
-*  cannot be larger than the volume holding it, so a size above the volume is
-*  answered SYS_ENOSPC before anything is written, instead of after every free
-*  cluster on the disk has been spent on zeroes to learn the same thing. That
-*  is not a complete bound -- a size that does fit still zero-fills up to the
-*  size of the volume -- and the rest of it belongs in fat.c, which is the only
-*  code that knows how far it has got. It is a bound on what a typo can cost,
-*  which is what an argument check is for.
-*
-*  The size is in bytes and fat_total_kib() is in kibibytes, so the comparison
-*  goes through fs_past_volume_end() for the reason SYS_FWRITE gives. That
-*  helper tests "at or past the end", and what is wanted here is "past" -- a
-*  file exactly filling the volume is a size that could be reached, while one
-*  byte more cannot. So the test is applied to size - 1, which turns > into >=
-*  downwards, where a uint32_t cannot wrap. Doing it upwards, on size + 1,
-*  would wrap at 0xFFFFFFFF and wave through the largest argument of all --
-*  the very one this check exists to stop. A size of 0 is excluded first,
-*  because it is the shrink case, never past anything, and has no size - 1.
-*
-*  The failure split uses the size the file already had, which the existence
-*  probe hands over for free. A grow that failed ran out of room, and
-*  SYS_ENOSPC is a code a program can act on by deleting something; a shrink
-*  that failed did not run out of room, so it was the drive refusing, which is
-*  SYS_EIO. That is inference over fat.c's single -1 rather than something
-*  fat.h reports, and it is drawn this way because the inference is right in
-*  the case that actually happens. The directory and the missing path are asked
-*  about first, in the order sysfs_is_dir() explains. */
-static int sys_truncate(struct regs *r)
-{
-	char path[SYS_PATH_MAX];
-	uint32_t size;
-	uint32_t total_kib;
-	uint32_t have;
-	int err;
-
-	size = (uint32_t)r->ecx;
-
-	err = sysfs_path((uint32_t)r->ebx, path);
-	if(err != 0) return err;
-
-	err = sysfs_rofs();
-	if(err != 0) return err;
-
-	total_kib = fat_total_kib();
-	if(total_kib != 0 && size != 0 && fs_past_volume_end(size - 1u, total_kib))
-		return SYS_ENOSPC;
-
-	if(fat_truncate(path, size) != 0)
-	{
-		if(sysfs_is_dir(path)) return SYS_EINVAL;
-
-		have = 0;
-		if(fat_size(path, &have) != 0) return SYS_ENOENT;
-		if(size > have) return SYS_ENOSPC;
-
-		return SYS_EIO;
-	}
-
-	return 0;
 }
 
 
@@ -3023,6 +2370,10 @@ static int carry_con_write(struct regs *r) { return legacy_errno(sys_conwrite(r)
 *  From v0.8 on every entry names its number, because the table is no longer
 *  one run: the legacy calls 0..34, then the POSIX layer in blocks from 40
 *  (abi/tomatos/abi.h), with gaps between the blocks that stay null. The
+*  legacy run has gaps of its own now -- 11..13, 15..23, 31 and 32, the
+*  calls v0.8 retired (syscall.h) -- and they stay null for good, so a
+*  program from before v0.8 that still makes one is told SYS_ENOSYS rather
+*  than reaching whatever might otherwise have been put there. The
 *  handlers of the new blocks live in files of their own (sysimpl.h), and a
 *  part that is not written yet answers -TOS_ENOSYS from its own file, so
 *  the table does not change when it is. */
@@ -3039,19 +2390,7 @@ static syscall_fn syscall_table[SYSCALL_MAX] =
 	[SYS_CLS]       = sys_cls,
 	[SYS_SETCOLOR]  = sys_setcolor,
 	[SYS_FSINFO]    = sys_statfs,
-	[SYS_STAT]      = sys_stat,
-	[SYS_READ]      = sys_read,
-	[SYS_READDIR]   = sys_readdir,
 	[SYS_SPAWN]     = sys_spawn,
-	[SYS_RESOLVE]   = sys_resolve,
-	[SYS_CONNECT]   = sys_connect,
-	[SYS_SEND]      = sys_send,
-	[SYS_RECV]      = sys_recv,
-	[SYS_CLOSE]     = sys_close,
-	[SYS_FCREATE]   = sys_fcreate,
-	[SYS_FWRITE]    = sys_fwrite,
-	[SYS_UNLINK]    = sys_unlink,
-	[SYS_TRUNCATE]  = sys_truncate,
 	[SYS_MAPFB]     = sys_mapfb,
 	[SYS_UNMAPFB]   = sys_unmapfb,
 	[SYS_INPUT]     = sys_input,
@@ -3059,8 +2398,6 @@ static syscall_fn syscall_table[SYSCALL_MAX] =
 	[SYS_SYSINFO]   = sys_sysinfo_call,
 	[SYS_GETRANDOM] = sys_getrandom,
 	[SYS_BRK]       = sys_brk,
-	[SYS_NETOPT]    = sys_netopt,
-	[SYS_NETSTATE]  = sys_netstate,
 	[SYS_CONREAD]   = sys_conread,
 	[SYS_CONWRITE]  = sys_conwrite,
 

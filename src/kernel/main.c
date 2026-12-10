@@ -3130,9 +3130,11 @@ void execute(char *cmd)
 *
 *  What is left of the filesystem in the kernel. Listing a directory and
 *  printing a file used to live here as "ls" and "cat"; they are ring 3
-*  programs now (/BIN/LS.ELF and /BIN/CAT.ELF), because SYS_READDIR, SYS_STAT
-*  and SYS_READ give a program everything those two ever did -- they were pure
-*  formatting on top of the same three questions.
+*  programs now (/BIN/LS.ELF and /BIN/CAT.ELF), because the system calls give
+*  a program everything those two ever did -- they were pure formatting on
+*  top of the same three questions, which the legacy SYS_READDIR, SYS_STAT
+*  and SYS_READ answered first and getdents(), stat() and read() on a
+*  descriptor answer since v0.8.
 *
 *  "df" stays, and not out of sentiment: it reports the ATA drive table as
 *  well as the mount, and there is no system call for the drive half. Moving

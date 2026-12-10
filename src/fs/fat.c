@@ -579,9 +579,10 @@ static uint32_t fat_ms_since(uint32_t start)
 
 /* Is the task that holds the lock never going to give it back?
 *
-*  EXITED counts as well as ABORTED, for the reason sysnet_reap() gives about
-*  connections: a program that returned without finishing what it started
-*  holds the lock exactly as firmly as one that faulted, and it is the more
+*  EXITED counts as well as ABORTED, as it does for every sweep after a dead
+*  owner (dns.c's of the resolver, proc.c's of a program's descriptors): a
+*  program that returned without finishing what it started holds the lock
+*  exactly as firmly as one that faulted, and it is the more
 *  ordinary of the two. SUSPENDED does not count - a suspended task is alive,
 *  the shell suspends tasks, and taking the lock away from one would be this
 *  file manufacturing the corruption it exists to prevent.
@@ -613,7 +614,8 @@ static int fat_lock_dead(int pid)
 *  whatever function was holding this. A lock nobody can break is a filesystem
 *  nobody can use after one program faults at the wrong moment, and "reboot"
 *  is not a repair. Every acquisition sweeps first, which costs one state
-*  lookup - the same arrangement, and the same price, as sysnet_reap().
+*  lookup - the same arrangement, and the same price, as the sweep in
+*  dns_lookup() after the resolver's owner.
 *
 *  THE CACHES GO WITH IT, and that is what this does that the resolver's sweep
 *  does not. The resolver's owner guards a state machine dns.c puts back;
@@ -2903,8 +2905,8 @@ static int fat_node_get(const uint8_t *e, uint32_t lba, uint32_t within,
 /* For the path-based calls: the open node of the entry a lookup found, with
 *  a reference held for the length of the call, or - when nobody has the
 *  file open - tmp, loaded from the entry. Either way the call then works on
-*  a node, so the legacy calls and the shell see and change exactly what a
-*  program holding the file sees. fat_node_done() gives it back. */
+*  a node, so the shell and every other caller by path see and change exactly
+*  what a program holding the file sees. fat_node_done() gives it back. */
 static fat_node *fat_node_use(const fat_found *f, fat_node *tmp)
 {
     fat_node *n;
@@ -2931,7 +2933,7 @@ static void fat_node_done(fat_node *n, fat_node *tmp)
 *
 *  Paths here are absolute from the root, with or without the leading slash;
 *  the working directory is proc.c's business, and it hands over normalised
-*  absolute paths. The shell and the legacy calls are not as tidy, so "."
+*  absolute paths. The shell and the legacy SYS_SPAWN are not as tidy, so "."
 *  and ".." are handled as the disk has them: as the entries every
 *  subdirectory carries. The root carries neither, and there both mean the
 *  root itself, as on every Unix. */
@@ -4047,8 +4049,10 @@ static int fat_read_unlocked(const char *path, uint32_t offset, uint32_t len,
 *  else and re-read both on every step - and worse, it would let another task
 *  delete the file half way through this one reading it.
 *
-*  syscall.c caps a single SYS_READ at a page for its own reasons, which
-*  happens to bound how long ring 3 can keep this held. */
+*  The legacy SYS_READ capped a single read at a page, which bounded how long
+*  ring 3 could keep this held. It was retired in v0.8 -- programs read
+*  through descriptors (sysfile.c) now -- and nothing in the kernel calls
+*  this at the moment. */
 int fat_read(const char *path, uint32_t offset, uint32_t len, void *buf)
 {
     int r;
@@ -5830,7 +5834,9 @@ static int fat_write_unlocked(const char *path, uint32_t offset, uint32_t len,
 }
 
 /* fat.h's contract for this one is the old one: the bytes that landed, 0
-*  when none did - the legacy SYS_FWRITE reads that as a full volume. */
+*  when none did - the legacy SYS_FWRITE read that as a full volume. It was
+*  the one caller, and v0.8 retired it; programs write through descriptors
+*  (sysfile.c). */
 int fat_write(const char *path, uint32_t offset, uint32_t len,
               const void *buf)
 {
