@@ -56,6 +56,7 @@ a test that only exists inside a YAML file is one nobody runs before pushing.
 
 import argparse
 import http.server
+import importlib.util
 import os
 import re
 import shutil
@@ -470,6 +471,102 @@ def key_for(char):
     return None
 
 
+# --- steps that live in files of their own --------------------------------
+#
+# Every subsystem that grows a test program also grows the lines that run it,
+# and a single list in this file would make every such change an edit to the
+# same few lines. So tools/smoke_steps/*.py are read here, in name order, and
+# each may define any of:
+#
+#   console(servers)   a list of (command, [needles]) typed at the console
+#                      prompt after the built-in steps, exactly like
+#                      COMMANDS -- needles matched in order against what
+#                      came after the command, then the prompt awaited.
+#   terminal(servers)  the same, typed into the desktop's Terminal after
+#                      TERMINAL_COMMANDS.
+#   desktop(ctx)       a function run while the desktop is up with the
+#                      Terminal in front, after the terminal() lines, for
+#                      steps that are not a typed line: keys sent to a
+#                      window, screenshots. ctx is a StepContext.
+#   after_exit(ctx)    run once QEMU has quit cleanly, with ctx.image the
+#                      disk image the guest wrote to -- the place for a
+#                      check of the filesystem it left behind.
+#
+# A file whose name starts with "_" is skipped, so helpers can sit beside the
+# steps. Every hook may raise StepFailure("what went wrong") to fail the test
+# with the log attached.
+STEPS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         "smoke_steps")
+
+
+class StepFailure(Exception):
+    """Raised by a step file's hook to fail the test with a reason."""
+
+
+class StepContext(object):
+    """What a step file's desktop() and after_exit() hooks get to work with.
+
+    monitor   the QEMU monitor: type_line(text), command("sendkey x"),
+              screenshot_png(path)
+    expect    expect(what, needle, since) -- wait for needle in the log after
+              offset since, or fail the test saying "what" was not seen
+    mark()    the current length of the log, to pass as since
+    report    report(label, detail="") prints one "  ok      :" line
+    servers   the TestServers, for their ports
+    outdir    where screenshots and the log go
+    image     the disk image (after_exit only; None before)
+    prompt    the shell's prompt text
+    failure   StepFailure, to raise without importing this script
+    """
+
+    failure = StepFailure
+
+    def __init__(self, monitor, expect, log_path, started, servers, outdir):
+        self.monitor = monitor
+        self.expect = expect
+        self.log_path = log_path
+        self.started = started
+        self.servers = servers
+        self.outdir = outdir
+        self.image = None
+        self.prompt = PROMPT
+
+    def mark(self):
+        return len(read_log(self.log_path))
+
+    def report(self, label, detail=""):
+        print("  ok      : %-14s %.1f s%s"
+              % (label, time.time() - self.started,
+                 "  (%s)" % detail if detail else ""))
+
+
+def load_step_files():
+    """The modules in tools/smoke_steps, in name order."""
+    modules = []
+    if not os.path.isdir(STEPS_DIR):
+        return modules
+    for name in sorted(os.listdir(STEPS_DIR)):
+        if not name.endswith(".py") or name.startswith("_"):
+            continue
+        path = os.path.join(STEPS_DIR, name)
+        spec = importlib.util.spec_from_file_location(
+            "smoke_steps_" + name[:-3], path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        modules.append(module)
+    return modules
+
+
+def step_lists(modules, hook, servers):
+    """Concatenate the lists returned by one hook of every step file."""
+    steps = []
+    for module in modules:
+        function = getattr(module, hook, None)
+        if function is not None:
+            steps += list(function(servers))
+    return steps
+
+
 def expected_version(repo_root):
     """The version the banner should carry, read out of the Makefile.
 
@@ -861,7 +958,9 @@ def main():
     # be known before anything is typed, and a certificate that cannot be
     # made is better reported before the boot than after it.
     servers = TestServers(sockdir)
-    commands = COMMANDS + servers.commands()
+    step_files = load_step_files()
+    commands = (COMMANDS + servers.commands()
+                + step_lists(step_files, "console", servers))
     print("  servers : http on %d, %s"
           % (servers.http_port, "https on %d" % servers.tls_port
              if servers.tls_port is not None else servers.note))
@@ -1061,7 +1160,8 @@ def main():
         # still being drawn.
         time.sleep(1.0)
 
-        for command, expectations in TERMINAL_COMMANDS:
+        for command, expectations in (TERMINAL_COMMANDS + step_lists(
+                step_files, "terminal", servers)):
             mark = len(text)
             monitor.type_line(command)
             for needle in expectations:
@@ -1071,6 +1171,13 @@ def main():
                           "\"%s\"" % command, PROMPT, since=mark)
             print("  ok      : %-14s %.1f s"
                   % ("term \"%s\"" % command, time.time() - started))
+
+        context = StepContext(monitor, expect, log_path, started, servers,
+                              outdir)
+        for module in step_files:
+            if hasattr(module, "desktop"):
+                module.desktop(context)
+        text = read_log(log_path)
 
         # Ctrl+C: a fetch from a server that takes the request and never
         # answers, which would hold the shell until fetch gave up on its own.
@@ -1098,6 +1205,20 @@ def main():
                       "the desktop with the Terminal open", PROMPT, since=mark)
         print("  ok      : %-14s %.1f s" % ("console again", time.time() - started))
 
+        # The hooks that look at the disk afterwards want the image as the
+        # guest left it, so QEMU is told to quit rather than killed: "quit"
+        # closes the drive, and with it whatever QEMU still had buffered.
+        if any(hasattr(module, "after_exit") for module in step_files):
+            monitor.command("quit", settle=0.0)
+            try:
+                qemu.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                fail("QEMU did not quit when asked", read_log(log_path))
+            context.image = args.image
+            for module in step_files:
+                if hasattr(module, "after_exit"):
+                    module.after_exit(context)
+
         print("")
         print("smoke test PASSED in %.1f s -- %s booted into the desktop, "
               "went back to the console, mounted its filesystem, ran %s, "
@@ -1112,6 +1233,9 @@ def main():
             print("")
             print(read_log(log_path))
         return 0
+
+    except StepFailure as problem:
+        fail(str(problem), read_log(log_path))
 
     except RuntimeError as problem:
         # Something went wrong with the harness rather than with the guest --

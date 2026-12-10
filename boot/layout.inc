@@ -15,9 +15,9 @@
 ;                    and, since the image became bootable from USB, with an
 ;                    MBR partition table at 446
 ;   LBA 1  .. 16     stage 2                       (8 KiB)
-;   LBA 17 .. 527    kernel image, raw             (255 KiB)
-;   LBA 528 .. 2575  the user programs, as Multiboot modules  (1 MiB)
-;   LBA 2576 ..      the FAT16 filesystem proper
+;   LBA 17 .. 1039   kernel image, raw             (511 KiB)
+;   LBA 1040 .. 5135 the user programs, as Multiboot modules  (2 MiB)
+;   LBA 5136 ..      the FAT16 filesystem proper
 ;
 ; mformat is told to reserve RESERVED_SECTORS, so nothing above ever overlaps
 ; the filesystem. The kernel is written as a flat image, not as ELF: stage 2
@@ -27,7 +27,14 @@
 STAGE2_LBA          equ 1
 STAGE2_SECTORS      equ 16
 KERNEL_LBA          equ 17
-KERNEL_MAX_SECTORS  equ 511
+; 511 KiB. It was 255 KiB until the file descriptors, the long file names, the
+; line discipline and the program windows arrived together: the kernel stood at
+; 236 KiB before them, and the rest would not have held even one of the four.
+; Doubling it costs nothing at boot -- stage 2 reads only as many sectors as
+; the Makefile patches into s2_kernel_sectors -- and the 0x100000 + 511 KiB
+; this allows still ends well below MODULES_PHYS, which the Makefile checks
+; against the kernel's real end, .bss included, on every build.
+KERNEL_MAX_SECTORS  equ 1023
 ; --- Multiboot modules on the disk -----------------------------------------
 ;
 ; WHY THESE EXIST. On the machine this boot chain is aimed at -- a ThinkPad
@@ -58,8 +65,16 @@ KERNEL_MAX_SECTORS  equ 511
 ; it. What it costs is stage 2 reading up to four times as many sectors
 ; through int 13h, which is well under a second even from a USB stick, and the
 ; FAT volume starting 1536 sectors later -- see RESERVED_SECTORS below.
-MODULES_LBA         equ 528
-MODULES_MAX_SECTORS equ 2048        ; 1 MiB for all of them together
+;
+; And then two: the programs moved onto newlib, a real C library, and each one
+; carries its stdio, printf with floating point and the rest of what it uses.
+; Stripped and with unused sections dropped that is tens of kilobytes per
+; program rather than the handful the old minimal library cost, and a
+; mebibyte stopped being room to grow. Stage 2 copies to MODULES_PHYS in
+; unreal mode, so 0x200000 .. 0x400000 is no harder for it than the first
+; mebibyte was, and pmm.c reserves whatever the module table says.
+MODULES_LBA         equ 1040
+MODULES_MAX_SECTORS equ 4096        ; 2 MiB for all of them together
 
 ; Where they are loaded, physically.
 ;
@@ -123,7 +138,9 @@ S2MOD_BYTES_OFF     equ 4
 S2MOD_NAME_OFF      equ 8
 S2MOD_NAME_MAX      equ 16
 
-RESERVED_SECTORS    equ 2576
+; MODULES_LBA + MODULES_MAX_SECTORS. The 32 MB image keeps about 15000
+; clusters of 2 KiB after it, comfortably FAT16 (which needs at least 4085).
+RESERVED_SECTORS    equ 5136
 
 ; Real mode load addresses. Everything below 0x7C00 up to 0x0500 is free,
 ; and 0x7E00 upward is free until the BIOS data at 0x9FC00.

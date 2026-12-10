@@ -952,9 +952,9 @@ procedure for that, written for a ThinkPad T430.
 ```
 LBA    0        stage 1, sharing the boot sector with the FAT16 BPB
 LBA    1 .. 16  stage 2
-LBA   17 .. 527 the kernel, as a flat image
-LBA  528 ..1039 the user programs, as Multiboot modules
-LBA 1040 ..     the FAT16 filesystem the kernel then mounts
+LBA   17 ..1039 the kernel, as a flat image
+LBA 1040 ..5135 the user programs, as Multiboot modules
+LBA 5136 ..     the FAT16 filesystem the kernel then mounts
 ```
 
 Stage 2, the kernel and the programs live in the volume's **reserved

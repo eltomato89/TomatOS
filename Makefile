@@ -139,7 +139,19 @@ CFLAGS := \
 	-fno-asynchronous-unwind-tables \
 	-O1 \
 	-fno-omit-frame-pointer \
+	-fstack-usage \
 	-Wall
+
+# The largest stack frame one kernel function may have, in bytes. Every task
+# has a 4 KiB kernel stack (KERNEL_STACK_SIZE in src/kernel/tasks.c), and a
+# system call runs on it under whatever the interrupt and the trap frame
+# already took, with the FAT lock, a disk transfer or the network beneath it.
+# A path buffer of 1 KiB on that stack is a crash that shows up only when the
+# deepest call chain meets the largest frame -- so the frames are measured
+# instead: -fstack-usage writes a .su file next to every object, and the
+# kernel's link step below refuses any function above this. Large buffers go
+# into the per-process scratch space (src/kernel/proc.c) or the heap.
+KSTACK_FRAME_MAX := 768
 
 # What the banner prints.
 #
@@ -182,7 +194,24 @@ LDFLAGS  := -m elf_i386 -T $(LINKER_SCRIPT) -nostdlib -no-pie
 # command. Keep the names to eight characters: they end up as 8.3 entries on a
 # FAT16 volume, and a longer one would need a VFAT long name entry, which the
 # kernel's directory reader skips.
-USER_PROGS := hello ls cat fetch rm cp gui fputest
+#
+# USER_PROGS are ALSO carried in the boot image's reserved sectors as
+# Multiboot modules, for the machine that cannot read its own medium (see
+# boot/layout.inc). That area is finite and every program in it costs a
+# share, so it holds what a person types; USER_DISK_PROGS are the ones only
+# a test or a developer runs, and they live in /BIN alone.
+USER_PROGS      := hello ls cat fetch rm cp gui
+USER_DISK_PROGS := fputest
+
+# The pieces of the build that belong to one part of the work rather than to
+# all of it -- a subsystem's test programs, the libraries only its programs
+# link -- each in a file of its own under mk/. Read here, after the lists
+# above and before anything is derived from them, so a fragment can add a
+# program with "USER_DISK_PROGS += name" and set USER_LIBS_<name>. Sorted, so
+# the order does not depend on the directory.
+include $(sort $(wildcard mk/*.mk))
+
+USER_ALL_PROGS  := $(USER_PROGS) $(USER_DISK_PROGS)
 
 # The sources and the objects of one program, by name. Wildcarded, so adding
 # a second file to a program is dropping it in that program's directory.
@@ -254,8 +283,16 @@ USER_LIBS_fetch := $(USER_HTTP_OBJ) $(USER_TLS_OBJS) $(BEARSSL_A)
 
 $(USER_TLS_OBJS): USER_CFLAGS += -I $(BEARSSL_DIR)/inc
 
-USER_ELFS  := $(patsubst %,$(BUILD_DIR)/%.elf,$(USER_PROGS))
-USER_OBJS  := $(foreach p,$(USER_PROGS),$(call user_objs,$(p)))
+# Two files per program. $(BUILD_DIR)/debug/<name>.elf is what the linker
+# wrote, symbols and all, for gdb and objdump. $(BUILD_DIR)/<name>.elf is the
+# same program with every section the loader does not read stripped off --
+# the symbol and string tables are a third of a small program's file and the
+# boot image's module area pays for file bytes, not loaded ones -- and it is
+# the one everything else uses: /BIN, the modules, the ISO and the byte for
+# byte check of the image.
+USER_ELFS       := $(patsubst %,$(BUILD_DIR)/%.elf,$(USER_ALL_PROGS))
+USER_DEBUG_ELFS := $(patsubst %,$(BUILD_DIR)/debug/%.elf,$(USER_ALL_PROGS))
+USER_OBJS  := $(foreach p,$(USER_ALL_PROGS),$(call user_objs,$(p)))
 USER_DEPS  := $(USER_OBJS:.o=.d) $(USER_LIB_OBJ:.o=.d) $(USER_GFX_OBJ:.o=.d) \
               $(USER_GFXAA_OBJ:.o=.d) $(USER_FONT_OBJS:.o=.d) \
               $(USER_LIBC_OBJS:.o=.d) $(BEARSSL_OBJS:.o=.d) \
@@ -534,9 +571,9 @@ QEMU_DISK := -drive file=$(notdir $(DISK)),format=raw,index=0,media=disk
 #      LBA 0            stage 1, sharing the boot sector with the FAT16 BPB
 #                       and with an MBR partition table at offset 446
 #      LBA 1 .. 16      stage 2                       (8 KiB)
-#      LBA 17 .. 527    kernel, flat image            (255 KiB)
-#      LBA 528 .. 2575  user programs as Multiboot modules      (1 MiB)
-#      LBA 2576 ..      the FAT16 filesystem proper
+#      LBA 17 .. 1039   kernel, flat image            (511 KiB)
+#      LBA 1040 .. 5135 user programs as Multiboot modules      (2 MiB)
+#      LBA 5136 ..      the FAT16 filesystem proper
 #
 #  The ISO path deliberately keeps GRUB. The kernel is entered identically
 #  either way, so having both is a check on the handover, not duplication.
@@ -952,6 +989,9 @@ $(KERNEL): $(OBJS) $(LINKER_SCRIPT) | $(BUILD_DIR)
 		gsub(/<[^>]*>/, "", ins); split(ins, w, " "); \
 		if (w[1] ~ /$(FP_MNEMONICS)/ || ins ~ /%(xmm|mm[0-7]|st)/) { print; bad = 1 } } \
 		END { exit bad }' || { echo "  kernel.elf uses the FPU -- see the floating point check in the Makefile"; rm -f $@; exit 1; }
+	@cat $(C_OBJS:.o=.su) | awk -F'\t' '$$2 + 0 > $(KSTACK_FRAME_MAX) { \
+		printf "  %s  %d bytes\n", $$1, $$2; bad = 1 } END { exit bad }' || \
+		{ echo "  a kernel function above uses more than $(KSTACK_FRAME_MAX) bytes of its 4 KiB stack -- see KSTACK_FRAME_MAX"; rm -f $@; exit 1; }
 	@echo "  Kernel ready: $@"
 
 # --- compile ---------------------------------------------------------------
@@ -1004,12 +1044,20 @@ user: $(USER_ELFS) $(USER_MODULES) $(BEARSSL_A)
 # secondary expansion is for: every object of the program's own directory,
 # and USER_LIBS_<name>, the libraries only that program links.
 .SECONDEXPANSION:
-$(USER_ELFS): $(BUILD_DIR)/%.elf: $$(call user_objs,$$*) $(USER_LIB_OBJ) \
+$(USER_DEBUG_ELFS): $(BUILD_DIR)/debug/%.elf: $$(call user_objs,$$*) $(USER_LIB_OBJ) \
                                   $$(USER_LIBS_$$*) $(USER_LIBC_A) \
-                                  $(USER_LINKER_SCRIPT) | $(BUILD_DIR)
+                                  $(USER_LINKER_SCRIPT)
+	@mkdir -p $(dir $@)
 	@echo "  LD/U    $@"
 	$(LD) $(USER_LDFLAGS) -o $@ $(call user_objs,$*) $(USER_LIB_OBJ) \
 	      $(USER_LIBS_$*) $(USER_LIBC_A) $(LIBGCC)
+
+# --strip-all keeps the program headers and every allocated section, which is
+# all the loader in src/kernel/exec.c reads, so the stripped file runs exactly
+# as the full one does.
+$(USER_ELFS): $(BUILD_DIR)/%.elf: $(BUILD_DIR)/debug/%.elf | $(BUILD_DIR)
+	@echo "  STRIP   $@"
+	$(OBJCOPY) --strip-all $< $@
 
 $(USER_LIBC_A): $(USER_LIBC_OBJS)
 	@echo "  AR/U    $@"
@@ -1147,14 +1195,15 @@ disk: $(DISK)
 # $(RESERVED_SECTORS), which is what keeps the filesystem out of the boot
 # chain's sectors -- mformat then starts the first FAT above them and the area
 # below is ours to write with dd. That count grew from 528 to 1040 when the
-# user programs moved onto the disk as Multiboot modules, and to 2576 when the
-# desktop's fonts and icons outgrew the 256 KiB module area; the constant is
-# in boot/layout.inc and is read out of it.
+# user programs moved onto the disk as Multiboot modules, to 2576 when the
+# desktop's fonts and icons outgrew the 256 KiB module area, and to 5136 when
+# the kernel and the programs both doubled their room for v0.8; the constant
+# is in boot/layout.inc and is read out of it.
 #
 # Raising the reserved count does not endanger the FAT16 classification the
-# geometry block above argues for. With 2576 reserved sectors, two FATs of 63
+# geometry block above argues for. With 5136 reserved sectors, two FATs of 63
 # sectors and a 32 sector root directory:
-#   (65520 - 2576 - 2*63 - 32) / 4 = 15696 clusters
+#   (65520 - 5136 - 2*63 - 32) / 4 = 15056 clusters
 # instead of 16339. Both sit in the middle of the 4085..65524 band, and there
 # is room for the reserved area to grow a great deal before that stops being
 # true. Confirm with "minfo -i <image> ::" -- it prints the reserved count and
@@ -1224,7 +1273,7 @@ $(STAGING_STAMP): $(USER_ELFS) $(SYSROOT_FILES) $(SYSROOT_DIRS) Makefile | $(BUI
 	@rm -rf $(STAGING_DIR)
 	@mkdir -p $(STAGING_DIR)/BIN $(STAGING_DIR)/DOCS
 	@cp -R $(SYSROOT_DIR)/. $(STAGING_DIR)/
-	@for p in $(USER_PROGS); do \
+	@for p in $(USER_ALL_PROGS); do \
 		u=`echo $$p | tr 'a-z' 'A-Z'`; \
 		cp $(BUILD_DIR)/$$p.elf $(STAGING_DIR)/BIN/$$u.ELF; \
 	done
