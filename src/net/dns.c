@@ -321,8 +321,9 @@ static uint32_t dns_finished_ms = 0;   /* when the state left QUERY        */
 *  against; see dns_receive(). */
 static uint32_t dns_server_addr = 0;
 
-/* A server set by hand -- "dns" in /ETC/SYSTEM.CFG, or a static network
-*  configuration (netcfg.c) -- which wins over the one the lease names.
+/* A server set by hand -- "dns" in /ETC/SYSTEM.CFG with network = static,
+*  or "ifconfig" (both through netcfg.c) -- which wins over the one the
+*  lease names.
 *  0 means none: ask the lease. */
 static uint32_t dns_server_set = 0;
 static uint16_t dns_id = 0;

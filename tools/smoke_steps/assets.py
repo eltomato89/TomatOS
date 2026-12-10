@@ -10,7 +10,7 @@
      anyway, on its fallbacks, which is exactly why the line is checked
      rather than the screenshot.
   2. gfxtest at the console (user/gfxtest): every face and picture from its
-     file, the dock icons and logos identical to the compiled copies, a
+     file at the size the desktop and the apps draw it at, a
      missing, a truncated and a corrupted face falling back to the 8x8 font,
      a missing and a truncated BMP refused, and the GFXTEST texts in English
      and German. It writes its broken copies into the volume's root and

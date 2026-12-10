@@ -14,9 +14,9 @@
 *    - a face that is missing, cut in half, or has one glyph pointing past
 *      its coverage gives the fallback, which still measures 8 pixels per
 *      character;
-*    - each picture loads at its size, and the ones still compiled into
-*      libgfx (gfxassets.c) come out of their files to the bit -- the
-*      premultiplication in gfxload.c rounds as the generator did;
+*    - each picture loads at the size the desktop and the apps draw it at
+*      (none of them is compiled in any more, so there is no copy to
+*      compare the bits with -- the screenshots are that check);
 *    - a BMP cut short is refused;
 *    - the GFXTEST text domain answers in English with no file, and in
 *      German from /SHARE/LANG/DE/GFXTEST.TXT for "de", "DE" and
@@ -34,7 +34,6 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <tomatos/gfxlib.h>
-#include <tomatos/gfxassets.h>
 #include <tomatos/strtab.h>
 #include "strings_GFXTEST.h"
 
@@ -203,19 +202,18 @@ static const struct
 	const char      *file;
 	int              w;
 	int              h;
-	const gfx_image *compiled;    /* still in gfxassets.c, or 0 */
 } pictures[] =
 {
-	{ "WALLPAPR.BMP", 240, 135, 0 },
-	{ "DISK64.BMP",    64,  64, 0 },
-	{ "TOMATO96.BMP",  96,  96, &img_tomato96 },
-	{ "TOMATO32.BMP",  32,  32, &img_tomato32 },
-	{ "FILES.BMP",     56,  56, &img_dock_files },
-	{ "CALC.BMP",      56,  56, &img_dock_calc },
-	{ "CLOCK.BMP",     56,  56, &img_dock_clock },
-	{ "ACTIVITY.BMP",  56,  56, &img_dock_activity },
-	{ "WELCOME.BMP",   56,  56, &img_dock_help },
-	{ "TERMINAL.BMP",  56,  56, &img_dock_console }
+	{ "WALLPAPR.BMP", 240, 135 },
+	{ "DISK64.BMP",    64,  64 },
+	{ "TOMATO96.BMP",  96,  96 },
+	{ "TOMATO32.BMP",  32,  32 },
+	{ "FILES.BMP",     56,  56 },
+	{ "CALC.BMP",      56,  56 },
+	{ "CLOCK.BMP",     56,  56 },
+	{ "ACTIVITY.BMP",  56,  56 },
+	{ "WELCOME.BMP",   56,  56 },
+	{ "TERMINAL.BMP",  56,  56 }
 };
 
 #define NPICTURES  ((int)(sizeof pictures / sizeof pictures[0]))
@@ -234,12 +232,8 @@ static void test_pictures(void)
 		snprintf(path, sizeof path, IMAGES "%s", pictures[i].file);
 		img = gfx_image_load(path);
 		ok = img != 0 && img->w == pictures[i].w && img->h == pictures[i].h;
-		if(ok && pictures[i].compiled)
-			ok = memcmp(img->px, pictures[i].compiled->px,
-			            (size_t)img->w * img->h * 4) == 0;
-		snprintf(line, sizeof line, "picture %s %dx%d%s", pictures[i].file,
-		         img ? img->w : 0, img ? img->h : 0,
-		         pictures[i].compiled ? ", same as compiled" : "");
+		snprintf(line, sizeof line, "picture %s %dx%d", pictures[i].file,
+		         img ? img->w : 0, img ? img->h : 0);
 		check(ok, line);
 		if(img)
 			loaded++;

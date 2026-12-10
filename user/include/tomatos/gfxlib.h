@@ -1,20 +1,23 @@
 /* TomatOS - drawing from ring 3
-*  Desc: The shapes of src/video/fbdraw.c, drawn into a buffer of the program's own
-*        and copied onto the screen in pieces.
+*  Desc: Lines, rectangles, pictures and text, drawn into a buffer of the
+*        program's own and copied onto the screen in pieces.
 *
 *  ------------------------------------------------------------------------
-*  Why this exists next to fbdraw.c
+*  Where it came from
 *  ------------------------------------------------------------------------
-*  src/video/fbdraw.c already draws lines, rectangles and text into the very same
-*  framebuffer. None of it is reachable from here: this is a separate binary
+*  The kernel used to draw lines, rectangles and text into the very same
+*  framebuffer itself, in src/video/fbdraw.c -- the shell's "gfx" demo and
+*  the boot splash. That file went in v0.9, when gfx became a program that
+*  draws with this library (docs/commands.md). It was never reachable
+*  from here anyway: this is a separate binary
 *  on a FAT volume, linked against the C library and nothing of the kernel's,
 *  and the constraint abi/tomatos/abi.h states -- a program sees the contract
 *  and never the kernel's internals -- is not a style rule, it is the reason
 *  a program on disk can be older than the kernel that runs it. So the shapes
 *  are written again.
 *
-*  What is NOT written again is the thinking. Three decisions are copied out
-*  of fbdraw.c deliberately and are the reason this file is short:
+*  What was NOT written again is the thinking. Three decisions were copied
+*  out of fbdraw.c deliberately and are the reason this file is short:
 *
 *    - a row address is formed from the PITCH the card reported and never from
 *      width * bytes, because cards pad rows and a computed stride draws a
@@ -29,7 +32,7 @@
 *  ------------------------------------------------------------------------
 *  1. THERE IS A BACK BUFFER, AND IT IS THE POINT
 *
-*  fbdraw.c draws a still picture: a caption, a box, a splash screen. Drawing
+*  fbdraw.c drew a still picture: a caption, a box, a splash screen. Drawing
 *  those straight into the framebuffer is fine, because nobody watches them
 *  arrive. A window system draws a MOVING picture, and drawing that straight
 *  into the framebuffer fails twice over -- the user sees each shape appear
@@ -43,8 +46,8 @@
 *
 *  2. THE SURFACE IS AN ARGUMENT, NOT A GLOBAL
 *
-*  fbdraw.c has exactly one surface, so it keeps it in file scope statics and
-*  refreshes them from fbcon.c at the top of every primitive. Here there are
+*  fbdraw.c had exactly one surface, so it kept it in file scope statics and
+*  refreshed them from fbcon.c at the top of every primitive. Here there are
 *  two -- the canvas and the screen -- and the primitives have to be pointed
 *  at one of them. It costs a parameter and it buys the thing that made this
 *  library testable: a gfx_surface can also be pointed at an ordinary array
@@ -54,8 +57,8 @@
 *
 *  3. COLOURS ARE PIXEL VALUES, NOT INDICES
 *
-*  fbdraw.h explains why its callers pass an index: mode 13h has a hardware
-*  palette, an index is what colour MEANS there, and mirroring vga.h let the
+*  fbdraw.c's callers passed an index: mode 13h has a hardware palette, an
+*  index is what colour MEANS there, and mirroring the VGA driver let the
 *  same drawing code target both. Neither half of that argument survives the
 *  trip to ring 3. There is no mode 13h here -- fb_map() hands over a
 *  direct colour surface or nothing at all -- so a palette would be a 256
@@ -76,7 +79,7 @@
 *  Clipping, stated once
 *  ------------------------------------------------------------------------
 *  Every primitive clips to the surface, and additionally to the clip window
-*  set by gfx_clip_set(). The contract is fbdraw.c's, edge for edge:
+*  set by gfx_clip_set(). The contract was fbdraw.c's, edge for edge:
 *
 *      a zero or negative width          nothing is drawn, and is not an error
 *      entirely outside                  nothing is drawn
@@ -139,7 +142,7 @@
                          GFX_MAX_BYTES)
 
 /* Coordinates further out than this are ignored by the primitives that do
-*  arithmetic on them, for the reason fbdraw.c gives at its own copy of this
+*  arithmetic on them, for the reason fbdraw.c gave at its own copy of this
 *  constant: the line clipper multiplies one coordinate difference by another,
 *  and with everything inside +/-16384 those products stay below 2^30 and
 *  cannot overflow a 32-bit int. A wrong product turns a clip test into a
@@ -227,7 +230,7 @@ typedef struct
 *  on. Returns 1 on success, 0 on refusal -- and a refusal clears s->mem, so a
 *  caller that draws anyway draws nothing.
 *
-*  The checks are the ones fbdraw.c's fb_sync() makes, and they are not
+*  The checks are the ones fbdraw.c's fb_sync() made, and they are not
 *  ceremony. This library is one bad number away from writing outside the
 *  block it was given:
 *
@@ -399,7 +402,7 @@ extern void gfx_line(gfx_surface *s, int x0, int y0, int x1, int y1,
 
 /* (x,y) is the top left corner and w and h are the OUTER dimensions, so the
 *  right edge sits at x + w - 1. gfx_draw_rect() is the outline and
-*  gfx_fill_rect() is the solid one, matching fbdraw_rect() and fbdraw_fill().
+*  gfx_fill_rect() is the solid one, as fbdraw_rect() and fbdraw_fill() were.
 *  A width or height of zero draws nothing and is not an error. */
 extern void gfx_draw_rect(gfx_surface *s, int x, int y, int w, int h,
                           gfx_color colour);

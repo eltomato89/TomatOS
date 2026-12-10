@@ -411,9 +411,10 @@ void fmt_ip(char *buf, int size, unsigned long ip)
 *
 *  The kernel's clock is UTC, seconds since 1970, and localtime_r() makes
 *  the local time out of it with the rule in TZ. Every program's
-*  environment carries that rule (EXEC_DEFAULT_ENV in src/kernel/exec.c,
-*  and crt0 for an empty one), and it is the rule the kernel's own local
-*  time follows (TIMEZONE_* in src/kernel/timer.c), so the menu bar and the
+*  environment carries that rule (config_default_env() in
+*  src/kernel/config.c, from "timezone" in /ETC/SYSTEM.CFG, and crt0 for
+*  an empty environment), and it is the rule the kernel's own local time
+*  follows (src/kernel/tz.c), so the menu bar and the
 *  console's status line agree. Without TZ the C library would take the
 *  time for UTC and the menu bar would be an hour or two behind. tm_isdst
 *  says which half of the year it is. */

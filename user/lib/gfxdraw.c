@@ -3,7 +3,8 @@
 *        hard-edged shapes, the 8x8 text and the row copies -- on any surface
 *        a program describes.
 *
-*  gfxlib.h says what this is for and how it differs from src/video/fbdraw.c.
+*  gfxlib.h says what this is for and how it differs from the kernel's old
+*  src/video/fbdraw.c.
 *  Since v0.8 the library is two files, and this is the half that knows
 *  nothing about the screen.
 *

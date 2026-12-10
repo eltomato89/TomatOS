@@ -12,14 +12,6 @@
 extern const gfx_image img_cursor;        /* 20x26, the pointer, tip at its hotspot */
 #define CURSOR_HOT_X                3   /* the arrow's tip in img_cursor */
 #define CURSOR_HOT_Y                3   /*  */
-extern const gfx_image img_dock_files;    /* 56x56, dock icon: Files, FILES.BMP; also compiled in until the apps load the file */
-extern const gfx_image img_dock_calc;     /* 56x56, dock icon: Calculator, CALC.BMP; also compiled in until the apps load the file */
-extern const gfx_image img_dock_clock;    /* 56x56, dock icon: Clock, CLOCK.BMP; also compiled in until the apps load the file */
-extern const gfx_image img_dock_activity; /* 56x56, dock icon: Activity, ACTIVITY.BMP; also compiled in until the apps load the file */
-extern const gfx_image img_dock_help;     /* 56x56, dock icon: Help, WELCOME.BMP; also compiled in until the apps load the file */
-extern const gfx_image img_dock_console;  /* 56x56, dock icon: Terminal, TERMINAL.BMP; also compiled in until the apps load the file */
-extern const gfx_image img_tomato96;      /* 96x96, the logo, TOMATO96.BMP; also compiled in until the apps load the file */
-extern const gfx_image img_tomato32;      /* 32x32, the logo, TOMATO32.BMP; also compiled in until the apps load the file */
 extern const gfx_image img_disk16;        /* 16x16, a volume, in the Files sidebar */
 extern const gfx_image img_folder16;      /* 16x16, a folder, in the Files list */
 extern const gfx_image img_document16;    /* 16x16, a file, in the Files list */

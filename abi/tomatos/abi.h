@@ -720,6 +720,16 @@ typedef struct
 *  "lspci", "ifconfig" ...); since v0.9 those are programs and this is how
 *  they ask. A list read across several calls is not a snapshot: a task
 *  may end between two of them, and the walk then simply sees one less.
+*
+*  Some fields have their place in a record before the kernel can fill
+*  them, so that filling them later does not grow the record. In v0.9 these
+*  read 0: tos_ki_usb_dev.name, tos_ki_netif.rx_bytes and tx_bytes,
+*  tos_ki_netstat's ICMP and ARP counters, tos_ki_arp.age_ms (and its flags
+*  are always 1 -- an entry still being asked for is not listed),
+*  tos_ki_tcp.pid and tx_queued, tos_ki_mouse.wheel, and the
+*  TOS_KI_BLK_READONLY flag. icmp_echo() ignores size -- the payload is the
+*  kernel's fixed one -- and answers ttl 0. A program prints 0 or leaves
+*  the column out; it does not treat 0 as a measurement.
 *  =========================================================================== */
 
 #define TOS_KINFO_MAX        256

@@ -990,9 +990,11 @@ void fbcon_cursor(int col, int row)
 
 /* --- The surface, for code that draws rather than prints ------------------
 *
-*  fbdraw.c is the caller these exist for. Everything it needs to put a pixel
-*  somewhere is here and nothing else is: the console keeps its shadow buffer,
-*  its palette and its cell arithmetic to itself.
+*  fb_map() in syscall.c is the caller these exist for now, handing the
+*  framebuffer to a program; until v0.9 the kernel's own fbdraw.c drew
+*  through them too. Everything a caller needs to put a pixel somewhere is
+*  here and nothing else is: the console keeps its shadow buffer, its
+*  palette and its cell arithmetic to itself.
 *
 *  All six report the MAPPED framebuffer, so they answer 0 in three different
 *  situations that come to the same thing for a caller -- a machine that booted

@@ -99,7 +99,8 @@
 *
 *  envp came with v0.8 and the C library: a program compiled as
 *  _start(argc, argv) simply never reads the third word, so the old programs
-*  run unchanged. A program the shell starts gets EXEC_DEFAULT_ENV; one
+*  run unchanged. A program the shell starts gets the default environment
+*  config.c makes of /ETC/SYSTEM.CFG (config_default_env()); one
 *  started by another program with spawnv() gets what that program passed.
 *
 *  The two things that make or break it:

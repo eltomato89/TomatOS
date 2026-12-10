@@ -1,7 +1,7 @@
 """Smoke steps for how the kernel shell finds a program (v0.8).
 
 A word the shell does not know names a program in /BIN, and since v0.8 the
-name may be a VFAT long name of any length: run_path() in src/kernel/main.c
+name may be a VFAT long name of any length: run_path() in src/kernel/shell.c
 used to build an 8.3 path and refuse anything longer than eight characters.
 No program the build puts into /BIN has a long name, so cp makes one -- a
 copy of hello under a name far too long for 8.3, which the shell then runs

@@ -986,10 +986,6 @@ def preview_sheet(faces_rendered, assets_list, path):
 
 # The pictures that become files, by the name on the volume. The names are
 # fixed: the desktop and its apps open them by these names (docs/graphics.md).
-# TRANSITIONAL marks the ones that are also still compiled into gfxassets.c,
-# because code outside libgfx names the compiled picture until it loads the
-# file instead; they leave gfxassets.c when nothing names them any more.
-TRANSITIONAL = "also compiled in until the apps load the file"
 
 
 def main():
@@ -1040,17 +1036,13 @@ def main():
             ("img_dock_console", "TERMINAL", lambda: icon_console(bold),
              "Terminal")):
         im = fn()
-        a.image(name, im, "dock icon: %s, %s.BMP; %s" % (what, bmp,
-                                                        TRANSITIONAL))
         files.append((bmp, im))
         shown.append((name, im))
 
     tom = make_tomato_colour(96)
-    a.image("img_tomato96", tom, "the logo, TOMATO96.BMP; " + TRANSITIONAL)
     files.append(("TOMATO96", tom))
     shown.append(("tomato96", tom))
     tom32 = make_tomato_colour(32)
-    a.image("img_tomato32", tom32, "the logo, TOMATO32.BMP; " + TRANSITIONAL)
     files.append(("TOMATO32", tom32))
     shown.append(("tomato32", tom32))
     disk = make_disk(64)
