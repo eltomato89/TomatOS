@@ -959,7 +959,7 @@ static void report_transfer(int ms)
 	if(p->chunked == 1) printf(" (chunked)");
 	if(file_made) printf(", %lu written", file_written);
 	if(hidden != 0) printf(", %lu not printable", hidden);
-	if(p->dropped != 0) printf(", %lu dropped from an over-long line", p->dropped);
+	if(p->dropped != 0) printf(", %lu cut from over-long header or chunk lines", p->dropped);
 	if(hops != 0) printf(", %d redirect%s", hops, hops == 1 ? "" : "s");
 
 	printf(", %d ms]\n", ms);
