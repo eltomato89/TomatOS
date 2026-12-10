@@ -242,11 +242,24 @@ USER_FONT_OBJS := $(patsubst $(USER_DIR)/%.c,$(USER_OBJ_DIR)/%.o, \
                     $(sort $(wildcard $(USER_LIB_DIR)/fonts/*.c)))
 USER_LIBS_gui  := $(USER_GFX_OBJ) $(USER_GFXAA_OBJ) $(USER_FONT_OBJS)
 
+# HTTP and TLS, for fetch now and a browser later: user/lib/http (URLs, the
+# request, the response parser), user/lib/tls (BearSSL driven without
+# waiting, and the generated root certificates), and BearSSL itself as an
+# archive, so only the parts the TLS profile names are linked. tls.c and
+# trust_anchors.c include BearSSL's header; nothing else needs its directory
+# on the include path.
+USER_HTTP_OBJ  := $(USER_OBJ_DIR)/lib/http/http.o
+USER_TLS_OBJS  := $(USER_OBJ_DIR)/lib/tls/tls.o $(USER_OBJ_DIR)/lib/tls/trust_anchors.o
+USER_LIBS_fetch := $(USER_HTTP_OBJ) $(USER_TLS_OBJS) $(BEARSSL_A)
+
+$(USER_TLS_OBJS): USER_CFLAGS += -I $(BEARSSL_DIR)/inc
+
 USER_ELFS  := $(patsubst %,$(BUILD_DIR)/%.elf,$(USER_PROGS))
 USER_OBJS  := $(foreach p,$(USER_PROGS),$(call user_objs,$(p)))
 USER_DEPS  := $(USER_OBJS:.o=.d) $(USER_LIB_OBJ:.o=.d) $(USER_GFX_OBJ:.o=.d) \
               $(USER_GFXAA_OBJ:.o=.d) $(USER_FONT_OBJS:.o=.d) \
-              $(USER_LIBC_OBJS:.o=.d) $(BEARSSL_OBJS:.o=.d)
+              $(USER_LIBC_OBJS:.o=.d) $(BEARSSL_OBJS:.o=.d) \
+              $(USER_HTTP_OBJ:.o=.d) $(USER_TLS_OBJS:.o=.d)
 
 # The objects deliberately land in a directory of their own. Nothing forces
 # the separation otherwise: both sides are -m32 freestanding ELF objects, and
