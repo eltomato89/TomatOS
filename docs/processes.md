@@ -104,11 +104,12 @@ typedef struct {
 - **The child runs** at normal priority, and is already running when the
   call returns. It inherits the parent's working directory.
 - **Limits.** At most 64 strings in `argv` and 64 in `envp`
-  (`TOS_ARGV_MAX`), and at most 2048 bytes of strings together
-  (`TOS_ARG_MAX`). The arguments are placed on the child's stack (below),
-  and the pointer arrays must fit in the same 2 KiB, so a block near the
-  limit can still fail. Either way the answer is `E2BIG`. (The Terminal
-  itself passes at most 16 arguments, `EXEC_ARGV_MAX`.)
+  (`TOS_ARGV_MAX`), and at most 2048 bytes of strings together, each
+  counted with its terminating null (`TOS_ARG_MAX`, which
+  `sysconf(_SC_ARG_MAX)` reports). The pointer arrays do not count against
+  the 2048 bytes: anything within these limits fits on the child's stack
+  (below). Beyond them the answer is `E2BIG`. (The Terminal itself passes
+  at most 16 arguments, `EXEC_ARGV_MAX`.)
 - **Errors.** `ENOENT` when there is no such file, `ENOEXEC` when there is
   but it is not a program the loader accepts (no dynamic linking:
   `PT_INTERP` is refused), `EACCES` for a directory, `ENOMEM`, `EIO`,
@@ -208,10 +209,10 @@ C function receives them: a fake return address, `argc`, the `argv`
 pointer, the `envp` pointer, then the two pointer arrays with their `NULL`
 terminators, then the strings. `_start` is therefore an ordinary C function
 with `main()`'s signature. The block sits at the top of the stack's topmost
-page, and at least 2 KiB of that page are left for the program
-(`EXEC_STACK_MIN_FREE`). A larger block is refused with `E2BIG` instead of
-leaving the program a stack it would overrun in its first call.
-`esp + 4` is 16-byte aligned.
+page, and at least 1 KiB of that page is left for the program
+(`EXEC_STACK_MIN_FREE`), with the fifteen pages of the stack below it. The
+largest block the limits above allow is 2600 bytes and always fits; the
+build checks that. `esp + 4` is 16-byte aligned.
 
 ## Waiting for a child: waitpid
 

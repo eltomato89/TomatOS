@@ -474,9 +474,10 @@ long sysconf(int name)
 
 	switch(name)
 	{
-	/* What spawnv() takes: the argv and envp strings together, and the
-	*  pointer arrays count against the same 2 KiB (exec.c), so a block
-	*  close to it can still fail. A caller sizes a command line by this,
+	/* What spawnv() takes: the argv and envp strings together, each with
+	*  its terminator. The pointer arrays do not count against it -- the
+	*  kernel keeps room for both at TOS_ARGV_MAX entries (exec.c) -- so a
+	*  block within it does load. A caller sizes a command line by this,
 	*  and a larger number would only be one the kernel then refuses with
 	*  E2BIG. */
 	case _SC_ARG_MAX:          return TOS_ARG_MAX;

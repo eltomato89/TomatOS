@@ -118,8 +118,9 @@
 *      sixteen pages now, so the block no longer competes with the program
 *      for its only page, but it still has to fit into that one: the frames
 *      below it are separate and the block is written through the direct
-*      mapping, one frame at a time. The fixed reserve below it is kept --
-*      it costs nothing and it keeps the limit on arguments where it was.
+*      mapping, one frame at a time. A fixed reserve below it is kept, a
+*      kilobyte, small enough that every block the ABI's limits allow fits
+*      above it (EXEC_STACK_MIN_FREE).
 *
 *  What is left is the esp the task starts with. taskmgr_add_user_task() points
 *  it at the very top of the stack page, which is right for a program that gets
@@ -211,8 +212,30 @@
 *  argument block is refused rather than squeezed in below this: a program
 *  whose arguments leave it 200 bytes of stack would fault in its first
 *  function call, and a page fault at some address inside the guard page says
-*  a great deal less than "the arguments do not fit". */
-#define EXEC_STACK_MIN_FREE  2048
+*  a great deal less than "the arguments do not fit".
+*
+*  A kilobyte, because the rest of the page is what the block may use, and
+*  that has to be at least what the ABI lets a caller ask for: TOS_ARG_MAX
+*  bytes of strings and TOS_ARGV_MAX entries in argv and again in envp,
+*  which spawnv() checks and sysconf(_SC_ARG_MAX) reports. A block within
+*  those limits must load, or the limits are a lie told to every program
+*  that sizes a command line by them. The page is the topmost of sixteen, so
+*  the program is not short of stack either way: it has the fifteen below. */
+#define EXEC_STACK_MIN_FREE  1024
+
+/* The largest argument block the ABI allows: the fake return address,
+*  argc, argv and envp, both pointer arrays full with their terminators,
+*  TOS_ARG_MAX bytes of strings, and the alignment slack stack_build()
+*  allows for -- 2600 bytes. What the kernel adds by itself, an argv[0] for
+*  a caller that passes none or the default environment for one that passes
+*  no envp, takes the place of array entries the caller did not fill, and
+*  EXEC_ARGS_SPARE would cover it even on top of a full block. The build
+*  refuses a page in which that does not fit beside the reserve above. */
+#define EXEC_ARGS_MAX    (16 + 2 * 4 * (TOS_ARGV_MAX + 1) + TOS_ARG_MAX + 16)
+#define EXEC_ARGS_SPARE  256
+
+typedef char exec_args_fit_the_page[
+	(EXEC_ARGS_MAX + EXEC_ARGS_SPARE + EXEC_STACK_MIN_FREE <= PAGE_SIZE) ? 1 : -1];
 
 /* The environment of a program nobody gave one: the shell is a kernel task
 *  and keeps no environment of its own, so this is what its programs start
