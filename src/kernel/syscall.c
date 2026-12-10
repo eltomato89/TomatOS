@@ -173,8 +173,9 @@ extern int exec_spawn_path(const char *path, const char *args, int prio);
 *  the second one overwrites the first before anybody takes it. And 20 ms is
 *  below a 60 Hz frame, so a keystroke never costs a drawn frame of latency.
 *  The price is 50 wakeups a second in a task that is otherwise asleep, which
-*  is the same order as SYS_NET_POLL's 20 and is nothing next to the thousand
-*  ticks the timer produces anyway. */
+*  is the same order as the 20 a second of a socket call waiting in
+*  syssock.c (SYS_NET_POLL, 50 ms) and is nothing next to the thousand ticks
+*  the timer produces anyway. */
 #define SYS_INPUT_POLL    20
 
 /* Upper bound for the schedule() calls in sys_exit(), same reasoning as

@@ -124,8 +124,9 @@
 *
 *  This is the first code in the kernel that can DESTROY data. Everything
 *  before it was additive; a wrong sector write takes a file with it, and on
-*  real hardware it takes somebody's file. Four rules run through the whole
-*  write half, and every one of them costs something:
+*  real hardware it takes somebody's file. Seven rules run through the whole
+*  write half, and every one of them costs something. The first four are
+*  about a file's clusters and its directory entry:
 *
 *    1. Every sector write goes out through the buffer that caches it.
 *       A write that bypassed the cache would leave dat_buf or fat_buf
@@ -152,7 +153,7 @@
 *       at worst some unreferenced clusters. There is no journal here and
 *       there will not be one; the ordering is all the protection there is.
 *
-*  Names, directories and renames add three more, and they are the same
+*  Names, directories and renames add the other three, and they are the same
 *  idea applied to directory entries:
 *
 *    5. A NAME is committed by its 8.3 entry. A long name's entries are
@@ -474,25 +475,27 @@ static int      dat_buf_valid = 0;
 *  somebody else in the middle of every single sector operation. The
 *  interleaving that used to need bad luck is now what happens every time.
 *
-*  And it is reachable from two directions at once: twenty-four call sites in
-*  syscall.c, which is ring 3, and sixteen in main.c, which is the shell. The
-*  shell listing a directory while a program reads a file is two tasks in this
-*  file, and a shared dat_buf means one of them can be handed the other's
-*  sector - dat_buf_valid says a sector is cached and dat_buf_lba says which,
-*  and neither says who put it there. That is not a slow filesystem, it is a
-*  wrong one, and on the write half it is a wrong one that writes.
+*  And it is reachable from two directions at once: the system calls, which
+*  run for ring 3 (sysfile.c, and the loader for spawnv()), and main.c, which
+*  is the shell. The shell listing a directory while a program reads a file
+*  is two tasks in this file, and a shared dat_buf means one of them can be
+*  handed the other's sector - dat_buf_valid says a sector is cached and
+*  dat_buf_lba says which, and neither says who put it there. That is not a
+*  slow filesystem, it is a wrong one, and on the write half it is a wrong
+*  one that writes.
 *
 *  So: one task inside the sector caches at a time.
 *
 *  WHAT IT IS. A flag and the pid that owns it, taken and given back with
-*  interrupts off. syscall.c has the closest relative on the machine - the
-*  resolver lock around sysnet_dns_take() - and this one deliberately differs
-*  from it in one place. That one takes the flag with an xchg and then records
-*  the owner in a second store, which leaves a window: a task preempted
-*  between the two holds a lock whose owner still reads as whatever the last
-*  release left, and a sweep like the one below would look at that stale pid,
-*  find it dead and break a lock that was just legitimately taken. On one CPU
-*  cli is both stronger and simpler than xchg, and it makes the flag and its
+*  interrupts off. syscall.c used to have the closest relative on the
+*  machine - a lock around the resolver, which dns.c's own ownership of the
+*  resolver has since replaced - and this one deliberately differed from it
+*  in one place. That one took the flag with an xchg and then recorded the
+*  owner in a second store, which left a window: a task preempted between
+*  the two held a lock whose owner still read as whatever the last release
+*  left, and a sweep like the one below would look at that stale pid, find
+*  it dead and break a lock that was just legitimately taken. On one CPU cli
+*  is both stronger and simpler than xchg, and it makes the flag and its
 *  owner ONE indivisible update, so the window does not exist. There is no
 *  second processor for xchg to defend against here; there is a timer.
 *
@@ -524,8 +527,7 @@ static int      dat_buf_valid = 0;
 *  seconds, which is written down at fat_count_free() and is exactly the
 *  number this has to sit above. A FAT32 stick has more FAT than that, and the
 *  cached count and FSInfo are what keep it from being paid twice rather than
-*  a reason to raise this. It is the same reasoning, and coincidentally the
-*  same value, as SYS_NET_RECV_MS.
+*  a reason to raise this.
 *
 *  FAT_LOCK_POLL_MS is not a polling interval in the old sense - a release
 *  wakes the channel, so a waiter normally never reaches it. It is the bound
@@ -968,8 +970,9 @@ static int fat_dev_err(const char *what, int with_reason)
 *  Waits until everything written to this volume so far is ON THE MEDIUM, and
 *  not merely acknowledged by whatever is holding it.
 *
-*  The write half below is built on four ordering rules and every one of them
-*  is a statement about what has already landed when the next write is issued.
+*  The write half below is built on the ordering rules in the file header, and
+*  every one of them is a statement about what has already landed when the
+*  next write is issued.
 *  Against ATA that held for free and nothing here said so, because nothing had
 *  to: ata_transfer() ends every write with a CACHE FLUSH command, so a return
 *  of 0 meant the sectors were out of the drive's buffer. blk_write() promises
@@ -980,21 +983,24 @@ static int fat_dev_err(const char *what, int with_reason)
 *
 *  A flush is not free and this is not called per sector. blockdev.h is blunt
 *  about the price: on a slow device each one is a round trip. It is called at
-*  the TRANSITIONS the ordering argument actually names and nowhere else -
-*  four of them, at seven places, and each place is marked with the sentence
-*  in the ordering rules that requires it:
+*  the TRANSITIONS the ordering argument actually names and nowhere else, and
+*  each place is marked with the sentence in the ordering rules that requires
+*  it. For a file's clusters and its entry, rules 2 to 4:
 *
 *    rule 2  the backup FAT copies before the primary
 *              fat_put_fat_sector(), once per FAT sector write, and only on a
 *              volume that has more than one copy
 *    rule 3  the zeros - and the mark that took the cluster - before the link
 *              fat_file_cluster() growing a file,
-*              fat_dir_free_slot() growing a directory
+*              fat_dir_grow() growing a directory
 *    rule 4  the data and the chain before the directory entry
 *              fat_commit(), i.e. once per file operation that grows
 *    rule 4  the directory entry before the clusters are released
 *              fat_node_truncate_unlocked() twice - the shortened entry, and
 *              the new end marker before the tail - and fat_delete() once
+*
+*  Rules 5 to 7 have theirs where the names and directories are written:
+*  fat_dir_put_name(), fat_mkdir(), fat_rmdir() and fat_rename().
 *
 *  What that costs, per operation, on a two-FAT volume: a create is nothing
 *  unless the directory has to grow; an append is one per cluster allocated
@@ -4326,7 +4332,7 @@ const char *fat_last_error(void)
 /* ===========================================================================
 *  Writing
 *
-*  Everything below this line can destroy data. The four rules it follows are
+*  Everything below this line can destroy data. The seven rules it follows are
 *  in the file header; what is repeated here is only the reasoning that does
 *  not fit above a single function.
 * ======================================================================== */

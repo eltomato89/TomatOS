@@ -886,8 +886,8 @@ failed:
 *
 *  All four interfaces live under one PCI class and are told apart ONLY by the
 *  programming interface byte. That byte is also what keeps uhci.c away from
-*  them: uhci_find() matches prog-if 0x00 exactly, so an EHCI is never handed
-*  to a driver that would write UHCI register offsets into it. */
+*  them: uhci_find_nth() matches prog-if 0x00 exactly, so an EHCI is never
+*  handed to a driver that would write UHCI register offsets into it. */
 #define USB_PCI_CLASS       0x0C
 #define USB_PCI_SUBCLASS    0x03
 

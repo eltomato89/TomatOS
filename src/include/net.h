@@ -261,7 +261,7 @@ extern int ip_send_from(uint32_t src, uint32_t dst, uint8_t protocol,
                         const void *payload, uint32_t len);
 
 /* ICMP echo. The reply arrives asynchronously, so the caller polls
-*  icmp_reply_seq() for the sequence number it sent. */
+*  icmp_last_reply() for the id and sequence number it sent. */
 extern int icmp_send_echo(uint32_t dst, uint16_t id, uint16_t sequence);
 extern int icmp_last_reply(uint32_t *from, uint16_t *id, uint16_t *sequence);
 

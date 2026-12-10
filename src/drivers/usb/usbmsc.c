@@ -154,7 +154,7 @@ extern const char *usbmsc_last_error(void);
 *  that was interrupted mid-command produces. Believing it means reporting one
 *  command's success as another's, and on a read that means handing the
 *  filesystem the previous sector under the current sector's number. See
-*  usbmsc_check_csw(). */
+*  usbmsc_transport(), which checks it. */
 
 #define CBW_SIGNATURE   0x43425355UL   /* "USBC", little endian on the wire */
 #define CSW_SIGNATURE   0x53425355UL   /* "USBS"                            */
