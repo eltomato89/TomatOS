@@ -4,8 +4,8 @@
 #include <vmm.h>
 #include "string.h"
 #include <cpu.h>
+#include <proc.h>
 
-#define MAX_TASKS 64
 #define NUM_OF_PRIORITIES 4
 
 #define KERNEL_STACK_SIZE 4096
@@ -241,6 +241,33 @@ static const void  *wait_channel[MAX_TASKS];
 static unsigned int wait_deadline[MAX_TASKS];
 static int          wait_result[MAX_TASKS];
 
+/* More channels for the same wait, for task_wait_any(): a wake on ANY of
+*  wait_channel[] and these ends it. poll() waits on a socket and the
+*  console at once, and the desktop on the mouse and its program windows,
+*  and a task can only be blocked in one place -- so rather than a wait
+*  per channel, one wait answers to several addresses. Three extra is what
+*  those callers need; task_wait_any() refuses more. 0 is an unused entry,
+*  which can never match because task_wake(0) returns at once. */
+#define TASK_WAIT_EXTRA 3
+static const void  *wait_extra[MAX_TASKS][TASK_WAIT_EXTRA];
+
+/* How many times task_wake() has been called, ever. Wraps, and only ever
+*  compared for equality. This is what makes poll() free of lost wakeups
+*  without holding interrupts off across its tests -- which it cannot, since
+*  a socket's state is behind the network's sleeping lock. poll() reads the
+*  count, tests its descriptors with interrupts on, and then, with
+*  interrupts off, blocks only if the count has not moved: a wake that
+*  landed between a test and the wait changed the count, so the wait is
+*  skipped and the tests run again. Unrelated wakes cost a spurious round of
+*  tests, nothing more. */
+static volatile uint32_t task_wakes;
+
+/* Bumped every time a slot is handed to a new task. A pid is a slot number
+*  and is given out again, so anything that remembers a task across time --
+*  a parent's exit records, a window's owner, a process table entry --
+*  remembers the pair (pid, generation) and checks both. */
+static uint32_t task_gen[MAX_TASKS];
+
 /* The earliest armed deadline, or 0 when none is armed. This is what keeps the
 *  timeout check off the per-tick bill: schedule() tests one integer, and only
 *  when that test says a deadline is actually due does anything walk the table.
@@ -287,6 +314,9 @@ static int time_reached(unsigned int now, unsigned int then)
 static void wait_end(int slot)
 {
 	wait_channel[slot]  = 0;
+	wait_extra[slot][0] = 0;
+	wait_extra[slot][1] = 0;
+	wait_extra[slot][2] = 0;
 	wait_deadline[slot] = 0;
 	tasks[slot].state   = TASK_STATE_RUNNING;
 }
@@ -299,6 +329,9 @@ static void wait_end(int slot)
 static void wait_forget(int slot)
 {
 	wait_channel[slot]  = 0;
+	wait_extra[slot][0] = 0;
+	wait_extra[slot][1] = 0;
+	wait_extra[slot][2] = 0;
 	wait_deadline[slot] = 0;
 	wait_result[slot]   = 0;
 }
@@ -1618,6 +1651,10 @@ static void occupy_slot(int slot, const char *name, int prio, addrspace_t space)
 	copy_bounded(tasks[slot].name, name, sizeof(tasks[slot].name));
 	tasks[slot].priority = prio;
 
+	/* A new occupant, so a new generation -- see task_gen[]. Before the
+	*  state changes, so nobody can see the new task with the old number. */
+	task_gen[slot]++;
+
 	__asm__ __volatile__ ("pushfl; popl %0; cli" : "=r" (flags) : : "memory");
 	task_space[slot] = space;
 	tasks[slot].state = TASK_STATE_SUSPENDED;
@@ -1680,6 +1717,12 @@ int taskmgr_add_task( void* tfunct, const char *name, int prio)
 		printf("ERR: Task could not be started, no available pid left!\n");
 		return -1;
 	}
+
+	//The descriptors, working directory and the rest of what the previous
+	//occupant owned as a process (proc.c), if the reaper has not got to it
+	//yet. Before anything of the slot changes, so the release still finds
+	//the old generation.
+	proc_slot_recycled(i);
 
 	//A ring 0 task has no business with a user half. If a ring 3 task used
 	//this slot before, its address space - and with it its user stack - goes
@@ -1747,6 +1790,8 @@ int taskmgr_add_user_task( void* tfunct, const char *name, int prio)
 		printf("ERR: Task could not be started, no available pid left!\n");
 		return -1;
 	}
+
+	proc_slot_recycled(i);
 
 	//Whatever the previous occupant of the slot left behind goes first: the
 	//new task gets a space of its own and must not inherit the dead one, and
@@ -1913,12 +1958,37 @@ int taskmgr_blocked_count(void)
 *  it is a rule rather than a check: wake from handlers, wait from tasks. */
 int task_wait(const void *channel, int timeout_ms)
 {
+	return task_wait_any(&channel, 1, timeout_ms);
+}
+
+/* task_wait() on up to 1 + TASK_WAIT_EXTRA channels at once: a wake on any
+*  of them ends the wait. Same rules as task_wait() in every other respect
+*  -- test the conditions with interrupts off, wait, test again -- and the
+*  same answer: 1 woken (by which channel is not said; the caller re-tests
+*  them all), 0 timed out. Null entries are skipped, so a caller can pass a
+*  fixed array with holes in it. */
+int task_wait_any(const void *const *channels, int count, int timeout_ms)
+{
 	unsigned long flags;
 	unsigned int  deadline;
+	const void   *channel;
 	int           slot;
 	int           result;
+	int           n;
+	int           i;
 
 	slot = current_task;
+
+	if(count < 0) count = 0;
+	if(count > 1 + TASK_WAIT_EXTRA) count = 1 + TASK_WAIT_EXTRA;
+
+	/* The first non-null channel goes into wait_channel[], where everything
+	*  that predates this function looks for it; the rest into the extras. */
+	channel = 0;
+	for(i = 0; i < count; i++)
+	{
+		if(channels[i] != 0) { channel = channels[i]; break; }
+	}
 
 	/* No task is running: the boot path, before the console task exists, or
 	*  the kernel itself. There is nothing for the scheduler to take the CPU
@@ -1939,6 +2009,16 @@ int task_wait(const void *channel, int timeout_ms)
 	wait_result[slot]   = 1;
 	wait_channel[slot]  = channel;
 	wait_deadline[slot] = 0;
+
+	wait_extra[slot][0] = 0;
+	wait_extra[slot][1] = 0;
+	wait_extra[slot][2] = 0;
+	n = 0;
+	for(i++; i < count; i++)
+	{
+		if(channels[i] != 0 && n < TASK_WAIT_EXTRA)
+			wait_extra[slot][n++] = channels[i];
+	}
 
 	if(timeout_ms > 0)
 	{
@@ -1977,6 +2057,9 @@ int task_wait(const void *channel, int timeout_ms)
 	*  well means no slot is ever left naming a channel it is not waiting on,
 	*  whichever way the wait ended. */
 	wait_channel[slot]  = 0;
+	wait_extra[slot][0] = 0;
+	wait_extra[slot][1] = 0;
+	wait_extra[slot][2] = 0;
 	wait_deadline[slot] = 0;
 
 	__asm__ __volatile__ ("pushl %0; popfl" : : "r" (flags) : "memory", "cc");
@@ -2024,6 +2107,20 @@ const void *taskmgr_exit_channel(void)
 	return (const void *)&task_exit_channel_marker;
 }
 
+uint32_t task_wake_count(void)
+{
+	return task_wakes;
+}
+
+/* The generation of the task in slot pid -- see task_gen[]. 0 for a number
+*  that is not a slot; a real generation is never 0 once the slot has been
+*  occupied, because occupy_slot() counts up before anything can see it. */
+uint32_t taskmgr_task_gen(int pid)
+{
+	if(pid < 0 || pid >= MAX_TASKS) return 0;
+	return task_gen[pid];
+}
+
 void task_wake(const void *channel)
 {
 	int i;
@@ -2034,12 +2131,17 @@ void task_wake(const void *channel)
 	*  sleeping task on the machine at once. */
 	if(channel == 0) return;
 
+	task_wakes++;
+
 	preempt = 0;
 
 	for(i=0; i <= MAX_TASKS-1; i++)
 	{
 		if(tasks[i].state != TASK_STATE_BLOCKED) continue;
-		if(wait_channel[i] != channel) continue;
+		if(wait_channel[i] != channel &&
+		   wait_extra[i][0] != channel &&
+		   wait_extra[i][1] != channel &&
+		   wait_extra[i][2] != channel) continue;
 
 		wait_result[i] = 1;
 		wait_end(i);

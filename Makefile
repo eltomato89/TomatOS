@@ -19,6 +19,9 @@ SRC_DIR     := src
 # entry and every #include in the tree to a bare name -- so moving a .c file
 # between subsystems, as this layout invites, touches no source at all.
 INC_DIR     := $(SRC_DIR)/include
+# The system call ABI from v0.8 on: one header both sides include, with
+# nothing in it but the contract (abi/tomatos/abi.h says why it is shared).
+ABI_DIR     := abi
 BUILD_DIR   := build
 ISO_DIR     := $(BUILD_DIR)/iso
 
@@ -133,7 +136,7 @@ CFLAGS := \
 	-mgeneral-regs-only \
 	-fno-pic -fno-pie \
 	-ffreestanding -fno-builtin -nostdinc \
-	-I $(INC_DIR) \
+	-I $(INC_DIR) -I $(ABI_DIR) \
 	-fno-strict-aliasing \
 	-fno-stack-protector \
 	-fno-asynchronous-unwind-tables \
@@ -335,7 +338,7 @@ USER_CFLAGS := \
 	-msse2 -mfpmath=sse \
 	-fno-pic -fno-pie \
 	-ffreestanding -fno-builtin -nostdinc \
-	-I $(USER_INC_DIR) \
+	-I $(USER_INC_DIR) -I $(ABI_DIR) \
 	-fno-strict-aliasing \
 	-fno-stack-protector \
 	-fno-asynchronous-unwind-tables \

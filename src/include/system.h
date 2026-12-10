@@ -47,6 +47,10 @@
 #define TASK_STATE_BLOCKED 4
 #define TASK_STATE_NULL -1
 
+/* Task slots, and with them pids: a pid is a slot index. In system.h since
+*  v0.8, because proc.c keeps one entry per slot too. */
+#define MAX_TASKS 64
+
 /* This defines what the stack looks like after an ISR was running */
 struct regs
 {
@@ -191,6 +195,18 @@ extern void sleep(int ticks);
 extern void timer_setInterval(int hz);
 extern int timer_get_ticks();
 extern datetime cmos_readtime();
+
+/* Milliseconds since boot in 64 bits -- CLOCK_MONOTONIC. */
+extern uint64_t timer_ms64(void);
+
+/* Milliseconds since 1970 UTC -- CLOCK_REALTIME: the RTC carried forward by
+*  the tick counter, see timer.c. */
+extern int64_t clock_realtime_ms(void);
+
+/* Local wall-clock time, as FAT stores it, to seconds since 1970 UTC. */
+extern int64_t clock_local_to_epoch(unsigned int year, unsigned int month,
+                                    unsigned int day, unsigned int hour,
+                                    unsigned int minute, unsigned int second);
 
 extern int timer_install_handler(void (*handler)(struct regs *r));
 extern int timer_uninstall_handler(void (*handler)(struct regs *r));
@@ -366,6 +382,23 @@ extern int task_wait(const void *channel, int timeout_ms);
 *  from their handlers. It only changes states; the scheduler does the rest at
 *  the next tick, so nothing here can switch tasks underneath a handler. */
 extern void task_wake(const void *channel);
+
+/* task_wait() on several channels at once -- up to four, null entries
+*  skipped. A wake on any of them ends the wait; the caller re-tests them
+*  all, exactly as with task_wait(). For poll(), which waits on whatever
+*  its descriptors wait on, and for the desktop, which waits on the mouse
+*  and on its program windows. */
+extern int task_wait_any(const void *const *channels, int count, int timeout_ms);
+
+/* How many times task_wake() has been called. Only ever compared with an
+*  earlier reading: read it, test some conditions with interrupts on, and
+*  block (with interrupts off) only if it has not moved -- see tasks.c. */
+extern uint32_t task_wake_count(void);
+
+/* The generation of a task slot: bumped every time the slot gets a new
+*  task, so (pid, generation) names one task forever while a pid alone is
+*  reused. */
+extern uint32_t taskmgr_task_gen(int pid);
 
 /* Gives up the rest of the current time slice. For a task that has work left
 *  but nothing to wait for. */

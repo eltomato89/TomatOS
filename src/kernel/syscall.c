@@ -33,6 +33,9 @@
 #include <fbcon.h>
 #include <mouse.h>
 #include <random.h>
+#include <uaccess.h>
+#include <proc.h>
+#include <sysimpl.h>
 
 /* The stub in start.asm. It pushes a dummy error code and the interrupt
 *  number, saves the registers and calls syscall_handler(). */
@@ -506,7 +509,7 @@ static int user_byte_writable(uint32_t addr)
 *
 *  A zero length range is accepted and touches nothing. The two callers that
 *  can produce one say at their call site what they do about it. */
-static int user_range_ok(uint32_t addr, uint32_t len, int writable)
+int user_range_ok(uint32_t addr, uint32_t len, int writable)
 {
 	uint32_t page;
 	uint32_t last;
@@ -551,7 +554,7 @@ static int user_range_ok(uint32_t addr, uint32_t len, int writable)
 *  and stack memory in this kernel has held whatever the last call left there.
 *  The handlers clear their local before filling it, so what crosses the gate
 *  is only what was meant to. */
-static void copy_to_user(uint32_t dst, const void *src, uint32_t len)
+void copy_to_user(uint32_t dst, const void *src, uint32_t len)
 {
 	const unsigned char *from;
 	uint32_t i;
@@ -562,6 +565,24 @@ static void copy_to_user(uint32_t dst, const void *src, uint32_t len)
 	{
 		*(volatile unsigned char *)(dst + i) = from[i];
 	}
+}
+
+/* The other direction, for the v0.8 calls that take a structure in
+*  (uaccess.h). Checks the range itself, unlike copy_to_user(): every caller
+*  needs the check, and one that forgot it would read through a pointer
+*  ring 3 chose. */
+int copy_from_user(void *dst, uint32_t src, uint32_t len)
+{
+	unsigned char *to;
+	uint32_t i;
+
+	if(!user_range_ok(src, len, 0)) return -1;
+
+	to = (unsigned char *)dst;
+	for(i = 0; i < len; i++)
+		to[i] = *(const volatile unsigned char *)(src + i);
+
+	return 0;
 }
 
 /* Length of the NUL terminated string at addr, or -1 if the string is not
@@ -589,7 +610,7 @@ static void copy_to_user(uint32_t dst, const void *src, uint32_t len)
 *  buffer on a 4 KiB kernel stack and has no business being longer than
 *  SYS_PATH_MAX. Passing the bound in keeps that decision at the call site,
 *  where the size of the destination is actually known. */
-static int user_string_len(uint32_t addr, int max)
+int user_string_len(uint32_t addr, int max)
 {
 	int len;
 	uint32_t at;
@@ -631,7 +652,7 @@ static int user_string_len(uint32_t addr, int max)
 *  exec_spawn_path() builds a second address space; a user pointer is a
 *  statement about the caller's, and the difference between the two is exactly
 *  the sort of thing that is obvious here and invisible three files away. */
-static int copy_string_from_user(uint32_t addr, char *dst, int size)
+int copy_string_from_user(uint32_t addr, char *dst, int size)
 {
 	int len;
 	int i;
@@ -1407,6 +1428,16 @@ static int sys_exit(struct regs *r)
 	*  closing is the ordinary case, not the exceptional one, and eight
 	*  connections is few enough that leaking one matters. */
 	sysnet_release_task(pid);
+
+	/* The program's descriptors, working directory and the rest of its
+	*  struct proc (proc.c) -- here, standing in its own address space, for
+	*  the same reason as the screen below: a window's buffer is unmapped
+	*  from the space it was mapped into, and this is the last moment that
+	*  space is certainly the active one. The parent's exit record is
+	*  written on the way, which is why the status goes in first: the task
+	*  manager only learns it below, after the release. */
+	proc_note_exit(status);
+	proc_release(pid);
 
 	/* And the screen, for the same reason and with one addition: this is the
 	*  last moment at which the mapping can be removed cheaply and correctly.
@@ -2622,6 +2653,7 @@ static int sys_netstate(struct regs *r)
 void syscall_reap_tasks(void)
 {
 	sysnet_reap();
+	proc_reap_dead();
 }
 
 
@@ -3933,43 +3965,99 @@ static int sys_conwrite(struct regs *r)
 *  SYSCALL_MAX finds a null entry, one at or above it fails the bounds check,
 *  and the null test is what keeps the next number added to syscall.h safe
 *  before it has a handler. */
+/*
+*  From v0.8 on every entry names its number, because the table is no longer
+*  one run: the legacy calls 0..34, then the POSIX layer in blocks from 40
+*  (abi/tomatos/abi.h), with gaps between the blocks that stay null. The
+*  handlers of the new blocks live in files of their own (sysimpl.h), and a
+*  part that is not written yet answers -TOS_ENOSYS from its own file, so
+*  the table does not change when it is. */
 static syscall_fn syscall_table[SYSCALL_MAX] =
 {
-	sys_exit,      /* SYS_EXIT      0 */
-	sys_write,     /* SYS_WRITE     1 */
-	sys_getpid,    /* SYS_GETPID    2 */
-	sys_sleep,     /* SYS_SLEEP     3 */
-	sys_putch,     /* SYS_PUTCH     4 */
-	sys_uptime,    /* SYS_UPTIME    5 */
-	sys_getch,     /* SYS_GETCH     6 */
-	sys_peekch,    /* SYS_PEEKCH    7 */
-	sys_cls,       /* SYS_CLS       8 */
-	sys_setcolor,  /* SYS_SETCOLOR  9 */
-	sys_statfs,    /* SYS_FSINFO   10 */
-	sys_stat,      /* SYS_STAT     11 */
-	sys_read,      /* SYS_READ     12 */
-	sys_readdir,   /* SYS_READDIR  13 */
-	sys_spawn,     /* SYS_SPAWN    14 */
-	sys_resolve,   /* SYS_RESOLVE  15 */
-	sys_connect,   /* SYS_CONNECT  16 */
-	sys_send,      /* SYS_SEND     17 */
-	sys_recv,      /* SYS_RECV     18 */
-	sys_close,     /* SYS_CLOSE    19 */
-	sys_fcreate,   /* SYS_FCREATE  20 */
-	sys_fwrite,    /* SYS_FWRITE   21 */
-	sys_unlink,    /* SYS_UNLINK   22 */
-	sys_truncate,  /* SYS_TRUNCATE 23 */
-	sys_mapfb,     /* SYS_MAPFB    24 */
-	sys_unmapfb,   /* SYS_UNMAPFB  25 */
-	sys_input,     /* SYS_INPUT    26 */
-	sys_time,      /* SYS_TIME     27 */
-	sys_sysinfo_call, /* SYS_SYSINFO 28 */
-	sys_getrandom, /* SYS_GETRANDOM 29 */
-	sys_brk,       /* SYS_BRK      30 */
-	sys_netopt,    /* SYS_NETOPT   31 */
-	sys_netstate,  /* SYS_NETSTATE 32 */
-	sys_conread,   /* SYS_CONREAD  33 */
-	sys_conwrite   /* SYS_CONWRITE 34 */
+	[SYS_EXIT]      = sys_exit,
+	[SYS_WRITE]     = sys_write,
+	[SYS_GETPID]    = sys_getpid,
+	[SYS_SLEEP]     = sys_sleep,
+	[SYS_PUTCH]     = sys_putch,
+	[SYS_UPTIME]    = sys_uptime,
+	[SYS_GETCH]     = sys_getch,
+	[SYS_PEEKCH]    = sys_peekch,
+	[SYS_CLS]       = sys_cls,
+	[SYS_SETCOLOR]  = sys_setcolor,
+	[SYS_FSINFO]    = sys_statfs,
+	[SYS_STAT]      = sys_stat,
+	[SYS_READ]      = sys_read,
+	[SYS_READDIR]   = sys_readdir,
+	[SYS_SPAWN]     = sys_spawn,
+	[SYS_RESOLVE]   = sys_resolve,
+	[SYS_CONNECT]   = sys_connect,
+	[SYS_SEND]      = sys_send,
+	[SYS_RECV]      = sys_recv,
+	[SYS_CLOSE]     = sys_close,
+	[SYS_FCREATE]   = sys_fcreate,
+	[SYS_FWRITE]    = sys_fwrite,
+	[SYS_UNLINK]    = sys_unlink,
+	[SYS_TRUNCATE]  = sys_truncate,
+	[SYS_MAPFB]     = sys_mapfb,
+	[SYS_UNMAPFB]   = sys_unmapfb,
+	[SYS_INPUT]     = sys_input,
+	[SYS_TIME]      = sys_time,
+	[SYS_SYSINFO]   = sys_sysinfo_call,
+	[SYS_GETRANDOM] = sys_getrandom,
+	[SYS_BRK]       = sys_brk,
+	[SYS_NETOPT]    = sys_netopt,
+	[SYS_NETSTATE]  = sys_netstate,
+	[SYS_CONREAD]   = sys_conread,
+	[SYS_CONWRITE]  = sys_conwrite,
+
+	/* files and descriptors: proc.c, sysfile.c, syspoll.c */
+	[TOS_SYS_OPEN]          = sys_file_open,
+	[TOS_SYS_CLOSE]         = sys_fd_close,
+	[TOS_SYS_READ]          = sys_fd_read,
+	[TOS_SYS_WRITE]         = sys_fd_write,
+	[TOS_SYS_LSEEK]         = sys_fd_lseek,
+	[TOS_SYS_FSTAT]         = sys_fd_fstat,
+	[TOS_SYS_STAT]          = sys_file_stat,
+	[TOS_SYS_GETDENTS]      = sys_fd_getdents,
+	[TOS_SYS_MKDIR]         = sys_file_mkdir,
+	[TOS_SYS_RMDIR]         = sys_file_rmdir,
+	[TOS_SYS_UNLINK]        = sys_file_unlink,
+	[TOS_SYS_RENAME]        = sys_file_rename,
+	[TOS_SYS_FTRUNCATE]     = sys_fd_ftruncate,
+	[TOS_SYS_FSYNC]         = sys_fd_fsync,
+	[TOS_SYS_CHDIR]         = sys_file_chdir,
+	[TOS_SYS_GETCWD]        = sys_fd_getcwd,
+	[TOS_SYS_DUP]           = sys_fd_dup,
+	[TOS_SYS_FCNTL]         = sys_fd_fcntl,
+	[TOS_SYS_IOCTL]         = sys_fd_ioctl,
+	[TOS_SYS_POLL]          = sys_poll,
+
+	/* processes and time: sysproc.c */
+	[TOS_SYS_SPAWNV]        = sys_spawnv,
+	[TOS_SYS_WAITPID]       = sys_waitpid,
+	[TOS_SYS_KILL]          = sys_kill,
+	[TOS_SYS_GETPPID]       = sys_getppid,
+	[TOS_SYS_CLOCK_GETTIME] = sys_clock_gettime,
+	[TOS_SYS_NANOSLEEP]     = sys_nanosleep,
+
+	/* sockets: syssock.c */
+	[TOS_SYS_SOCKET]        = sys_socket,
+	[TOS_SYS_CONNECT]       = sys_sock_connect,
+	[TOS_SYS_SEND]          = sys_sock_send,
+	[TOS_SYS_RECV]          = sys_sock_recv,
+	[TOS_SYS_SHUTDOWN]      = sys_sock_shutdown,
+	[TOS_SYS_GETSOCKOPT]    = sys_sock_getopt,
+	[TOS_SYS_SETSOCKOPT]    = sys_sock_setopt,
+	[TOS_SYS_SOCKNAME]      = sys_sock_name,
+	[TOS_SYS_RESOLVE4]      = sys_resolve4,
+
+	/* windows: syswin.c */
+	[TOS_SYS_WIN_CREATE]    = sys_win_create,
+	[TOS_SYS_WIN_CTL]       = sys_win_ctl,
+	[TOS_SYS_WM_POLL]       = sys_wm_poll,
+	[TOS_SYS_WM_MAP]        = sys_wm_map,
+	[TOS_SYS_WM_UNMAP]      = sys_wm_unmap,
+	[TOS_SYS_WM_POST]       = sys_wm_post
 };
 
 /* Returns THE FRAME TO RETURN INTO: the one it was given, or the incoming
@@ -3990,7 +4078,10 @@ struct regs *syscall_handler(struct regs *r)
 
 	if(num >= (unsigned int)SYSCALL_MAX || syscall_table[num] == 0)
 	{
-		r->eax = (unsigned int)SYS_ENOSYS;
+		/* Two conventions, one per generation of calls: the legacy ones
+		*  answer their own -1, everything from 40 on newlib's errno. */
+		r->eax = num >= TOS_SYS_OPEN ? (unsigned int)-TOS_ENOSYS
+		                             : (unsigned int)SYS_ENOSYS;
 		return r;
 	}
 

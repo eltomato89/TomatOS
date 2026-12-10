@@ -78,20 +78,28 @@
 *
 *  The layout at the entry point is the one a plain
 *
-*      void _start(int argc, char **argv)
+*      void _start(int argc, char **argv, char **envp)
 *
 *  compiled cdecl expects to find, i.e. exactly what a "call" would have left
 *  behind:
 *
 *      higher addresses
-*        "hello\0" "readme.txt\0" ...   the strings, argv[0] first
+*        "hello\0" ... "PATH=/BIN\0" ...  the strings, argv's first
+*        0                              envp[envc], the terminator
+*        &"PATH=/BIN"                   envp[0]
 *        0                              argv[argc], the terminator
 *        &"readme.txt"                  argv[1]
 *        &"hello"                       argv[0]
+*        envp                           a pointer to the envp[0] slot above
 *        argv                           a pointer to the argv[0] slot above
 *        argc
 *        0                              a fake return address, never used
 *      esp -> lower addresses
+*
+*  envp came with v0.8 and the C library: a program compiled as
+*  _start(argc, argv) simply never reads the third word, so the old programs
+*  run unchanged. A program the shell starts gets EXEC_DEFAULT_ENV; one
+*  started by another program with spawnv() gets what that program passed.
 *
 *  The two things that make or break it:
 *
@@ -130,6 +138,7 @@
 #include <elf.h>
 #include <exec.h>
 #include <fat.h>
+#include <proc.h>
 
 /* Indices into e_ident that the loader checks. The remaining bytes (version,
 *  OS ABI, padding) say nothing a static i386 executable would depend on. */
@@ -199,6 +208,19 @@
 *  function call, and a page fault at some address inside the guard page says
 *  a great deal less than "the arguments do not fit". */
 #define EXEC_STACK_MIN_FREE  2048
+
+/* The environment of a program nobody gave one: the shell is a kernel task
+*  and keeps no environment of its own, so this is what its programs start
+*  with. TZ is the rule timer.c applies to the RTC, written the POSIX way so
+*  the C library's localtime() agrees with the clock in the menu bar. */
+static const char *const exec_default_env[] =
+{
+	"PATH=/BIN",
+	"HOME=/",
+	"TZ=CET-1CEST,M3.5.0,M10.5.0/3",
+	"TERM=tomatos"
+};
+#define EXEC_DEFAULT_ENVC  ((int)(sizeof(exec_default_env) / sizeof(exec_default_env[0])))
 
 /* A module as the kernel keeps it: the bootloader's physical range, boiled
 *  down to start and size, plus the name taken from its command line. */
@@ -1341,10 +1363,10 @@ static uint32_t stack_page_of(int pid, addrspace_t space)
 *  The block is placed against the top of the page and the stack grows down
 *  from it, so the program has everything between the page's first byte and
 *  base to itself. */
-static int stack_build(addrspace_t space, uint32_t page, const char *name,
-                       const char *args, uint32_t *esp_out)
+static int stack_build(addrspace_t space, uint32_t page,
+                       const exec_word *words, int argc,
+                       const exec_word *env, int envc, uint32_t *esp_out)
 {
-	exec_word words[EXEC_ARGV_MAX];
 	uint32_t  phys;
 	char     *kpage;		/* the same frame, seen from the kernel */
 	uint32_t  top;			/* first address above the block        */
@@ -1353,8 +1375,8 @@ static int stack_build(addrspace_t space, uint32_t page, const char *name,
 	uint32_t  room;
 	uint32_t  base;			/* the esp the program starts with      */
 	uint32_t  array;		/* user address of the argv[0] slot     */
+	uint32_t  envarr;		/* user address of the envp[0] slot     */
 	uint32_t  str;			/* user address of the next string      */
-	int       argc;
 	int       i;
 
 	phys = vmm_get_phys_in(space, page);
@@ -1377,35 +1399,35 @@ static int stack_build(addrspace_t space, uint32_t page, const char *name,
 
 	kpage = (char *)P2V(phys);
 
-	argc = args_split(name, args, words, EXEC_ARGV_MAX, &strbytes);
-	if (argc == -1)
+	/* Every string with its terminator. Each is bounded by the page before
+	*  it is added, so that no sum of lengths can wrap and come out small. */
+	strbytes = 0;
+	for (i = 0; i < argc; i++)
 	{
-		exec_set_error("too many arguments");
-		return -1;
+		if (words[i].len >= (uint32_t)PAGE_SIZE) goto too_big;
+		strbytes += words[i].len + 1;
+		if (strbytes > (uint32_t)PAGE_SIZE) goto too_big;
 	}
-	if (argc < 0)
+	for (i = 0; i < envc; i++)
 	{
-		exec_set_error("the arguments do not fit on the user stack");
-		return -1;
+		if (env[i].len >= (uint32_t)PAGE_SIZE) goto too_big;
+		strbytes += env[i].len + 1;
+		if (strbytes > (uint32_t)PAGE_SIZE) goto too_big;
 	}
 
 	/* The block ends at the top of the page: esp is moved to its base with
 	*  taskmgr_task_set_stack(), so nothing has to be kept free above it. */
 	top = page + PAGE_SIZE;
 
-	/* Three words - fake return address, argc, argv - then the array with
-	*  its null terminator, then the strings. */
-	need = 12 + 4 * ((uint32_t)argc + 1) + strbytes;
+	/* Four words - fake return address, argc, argv, envp - then the two
+	*  arrays with their null terminators, then the strings. */
+	need = 16 + 4 * ((uint32_t)argc + 1) + 4 * ((uint32_t)envc + 1) + strbytes;
 
 	/* What is there to spend, checked before base is computed so that the
 	*  subtraction below cannot run off the bottom of the page. The 16 is
 	*  the alignment slack the rounding may still take. */
 	room = top - (page + EXEC_STACK_MIN_FREE);
-	if (need + 16 > room)
-	{
-		exec_set_error("the arguments do not fit on the user stack");
-		return -1;
-	}
+	if (need + 16 > room) goto too_big;
 
 	/* base is the esp the program sees, and the ABI wants esp + 4 - the
 	*  first argument of a cdecl function - 16 byte aligned, which is the
@@ -1414,12 +1436,14 @@ static int stack_build(addrspace_t space, uint32_t page, const char *name,
 	base  = top - need;
 	base  = ((base - 12) & ~15u) + 12;
 
-	array = base + 12;
-	str   = array + 4 * ((uint32_t)argc + 1);
+	array  = base + 16;
+	envarr = array + 4 * ((uint32_t)argc + 1);
+	str    = envarr + 4 * ((uint32_t)envc + 1);
 
-	put32(kpage + (base - page),     0);			/* return address */
-	put32(kpage + (base - page) + 4, (uint32_t)argc);
-	put32(kpage + (base - page) + 8, array);
+	put32(kpage + (base - page),      0);			/* return address */
+	put32(kpage + (base - page) + 4,  (uint32_t)argc);
+	put32(kpage + (base - page) + 8,  array);
+	put32(kpage + (base - page) + 12, envarr);
 
 	for (i = 0; i < argc; i++)
 	{
@@ -1436,8 +1460,37 @@ static int stack_build(addrspace_t space, uint32_t page, const char *name,
 	*  instead of counting down from argc, and both have to work. */
 	put32(kpage + (array - page) + 4 * (uint32_t)argc, 0);
 
+	for (i = 0; i < envc; i++)
+	{
+		put32(kpage + (envarr - page) + 4 * (uint32_t)i, str);
+
+		memcpy(kpage + (str - page), env[i].text, (size_t)env[i].len);
+		kpage[(str - page) + env[i].len] = '\0';
+
+		str += env[i].len + 1;
+	}
+	put32(kpage + (envarr - page) + 4 * (uint32_t)envc, 0);
+
 	*esp_out = base;
 	return 0;
+
+too_big:
+	exec_set_error("the arguments do not fit on the user stack");
+	return -1;
+}
+
+/* The default environment as words, for the two spawn paths that have
+*  none of their own. env must hold EXEC_DEFAULT_ENVC entries. */
+static int default_env_words(exec_word *env)
+{
+	int i;
+
+	for (i = 0; i < EXEC_DEFAULT_ENVC; i++)
+	{
+		env[i].text = exec_default_env[i];
+		env[i].len  = (uint32_t)strlen(exec_default_env[i]);
+	}
+	return EXEC_DEFAULT_ENVC;
 }
 
 /* --- Spawning ------------------------------------------------------------- */
@@ -1456,7 +1509,9 @@ static int stack_build(addrspace_t space, uint32_t page, const char *name,
 *  that skipped this would hand it two words of whatever the stack page ends
 *  in. There is no "no arguments" case, only argc == 1. */
 static int spawn_image(const exec_image *img, const char *name,
-                       const char *args, int prio)
+                       const exec_word *words, int argc,
+                       const exec_word *env, int envc,
+                       const tos_spawn_opts *opts, int prio)
 {
 	addrspace_t space;
 	uint32_t    stack;
@@ -1464,6 +1519,7 @@ static int spawn_image(const exec_image *img, const char *name,
 	uint32_t    end;
 	uint32_t    esp;
 	int         pid;
+	int         rc;
 
 	/* The task comes first and comes suspended: it owns the address space
 	*  the segments are mapped into, and it must not be scheduled while its
@@ -1520,8 +1576,23 @@ static int spawn_image(const exec_image *img, const char *name,
 	*  page would have been refused by load_segment() as "overlaps something
 	*  already mapped" - and if it had not been, the arguments would now be
 	*  sitting in the program's own data. */
-	if (stack_build(space, stack, name, args, &esp) != 0)
+	if (stack_build(space, stack, words, argc, env, envc, &esp) != 0)
 	{
+		taskmgr_task_abort(pid, EXEC_ABORT_ERRNO, last_error);
+		return -1;
+	}
+
+	/* The process around the task: descriptors, working directory, parent
+	*  (proc.c). Last of the things that can fail for want of memory, and
+	*  before the task can run -- a program must find 0, 1 and 2 open on its
+	*  first instruction. Aborting afterwards is safe: the reaper releases a
+	*  proc whose task ended, whatever state it got to. */
+	rc = proc_create(pid, opts);
+	if (rc != 0)
+	{
+		exec_set_error(rc == -TOS_EBADF
+		               ? "a descriptor handed to the program is not open"
+		               : "no memory for the program's descriptor table");
 		taskmgr_task_abort(pid, EXEC_ABORT_ERRNO, last_error);
 		return -1;
 	}
@@ -1566,10 +1637,37 @@ static int spawn_image(const exec_image *img, const char *name,
 *  "/BIN/CAT.ELF" sees "CAT.ELF" and not the whole path. The path is where
 *  the file was found, the name is what the program is called, and the two
 *  are only the same by accident. */
+/* args, the rest of a command line, as words behind argv[0] = name. 0 or
+*  -1 with last_error set. */
+static int words_from_args(const char *name, const char *args,
+                           exec_word *words, int *argc)
+{
+	uint32_t bytes;
+	int      n;
+
+	n = args_split(name, args, words, EXEC_ARGV_MAX, &bytes);
+	if (n == -1)
+	{
+		exec_set_error("too many arguments");
+		return -1;
+	}
+	if (n < 0)
+	{
+		exec_set_error("the arguments do not fit on the user stack");
+		return -1;
+	}
+	*argc = n;
+	return 0;
+}
+
 int exec_spawn_path(const char *path, const char *args, int prio)
 {
 	exec_image img;
+	exec_word  words[EXEC_ARGV_MAX];
+	exec_word  env[EXEC_DEFAULT_ENVC];
 	char       name[EXEC_NAME_MAX];
+	int        argc;
+	int        envc;
 	int        pid;
 
 	exec_set_error("");
@@ -1584,7 +1682,14 @@ int exec_spawn_path(const char *path, const char *args, int prio)
 
 	name_from_path(path, name, EXEC_NAME_MAX);
 
-	pid = spawn_image(&img, name, args, prio);
+	if (words_from_args(name, args, words, &argc) != 0)
+	{
+		image_close(&img);
+		return -1;
+	}
+	envc = default_env_words(env);
+
+	pid = spawn_image(&img, name, words, argc, env, envc, 0, prio);
 
 	/* The header copy has done its job either way: the segments are in the
 	*  task's frames, and nothing below this line reads from the file again.
@@ -1600,6 +1705,10 @@ int exec_spawn(int index, const char *args, int prio)
 {
 	exec_image  img;
 	exec_file  *f;
+	exec_word   words[EXEC_ARGV_MAX];
+	exec_word   env[EXEC_DEFAULT_ENVC];
+	int         argc;
+	int         envc;
 
 	exec_set_error("");
 
@@ -1625,5 +1734,130 @@ int exec_spawn(int index, const char *args, int prio)
 	img.path = 0;
 	img.noun = "module";
 
-	return spawn_image(&img, modules[index].name, args, prio);
+	if (words_from_args(modules[index].name, args, words, &argc) != 0)
+		return -1;
+	envc = default_env_words(env);
+
+	return spawn_image(&img, modules[index].name, words, argc, env, envc,
+	                   0, prio);
+}
+
+/* The module a path names when the file is not there: its last component
+*  without ".ELF", so that "/BIN/HELLO.ELF" finds the module "hello" on the
+*  machine that cannot read its own disk. -1 when there is none. */
+static int module_for_path(const char *path)
+{
+	char name[EXEC_NAME_MAX];
+	int  len;
+
+	name_from_path(path, name, EXEC_NAME_MAX);
+	len = (int)strlen(name);
+	if (len > 4 && name_fold(name[len - 4]) == '.' &&
+	    name_fold(name[len - 3]) == 'e' && name_fold(name[len - 2]) == 'l' &&
+	    name_fold(name[len - 1]) == 'f')
+		name[len - 4] = '\0';
+
+	return exec_module_lookup(name);
+}
+
+/* What spawnv() calls: a program by path, with an argument vector and an
+*  environment the caller has already copied into kernel memory, and with
+*  0, 1 and 2 remapped as opts says (opts may be 0). argc 0 makes argv[0]
+*  the file's own name; envp 0 gives EXEC_DEFAULT_ENV. Falls back to the
+*  boot module of the same name when the file cannot be opened, so a
+*  program can start another on the machine whose disk the kernel cannot
+*  read. The task comes back suspended, like every other spawn. */
+int exec_spawn_vec(const char *path, const char *const *argv, int argc,
+                   const char *const *envp, int envc,
+                   const tos_spawn_opts *opts, int prio)
+{
+	exec_image  img;
+	exec_word  *words;
+	exec_word  *env;
+	char        name[EXEC_NAME_MAX];
+	int         index;
+	int         pid;
+	int         i;
+
+	exec_set_error("");
+
+	if (path == 0 || path[0] == '\0')
+	{
+		exec_set_error("no file name given");
+		return -1;
+	}
+	if (argc < 0 || envc < 0 || argc > TOS_ARGV_MAX || envc > TOS_ARGV_MAX)
+	{
+		exec_set_error("too many arguments");
+		return -1;
+	}
+
+	/* Up to 2 * TOS_ARGV_MAX + 1 words: half a kilobyte and more, which
+	*  is not something to put on a 4 KiB kernel stack. */
+	words = (exec_word *)malloc(sizeof(exec_word) *
+	                            (size_t)(argc + 1 + (envp ? envc : EXEC_DEFAULT_ENVC)));
+	if (words == 0)
+	{
+		exec_set_error("no memory for the argument vector");
+		return -1;
+	}
+
+	name_from_path(path, name, EXEC_NAME_MAX);
+
+	if (argc == 0)
+	{
+		words[0].text = name;
+		words[0].len  = (uint32_t)strlen(name);
+		argc = 1;
+	}
+	else
+	{
+		for (i = 0; i < argc; i++)
+		{
+			words[i].text = argv[i];
+			words[i].len  = (uint32_t)strlen(argv[i]);
+		}
+	}
+
+	env = words + argc;
+	if (envp == 0)
+	{
+		envc = default_env_words(env);
+	}
+	else
+	{
+		for (i = 0; i < envc; i++)
+		{
+			env[i].text = envp[i];
+			env[i].len  = (uint32_t)strlen(envp[i]);
+		}
+	}
+
+	if (image_open_file(&img, path) == 0)
+	{
+		pid = spawn_image(&img, name, words, argc, env, envc, opts, prio);
+		image_close(&img);
+	}
+	else
+	{
+		index = module_for_path(path);
+		if (index < 0)
+		{
+			free(words);
+			return -1;              /* image_open_file's reason stands */
+		}
+
+		exec_set_error("");
+		img.size = modules[index].size;
+		img.base = (uint32_t)P2V(modules[index].start);
+		img.hdr  = modules[index].size;
+		img.path = 0;
+		img.noun = "module";
+
+		pid = spawn_image(&img, modules[index].name, words, argc, env,
+		                  envc, opts, prio);
+	}
+
+	free(words);
+	return pid;
 }

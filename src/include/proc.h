@@ -1,0 +1,234 @@
+/* TomatOS - processes: descriptors, working directory, parent
+*  Desc: What a ring 3 program owns beyond its address space and its slot.
+*
+*  The task manager (tasks.c) knows tasks: a slot, a state, a stack, an
+*  address space. That is enough to run a program and not enough to run a
+*  POSIX one, which also has a table of open files, a working directory and
+*  a parent that may want to know how it ended. This is that, one struct
+*  proc per ring 3 task, kept beside the task table rather than inside it:
+*  kernel tasks have none, and the task manager stays the one file that
+*  schedules.
+*
+*  WHO OWNS WHAT
+*
+*    struct proc     one per program, created by the loader (exec.c) before
+*                    the program first runs, released when it ends. Found by
+*                    pid, and checked against the slot's GENERATION
+*                    (taskmgr_task_gen()), because pids are slot numbers and
+*                    are handed out again.
+*    kfile           one per OPEN FILE DESCRIPTION -- what open(), socket()
+*                    or win_create() made. Several descriptors, in one
+*                    process (dup) or in several (a child inherits its
+*                    parent's), may point at the same kfile and share its
+*                    offset and flags; refs counts them.
+*    kfile_ops       what a kind of kfile can do. One table per kind, owned
+*                    by the file that implements the kind: sysfile.c for
+*                    files and directories, fdcon.c for the console,
+*                    syssock.c for sockets, syswin.c for windows.
+*
+*  RULES every kind follows -- written down here because four people build
+*  the kinds at the same time:
+*
+*    1. A process is single threaded, so only its own task changes its
+*       descriptor table, and only from inside its own system calls. The one
+*       exception is the release when it ends, which claims the whole proc
+*       first (proc_release()).
+*    2. refs changes with interrupts off: two processes sharing a kfile can
+*       close it at the same moment from two tasks.
+*    3. release() may run in ANOTHER task than the one that opened the file
+*       -- the reaper, cleaning up after a program that was aborted -- and
+*       then in the kernel's address space. It must not touch user memory,
+*       and it must not map or unmap pages in any address space but the
+*       CURRENT one. It may sleep (take the FAT lock, wait for the network).
+*    4. poll() never blocks. It answers the TOS_POLL* bits that are true
+*       right now and stores a WAIT CHANNEL in *chan: the address that
+*       somebody passes to task_wake() when the answer may have changed.
+*       The address must stay valid while the kfile is open. A kind whose
+*       answer never changes (a file is always readable) stores 0.
+*    5. read(), write(), getdents() and ioctl() get user addresses that are
+*       already checked for the length given (writable where data goes
+*       out) and copy straight to or from them -- the active address space
+*       is the caller's.
+*    6. Handlers keep their locals small: the kernel stack is 4 KiB and the
+*       build refuses any function with a frame over KSTACK_FRAME_MAX (see
+*       the Makefile). A path goes into the proc's scratch buffers, which
+*       proc_path() fills, never onto the stack.
+*/
+#ifndef __PROC_H
+#define __PROC_H
+
+#include <stdint.h>
+#include <tomatos/abi.h>
+
+/* The kinds of open file. */
+#define KF_FILE      1
+#define KF_DIR       2
+#define KF_CONSOLE   3
+#define KF_SOCKET    4
+#define KF_WINDOW    5
+
+typedef struct kfile kfile;
+
+typedef struct
+{
+	/* Bytes moved, 0 at the end, or -TOS_E*. NULL: the kind cannot. */
+	int  (*read)(kfile *f, void *ubuf, uint32_t len);
+	int  (*write)(kfile *f, const void *ubuf, uint32_t len);
+	/* *off in, the new position out. NULL: TOS_ESPIPE. */
+	int  (*lseek)(kfile *f, int64_t *off, int whence);
+	/* Fills a KERNEL structure; proc.c copies it out. */
+	int  (*stat)(kfile *f, tos_stat *st);
+	int  (*getdents)(kfile *f, void *ubuf, uint32_t len);
+	int  (*truncate)(kfile *f, uint32_t len);
+	int  (*fsync)(kfile *f);
+	int  (*ioctl)(kfile *f, uint32_t request, uint32_t arg);
+	/* Rule 4 above. NULL: always readable and writable. */
+	int  (*poll)(kfile *f, int events, const void **chan);
+	/* The last reference is gone. Rule 3 above. */
+	void (*release)(kfile *f);
+} kfile_ops;
+
+struct kfile
+{
+	int              refs;
+	int              kind;      /* KF_*                                  */
+	uint32_t         flags;     /* TOS_O_ACCMODE bits, TOS_O_APPEND,
+	                               TOS_O_NONBLOCK                        */
+	int64_t          pos;       /* the shared offset, where there is one */
+	const kfile_ops *ops;
+	void            *obj;       /* the kind's own object                 */
+};
+
+/* Descriptor flags, per descriptor rather than per kfile. */
+#define PROC_FD_CLOEXEC  TOS_FD_CLOEXEC
+
+/* What a parent learns about a child that ended, for waitpid(). Written by
+*  sysproc_task_gone() into the PARENT's proc. */
+typedef struct
+{
+	int      pid;
+	uint32_t gen;
+	int      status;            /* TOS_W_EXITCODE() or TOS_W_SIGNALED()  */
+	int      used;
+} proc_exitrec;
+
+#define PROC_EXITREC_MAX  8
+
+/* The window area in a program's address space, in granules of 4 MiB -- see
+*  syswin.c. Between the framebuffer window and the user stacks. */
+#define PROC_WIN_BASE     0xB1000000u
+#define PROC_WIN_GRANULE  0x00400000u
+#define PROC_WIN_GRANULES 58
+
+typedef struct proc
+{
+	int          pid;
+	uint32_t     gen;           /* the slot's generation at creation     */
+	int          parent;        /* -1: started by the kernel (the shell) */
+	uint32_t     parent_gen;
+
+	kfile       *fd[TOS_OPEN_MAX];
+	uint8_t      fdflags[TOS_OPEN_MAX];
+
+	char         cwd[TOS_PATH_MAX];      /* absolute, normalised, no
+	                                        trailing slash but for "/"    */
+	char         scratch[2][TOS_PATH_MAX];
+
+	proc_exitrec exits[PROC_EXITREC_MAX];
+
+	/* How the program ended, when it said so itself: TOS_W_EXITCODE() of
+	*  the value it passed to exit(), set by sys_exit() just before the
+	*  release -- which runs before the task manager records the status,
+	*  so sysproc_task_gone() could not find it there. -1 for a program
+	*  that was aborted (a fault, Ctrl+C, kill()); for those the task
+	*  manager's abort reason is already recorded when the reaper
+	*  releases the proc. */
+	int          exit_wstatus;
+
+	uint64_t     winmap;        /* granules of the window area in use    */
+} proc;
+
+/* --- processes ------------------------------------------------------------ */
+
+/* The calling program's proc, or 0 when the caller is a kernel task. A ring
+*  3 task started without one (the shell's isolation demos build tasks by
+*  hand) gets one here, on first use, with the console on 0, 1 and 2. */
+extern proc *proc_self(void);
+
+/* The proc of pid, if pid is alive and its proc belongs to this occupant of
+*  the slot; else 0. Call with interrupts off and keep them off while using
+*  the pointer: another task's proc is freed when that task is reaped. */
+extern proc *proc_of(int pid);
+
+/* Called by the loader for a task it has built and not yet started. The
+*  parent is the calling task if it has a proc, else none. The child gets
+*  the parent's working directory and every descriptor without
+*  PROC_FD_CLOEXEC; opts (may be 0) remaps 0, 1 and 2. A parent without a
+*  proc -- the kernel shell -- gives the console on 0, 1 and 2.
+*  0, or -TOS_ENOMEM / -TOS_EBADF. */
+extern int proc_create(int pid, const tos_spawn_opts *opts);
+
+/* The program has ended, or its slot is about to be reused: close
+*  everything, tell the parent, free the proc. Safe to call twice and from
+*  any task -- the first caller claims the proc with interrupts off. */
+extern void proc_release(int pid);
+
+/* sys_exit(), for the calling program, before proc_release(): records
+*  the status it passed so that the release can hand it to the parent. */
+extern void proc_note_exit(int status);
+
+/* The reaper's sweep: proc_release() for every task that has ended. */
+extern void proc_reap_dead(void);
+
+/* tasks.c, before a slot is given to a new task. */
+extern void proc_slot_recycled(int slot);
+
+/* --- descriptors ---------------------------------------------------------- */
+
+/* A new open file description with one reference. 0 when out of memory. */
+extern kfile *kfile_new(int kind, const kfile_ops *ops, void *obj,
+                        uint32_t flags);
+extern void   kfile_ref(kfile *f);
+extern void   kfile_put(kfile *f);
+
+/* lseek() for a kind with a position and a size: SEEK_SET, SEEK_CUR or
+*  SEEK_END by *off; refuses a negative result. Sets f->pos and *off. */
+extern int    kfile_seek_to(kfile *f, int64_t *off, int whence, int64_t size);
+
+/* The kfile behind fd in p, or 0. */
+extern kfile *proc_file(proc *p, int fd);
+
+/* Installs f at the lowest free descriptor >= from and answers it, or
+*  -TOS_EMFILE. Takes over the caller's reference. */
+extern int    proc_fd_install(proc *p, kfile *f, int from, int fdflags);
+
+/* --- paths ---------------------------------------------------------------- */
+
+/* Reads the path at user address upath into p->scratch[which], makes it
+*  absolute against the working directory and normalises it: no "." or
+*  ".." left, no doubled or trailing slash. *out points at the result.
+*  0, or -TOS_EFAULT / -TOS_ENAMETOOLONG / -TOS_ENOENT (an empty path). */
+extern int proc_path(proc *p, int which, uint32_t upath, char **out);
+
+/* The same for a path already in kernel memory, into p->scratch[which]. */
+extern int proc_path_k(proc *p, int which, const char *path, char **out);
+
+/* --- the console ---------------------------------------------------------- */
+
+/* A new kfile for the console, one reference (fdcon.c). */
+extern kfile *fdcon_open(void);
+
+/* --- hooks into the parts that keep per-process state of their own -------- */
+
+/* sysproc.c: the program behind p is ending; record its status for the
+*  parent. Called by proc_release() before the descriptors are closed. */
+extern void sysproc_task_gone(proc *p);
+
+/* tty.c: undo terminal settings the program made. */
+extern void tty_task_gone(int pid);
+
+/* syswin.c: anything window related the program held that is not a
+*  descriptor -- in particular, being the desktop. */
+extern void syswin_task_gone(int pid);
+
+#endif

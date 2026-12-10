@@ -29,6 +29,7 @@
 
 #include "typedefs.h"
 #include "multiboot.h"
+#include <tomatos/abi.h>
 
 #define EXEC_MAX_MODULES 8
 
@@ -96,6 +97,13 @@ extern int exec_spawn(int index, const char *args, int prio);
 *  passes its pid to taskmgr_task_start(), which is what leaves room to look
 *  at the task, or to take it back down, before it has executed anything. */
 extern int exec_spawn_path(const char *path, const char *args, int prio);
+
+/* A program by path with an argument vector and an environment in kernel
+*  memory, and 0, 1 and 2 remapped per opts (may be 0) -- what spawnv()
+*  calls. See exec.c. */
+extern int exec_spawn_vec(const char *path, const char *const *argv, int argc,
+                          const char *const *envp, int envc,
+                          const tos_spawn_opts *opts, int prio);
 
 /* Why the last exec_spawn() or exec_spawn_path() failed, for the shell to
 *  print. */

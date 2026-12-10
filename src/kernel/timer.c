@@ -87,6 +87,14 @@
 /* This will keep track of how many ticks that the system
 *  has been running for */
 static volatile int timer_ticks=0;
+
+/* The same count in 64 bits, for the clocks a program reads (clock_gettime,
+*  file times). timer_ticks above wraps after 24 days at 1000 Hz and is kept
+*  as it is because everything that compares against it already handles the
+*  wrap; this one does not wrap in the lifetime of the machine. Read only
+*  through timer_ms64(), with interrupts off -- on a 32-bit CPU a 64-bit load
+*  is two loads, and a tick between them would tear the value. */
+static volatile uint64_t timer_ticks64 = 0;
 /* Seconds counter since startup. Nobody reads it so far, but the handler
 *  keeps it up to date. */
 static volatile int seconds=0;
@@ -159,6 +167,7 @@ void timer_notify_handlers(struct regs *r)
 void timer_handler(struct regs *r)
 {
    timer_ticks++;
+   timer_ticks64++;
    /* frequency == 0 would cause a division by zero here and thus a #DE
    *  right in the middle of the IRQ handler. */
    if (frequency > 0 && timer_ticks%frequency==0)
@@ -376,6 +385,25 @@ int timer_get_ticks()
 	return (t / hz) * 1000 + ((t % hz) * 1000) / hz;
 }
 
+/* Milliseconds since boot, in 64 bits: CLOCK_MONOTONIC. */
+uint64_t timer_ms64(void)
+{
+	unsigned long flags;
+	uint64_t t;
+	int hz;
+
+	__asm__ __volatile__ ("pushfl; popl %0; cli" : "=r" (flags) : : "memory");
+	t = timer_ticks64;
+	__asm__ __volatile__ ("pushl %0; popfl" : : "r" (flags) : "memory", "cc");
+
+	hz = frequency;
+	if(hz <= 0)
+		hz = TIMER_DEFAULT_HZ;
+	if(hz == 1000)
+		return t;
+	return (t / (uint64_t)hz) * 1000 + ((t % (uint64_t)hz) * 1000) / (uint64_t)hz;
+}
+
 /* ------------------------------------------------------------------ */
 /* Reading the RTC                                                     */
 /* ------------------------------------------------------------------ */
@@ -536,7 +564,10 @@ static void cmos_to_local(datetime *t)
 	t->plausible = 1;
 }
 
-datetime cmos_readtime()
+/* The RTC's reading as it is: UTC, plausible or not, before any time zone.
+*  cmos_readtime() below makes local time out of it; clock_realtime_ms()
+*  makes seconds since 1970. */
+static datetime cmos_read_utc(void)
 {
 	datetime now;
 	datetime prev;
@@ -600,9 +631,137 @@ datetime cmos_readtime()
 			now.hours += 12;
 	}
 
+	now.weekday = 0;
+	now.utc_offset_minutes = 0;
+	now.is_dst = 0;
+	now.plausible = 0;
+
+	return now;
+}
+
+datetime cmos_readtime()
+{
+	datetime now;
+
+	now = cmos_read_utc();
+
 	/* Time zone, summer time, and the date rollover they can cause -- see
 	*  the note at TIMEZONE_STD_MINUTES. */
 	cmos_to_local(&now);
 
 	return now;
+}
+
+/* ------------------------------------------------------------------ */
+/* Seconds since 1970, for programs                                    */
+/* ------------------------------------------------------------------ */
+
+/* CLOCK_REALTIME is the RTC's reading carried forward by the tick counter.
+*
+*  Reading the RTC on every call would be slow -- a dozen port accesses with
+*  interrupts off, twice, until two readings agree -- and would give a clock
+*  that only moves once a second. So the RTC is read once, the difference
+*  between it and the uptime is kept as realtime_base, and every call answers
+*  base + uptime in milliseconds.
+*
+*  The tick counter and the RTC drift apart: QEMU's PIT under load, a
+*  machine's crystal. So the base is checked against the RTC again at most
+*  once a minute, and only moved when the two disagree by more than two
+*  seconds -- the RTC has one second resolution, and re-basing on every
+*  check would make the clock jump back and forth by up to a second, which
+*  is worse for a program than a slow drift. */
+#define REALTIME_RECHECK_MS  60000
+#define REALTIME_SLACK_MS     2000
+
+static int64_t  realtime_base;          /* epoch ms minus uptime ms  */
+static uint64_t realtime_checked;       /* uptime of the last check  */
+static int      realtime_valid;
+
+/* Seconds since 1970 from the RTC, or -1 when it does not hold a date. */
+static int64_t rtc_epoch_seconds(void)
+{
+	datetime t;
+	long days;
+
+	t = cmos_read_utc();
+
+	if(t.months < 1 || t.months > 12 || t.days < 1 || t.days > 31 ||
+	   t.hours > 23 || t.minutes > 59 || t.seconds > 59)
+		return -1;
+
+	days = days_from_civil((long)t.years, t.months, t.days);
+	return (int64_t)days * 86400 + (int64_t)t.hours * 3600 +
+	       (int64_t)t.minutes * 60 + (int64_t)t.seconds;
+}
+
+int64_t clock_realtime_ms(void)
+{
+	uint64_t up;
+	int64_t  rtc;
+	int64_t  now;
+	int64_t  diff;
+
+	up = timer_ms64();
+
+	if(!realtime_valid || up - realtime_checked >= REALTIME_RECHECK_MS)
+	{
+		realtime_checked = up;
+		rtc = rtc_epoch_seconds();
+		if(rtc >= 0)
+		{
+			rtc *= 1000;
+			if(!realtime_valid)
+			{
+				realtime_base  = rtc - (int64_t)up;
+				realtime_valid = 1;
+			}
+			else
+			{
+				diff = rtc - (realtime_base + (int64_t)up);
+				if(diff > REALTIME_SLACK_MS || diff < -REALTIME_SLACK_MS)
+					realtime_base = rtc - (int64_t)up;
+			}
+		}
+	}
+
+	/* An RTC that never held a date leaves the clock at 1970 plus uptime:
+	*  visibly wrong, which is better than plausibly wrong. */
+	now = realtime_base + (int64_t)up;
+	return now;
+}
+
+/* Local wall-clock time -- what FAT stores in its directory entries -- back
+*  to seconds since 1970 UTC: the inverse of cmos_to_local().
+*
+*  A local reading is standard time or summer time; which one is decided by
+*  trying both. In the hour that exists twice, when the clocks go back in
+*  October, both fit and standard time is taken, as most systems do. In the
+*  hour that does not exist, when they go forward in March, neither fits and
+*  the reading is taken as standard time -- a file cannot have been written
+*  then, so any answer is a guess and the simple one will do. */
+int64_t clock_local_to_epoch(unsigned int year, unsigned int month,
+                             unsigned int day, unsigned int hour,
+                             unsigned int minute, unsigned int second)
+{
+	long local;
+	long utc;
+
+	if(month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 ||
+	   minute > 59 || second > 59)
+		return 0;
+
+	local = days_from_civil((long)year, month, day) * 1440 +
+	        (long)hour * 60 + (long)minute;
+
+	utc = local - TIMEZONE_STD_MINUTES;
+	if(TIMEZONE_EU_DST && eu_summer_time(utc, (long)year))
+	{
+		/* Standard time does not fit. Summer time does if the moment it
+		*  names is in summer time; otherwise this is the March gap. */
+		if(eu_summer_time(local - TIMEZONE_STD_MINUTES - TIMEZONE_DST_MINUTES,
+		                  (long)year))
+			utc = local - TIMEZONE_STD_MINUTES - TIMEZONE_DST_MINUTES;
+	}
+
+	return (int64_t)utc * 60 + (int64_t)second;
 }

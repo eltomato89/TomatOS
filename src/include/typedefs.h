@@ -31,5 +31,11 @@ typedef unsigned long int uint32_t;
 typedef signed char int8_t;
 typedef signed short int16_t;
 typedef signed long int int32_t;
+/* And the 64-bit pair, for the same reason: system.h's clock functions and
+*  the v0.8 ABI use them, and stdint.h (which has them too) is not always
+*  first. Repeating an identical typedef is allowed from C11 on, and GCC
+*  accepts it in gnu89 as well. */
+typedef unsigned long long uint64_t;
+typedef signed long long int64_t;
 
 #endif

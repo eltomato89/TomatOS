@@ -17,7 +17,7 @@
 #include "system.h"
 
 #define SYSCALL_VECTOR   0x80
-#define SYSCALL_MAX      48      /* table size, keep in step with the list */
+#define SYSCALL_MAX      128     /* table size: TOS_SYSCALL_MAX, abi/tomatos/abi.h */
 
 /* Call numbers. Keep them stable, user code encodes them literally.
 *
