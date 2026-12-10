@@ -248,7 +248,7 @@ uint16_t net_checksum_pseudo(uint32_t src, uint32_t dst,
 *  A handler may call this on itself. Nothing here walks a list that the
 *  dispatcher below is also walking, and slots are never moved or compacted,
 *  so an index the dispatcher is holding stays the slot it was. */
-int udp_bind(uint16_t port, udp_handler fn)
+static int udp_bind_unlocked(uint16_t port, udp_handler fn)
 {
     int i;
 
@@ -283,6 +283,17 @@ int udp_bind(uint16_t port, udp_handler fn)
     return -1;   /* table full */
 }
 
+int udp_bind(uint16_t port, udp_handler fn)
+{
+    int r;
+
+    net_lock();
+    r = udp_bind_unlocked(port, fn);
+    net_unlock();
+
+    return r;
+}
+
 /* Releases a port. Returns 0 when there was a binding, -1 when there was
 *  none -- which is not a failure to be afraid of, only the answer to "was
 *  anything actually listening": the port is free either way.
@@ -294,7 +305,7 @@ int udp_bind(uint16_t port, udp_handler fn)
 *  A handler may unbind itself from inside the interrupt handler. The
 *  dispatcher below has already copied the function pointer to a local by
 *  the time the handler runs and does not touch the table afterwards. */
-int udp_unbind(uint16_t port)
+static int udp_unbind_unlocked(uint16_t port)
 {
     int i;
 
@@ -312,6 +323,17 @@ int udp_unbind(uint16_t port)
     }
 
     return -1;
+}
+
+int udp_unbind(uint16_t port)
+{
+    int r;
+
+    net_lock();
+    r = udp_unbind_unlocked(port);
+    net_unlock();
+
+    return r;
 }
 
 /* ------------------------------------------------------------------ */
@@ -443,9 +465,9 @@ void udp_receive(uint32_t src_ip, uint32_t dst_ip,
 *  the failed lookup just sent. icmp_send_echo() passes it through for the
 *  same reason and callers of both are expected to retry a handful of times,
 *  a few milliseconds apart. */
-int udp_send_from(uint32_t src, uint32_t dst,
-                  uint16_t src_port, uint16_t dst_port,
-                  const void *payload, uint32_t len)
+static int udp_send_from_unlocked(uint32_t src, uint32_t dst,
+                                  uint16_t src_port, uint16_t dst_port,
+                                  const void *payload, uint32_t len)
 {
     udp_header *udp;
     uint32_t total;
@@ -489,6 +511,19 @@ int udp_send_from(uint32_t src, uint32_t dst,
         stat_tx++;
 
     return result;
+}
+
+int udp_send_from(uint32_t src, uint32_t dst,
+                  uint16_t src_port, uint16_t dst_port,
+                  const void *payload, uint32_t len)
+{
+    int r;
+
+    net_lock();
+    r = udp_send_from_unlocked(src, dst, src_port, dst_port, payload, len);
+    net_unlock();
+
+    return r;
 }
 
 /* The ordinary case: our own address as the source. Everything the comment

@@ -487,7 +487,7 @@ static int fat_lock_dead(int pid)
 *  lookup - the same arrangement, and the same price, as sysnet_reap().
 *
 *  THE CACHES GO WITH IT, and that is what this does that the resolver's sweep
-*  does not. The DNS lock guards a state machine that dns_cancel() puts back;
+*  does not. The resolver's owner guards a state machine dns.c puts back;
 *  this one guards two sector caches, and a task that died in here may have
 *  left a MODIFIED sector in one of them. fat_patch_fat() edits fat_buf and
 *  then writes it out; dying between those two leaves a buffer that no longer

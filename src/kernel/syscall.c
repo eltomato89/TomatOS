@@ -116,7 +116,7 @@ extern int exec_spawn_path(const char *path, const char *args, int prio);
 /* Longest host name SYS_RESOLVE accepts, terminator included.
 *
 *  DNS_NAME_MAX is the protocol's own limit on a whole name, so anything
-*  longer is not a name the resolver could encode -- dns_resolve() would refuse
+*  longer is not a name the resolver could encode -- dns_lookup() would refuse
 *  it after this file had already copied it. Bounding the copy at the same
 *  number means a name that is too long is turned down here, for the reason
 *  user_string_len() gives: at that point the argument is not a host name, and
@@ -124,7 +124,7 @@ extern int exec_spawn_path(const char *path, const char *args, int prio);
 *
 *  256 bytes is four times what SYS_PATH_MAX costs and it lands on the same 4
 *  KiB kernel stack, which is why it is worth saying that it fits: the deepest
-*  this call goes below itself is dns_resolve(), which works out of static
+*  this call goes below itself is dns_lookup(), which works out of static
 *  buffers of its own and does not recurse. */
 #define SYS_HOST_MAX (DNS_NAME_MAX + 1)
 
@@ -170,7 +170,7 @@ extern int exec_spawn_path(const char *path, const char *args, int prio);
 *
 *  SYS_NET_RESOLVE_BUSY covers the wait for the resolver to be free at all,
 *  which is a separate thing to wait for because dns.c serves one lookup at a
-*  time for the whole machine -- see sysnet_dns_take(). Eight seconds tolerates
+*  time for the whole machine -- see dns_lookup(). Eight seconds tolerates
 *  exactly one other lookup running its schedule out in front of us. The two
 *  phases add up to eighteen seconds in the worst case, and that case needs a
 *  second task resolving at the same moment; a lookup that has the resolver to
@@ -702,29 +702,16 @@ typedef struct
 *  limit of the two and a refusal always means the same thing. */
 static sysnet_conn sysnet_conns[SYS_NET_HANDLE_MAX];
 
-/* Whoever is inside SYS_RESOLVE, and a lock to get there.
+/* sysnet_conns[] is read and written under the network lock (net.h), like
+*  everything below it: two tasks connecting at once would otherwise both find
+*  the same free entry, since the timer can stop either between the test and
+*  the claim.
 *
-*  dns.c serves ONE lookup at a time for the whole machine: dns_resolve()
-*  refuses while a query is in flight, and the answer lands in a single
-*  dns_result(). With one shell that is a limitation; with several tasks it is a
-*  correctness problem, and not the obvious one. The obvious one is that the
-*  second task's dns_resolve() fails, which is merely inconvenient. The real one
-*  is the race after it succeeds: task A's answer arrives and dns.c moves to
-*  DNS_STATE_DONE, task B wakes first, sees a resolver that is no longer busy
-*  and starts its own lookup, which clears dns_result_ip -- and A then reads
-*  B's address for A's name. Nothing in the sequence is invalid, and the wrong
-*  address is returned without any error anywhere.
-*
-*  A lock held across the whole of "start a lookup, collect its result" is what
-*  closes that, and it has to be taken atomically: vector 0x80 is a trap gate,
-*  so the timer can preempt this file between a test and a set. xchg is the
-*  smallest thing that cannot be preempted in the middle, needs no cli, and is
-*  correct on the single processor this kernel runs on.
-*
-*  The owner is recorded next to the lock so that a task aborted while holding
-*  it does not take the resolver down with it -- see sysnet_reap(). */
-static volatile int sysnet_dns_lock = 0;
-static int sysnet_dns_owner = -1;
+*  There used to be a second lock here, around SYS_RESOLVE, because dns.c has
+*  one resolver for the machine and its answer could be taken by whoever
+*  started the next lookup before the first task had read it. dns.c now hands
+*  the resolver to one task at a time itself (dns_lookup()), which covers the
+*  shell's lookups too -- this lock never did. */
 
 /* Milliseconds elapsed since a timer_get_ticks() snapshot.
 *
@@ -868,36 +855,6 @@ static void sysnet_pump(void)
 	sysnet_irq_restore(flags);
 }
 
-/* Takes the resolver, or reports that somebody else has it. */
-static int sysnet_dns_take(void)
-{
-	int taken;
-
-	taken = 1;
-
-	/* xchg writes 1 and hands back what was there, in one instruction that no
-	*  interrupt can land inside. A zero came back means the lock was free and
-	*  is now ours; a one means it was already held and we changed nothing. */
-	__asm__ __volatile__ ("xchgl %0, %1"
-		: "+r" (taken), "+m" (sysnet_dns_lock)
-		: : "memory");
-
-	if(taken != 0) return 0;
-
-	sysnet_dns_owner = taskmgr_get_currpid();
-	return 1;
-}
-
-/* Gives it back. The owner is cleared first and the lock last, so that a task
-*  which takes it the instant after cannot find a stale owner recorded against
-*  a lock it now holds. */
-static void sysnet_dns_release(void)
-{
-	sysnet_dns_owner = -1;
-	__asm__ __volatile__ ("" : : : "memory");
-	sysnet_dns_lock = 0;
-}
-
 /* Drops everything a task owns: its connections, and the resolver if it was
 *  holding it.
 *
@@ -907,6 +864,8 @@ static void sysnet_dns_release(void)
 *  than tcp_close() is deliberate and is what tcp.h describes it for: this is a
 *  caller that has given up, the peer should learn the connection failed rather
 *  than ended, and the slot has to come back now rather than after TIME_WAIT.
+*
+*  The resolver is dns.c's to give back, and it is told.
 *
 *  Also called from sys_spawn() on the pid it was just handed. Task slots are
 *  reused -- find_free_slot() in tasks.c takes an aborted one -- so a pid is not
@@ -920,6 +879,8 @@ static void sysnet_release_task(int pid)
 
 	if(pid < 0) return;
 
+	net_lock();
+
 	for(i = 0; i < SYS_NET_HANDLE_MAX; i++)
 	{
 		if(!sysnet_conns[i].used) continue;
@@ -929,7 +890,9 @@ static void sysnet_release_task(int pid)
 		sysnet_conns[i].used = 0;
 	}
 
-	if(sysnet_dns_lock != 0 && sysnet_dns_owner == pid) sysnet_dns_release();
+	dns_release_task(pid);
+
+	net_unlock();
 }
 
 /* Collects after tasks that died without saying so.
@@ -947,6 +910,8 @@ static void sysnet_reap(void)
 	int i;
 	int state;
 
+	net_lock();
+
 	for(i = 0; i < SYS_NET_HANDLE_MAX; i++)
 	{
 		if(!sysnet_conns[i].used) continue;
@@ -962,19 +927,10 @@ static void sysnet_reap(void)
 		sysnet_conns[i].used = 0;
 	}
 
-	if(sysnet_dns_lock != 0)
-	{
-		state = taskmgr_task_state(sysnet_dns_owner);
-		if(state == TASK_STATE_ABORTED || state == TASK_STATE_EXITED
-		   || state == TASK_STATE_NULL)
-		{
-			/* dns.c is still waiting for an answer nobody will collect. Cancel
-			*  it as well, or the next lookup spends its whole budget waiting
-			*  for a query that belongs to a task that no longer exists. */
-			if(dns_state() == DNS_STATE_QUERY) dns_cancel();
-			sysnet_dns_release();
-		}
-	}
+	/* The resolver needs nothing from here: dns.c notices an owner that has
+	*  ended by itself, at the next lookup anybody makes. */
+
+	net_unlock();
 }
 
 /* The table slot a handle from ring 3 names, or -1.
@@ -2027,7 +1983,7 @@ static int sysnet_down(int need_dns)
 *  before anything reaches the wire, and for the reason sys_stat() gives: a bad
 *  pointer should cost the caller an error code, not a lookup.
 *
-*  The cache is asked first even though dns_resolve() would consult it too.
+*  The cache is asked first even though dns_lookup() would consult it too.
 *  That is not a duplicated optimisation -- it is what keeps a cached name from
 *  having to queue behind another task's lookup for the resolver dns.c only has
 *  one of. A hit answers without blocking at all, which is the common case for
@@ -2051,10 +2007,10 @@ static int sys_resolve(struct regs *r)
 	uint32_t out;
 	uint32_t ip;
 	uint32_t start;
+	uint32_t asked;
 	int down;
 	int state;
-	int held;
-	int started;
+	int ours;
 
 	out = (uint32_t)r->ecx;
 
@@ -2076,93 +2032,58 @@ static int sys_resolve(struct regs *r)
 		return 0;
 	}
 
-	/* Phase one: the resolver itself. The lock keeps two tasks from
-	*  interleaving lookups; dns_resolve() failing while dns_state() is
-	*  DNS_STATE_QUERY keeps us behind a lookup the shell started without
-	*  going through this gate at all, which the lock cannot see. */
-	held    = 0;
-	started = 0;
-	start   = (uint32_t)timer_get_ticks();
-
-	while(sysnet_ms_since(start) < SYS_NET_RESOLVE_BUSY)
-	{
-		if(!held) held = sysnet_dns_take();
-
-		if(held)
-		{
-			if(dns_resolve(name) == 0)
-			{
-				started = 1;
-				break;
-			}
-
-			if(dns_state() != DNS_STATE_QUERY)
-			{
-				/* Not contention: dns.c refused this name or has nowhere to
-				*  ask. The configuration is re-tested because it can have
-				*  changed while we waited -- a lease can expire. */
-				sysnet_dns_release();
-
-				down = sysnet_down(1);
-				if(down != 0) return down;
-
-				return SYS_EINVAL;
-			}
-		}
-
-		sysnet_pump();
-		sysnet_reap();
-	}
-
-	/* Holding the lock is not the same as having asked. The budget can run out
-	*  with the lock in hand and the resolver still busy with a lookup the shell
-	*  started without passing through this gate, and going on to phase two then
-	*  would mean collecting somebody else's answer under our own name -- the
-	*  exact confusion the lock exists to prevent, arrived at from the other
-	*  side. Only a dns_resolve() that returned 0 means the query in flight is
-	*  ours. */
-	if(!started)
-	{
-		if(held) sysnet_dns_release();
-		return SYS_ETIMEDOUT;
-	}
-
-	/* Phase two: the answer. dns_poll() is the only thing that retransmits and
-	*  the only thing that ever gives up, so it is called on every turn and its
-	*  own conclusion is preferred to ours. */
+	/* Two waits, bounded separately: for the resolver to be free at all
+	*  (DNS_BUSY, another task's lookup), and then for our own answer. dns.c
+	*  decides which one we are in, so the second clock only starts once a
+	*  step has come back as ours. */
 	ip    = IP_ADDR_ANY;
+	ours  = 0;
+	asked = 0;
 	start = (uint32_t)timer_get_ticks();
 
 	for(;;)
 	{
-		state = dns_poll();
+		state = dns_lookup(name, &ip, 0);
 
-		if(state == DNS_STATE_DONE)
+		if(state == DNS_STATE_DONE) break;
+		if(state == DNS_STATE_FAILED) return SYS_ENOENT;
+
+		if(state == -1)
 		{
-			ip = dns_result();
-			break;
+			/* Not contention: dns.c refused this name or has nowhere to ask.
+			*  The configuration is re-tested because it can have changed
+			*  while we waited -- a lease can expire. */
+			down = sysnet_down(1);
+			if(down != 0) return down;
+
+			return SYS_EINVAL;
 		}
 
-		if(state == DNS_STATE_FAILED)
+		if(state == DNS_BUSY)
 		{
-			sysnet_dns_release();
-			return SYS_ENOENT;
+			if(sysnet_ms_since(start) >= SYS_NET_RESOLVE_BUSY)
+				return SYS_ETIMEDOUT;
 		}
-
-		if(sysnet_ms_since(start) >= SYS_NET_RESOLVE_MS)
+		else
 		{
-			/* Abandon the query rather than leaving it in flight. A lookup
-			*  nobody is waiting for would otherwise hold the resolver against
-			*  the next caller for the rest of its own schedule. */
-			dns_cancel();
-			sysnet_dns_release();
-			return SYS_ETIMEDOUT;
+			if(!ours)
+			{
+				ours  = 1;
+				asked = (uint32_t)timer_get_ticks();
+			}
+
+			if(sysnet_ms_since(asked) >= SYS_NET_RESOLVE_MS)
+			{
+				/* Given up rather than left in flight: a lookup nobody waits
+				*  for would hold the resolver against the next caller for
+				*  the rest of its own schedule. */
+				dns_lookup_abandon();
+				return SYS_ETIMEDOUT;
+			}
 		}
 
 		sysnet_pump();
 	}
-
-	sysnet_dns_release();
 
 	if(ip == IP_ADDR_ANY) return SYS_ENOENT;
 
@@ -2219,6 +2140,8 @@ static int sys_connect(struct regs *r)
 	down = sysnet_down(0);
 	if(down != 0) return down;
 
+	net_lock();
+
 	slot = -1;
 	for(i = 0; i < SYS_NET_HANDLE_MAX; i++)
 	{
@@ -2228,7 +2151,11 @@ static int sys_connect(struct regs *r)
 			break;
 		}
 	}
-	if(slot < 0) return SYS_ENOMEM;
+	if(slot < 0)
+	{
+		net_unlock();
+		return SYS_ENOMEM;
+	}
 
 	memset(&sysnet_conns[slot], 0, sizeof(sysnet_conns[slot]));
 	sysnet_conns[slot].used  = 1;
@@ -2238,6 +2165,7 @@ static int sys_connect(struct regs *r)
 	if(khandle < 0)
 	{
 		sysnet_conns[slot].used = 0;
+		net_unlock();
 
 		/* TCP_ENOCONN is "all four are in use", which is the same shape of
 		*  failure as a full task table and is what SYS_ENOMEM says here.
@@ -2248,6 +2176,8 @@ static int sys_connect(struct regs *r)
 	}
 
 	sysnet_remember(slot, khandle, ip, (uint16_t)port);
+
+	net_unlock();
 
 	start = (uint32_t)timer_get_ticks();
 
@@ -2267,7 +2197,9 @@ static int sys_connect(struct regs *r)
 		*  already free is the safe side of that trade. */
 		if(state < 0 || state == TCP_CLOSED)
 		{
+			net_lock();
 			sysnet_conns[slot].used = 0;
+			net_unlock();
 			return SYS_ECONNRESET;
 		}
 
@@ -2277,8 +2209,10 @@ static int sys_connect(struct regs *r)
 			*  frees the slot at once and tells a peer that did hear the SYN
 			*  that the connection failed, rather than leaving it to time out
 			*  a connection we have already given up on. */
+			net_lock();
 			tcp_abort(khandle);
 			sysnet_conns[slot].used = 0;
+			net_unlock();
 			return SYS_ETIMEDOUT;
 		}
 
@@ -2287,7 +2221,9 @@ static int sys_connect(struct regs *r)
 
 	/* The local port is only final once the connection exists, so identity is
 	*  recorded again now that it does. */
+	net_lock();
 	sysnet_remember(slot, khandle, ip, (uint16_t)port);
+	net_unlock();
 
 	return slot + 1;
 }
@@ -2336,16 +2272,30 @@ static int sys_send(struct regs *r)
 
 	for(;;)
 	{
-		if(!sysnet_identity_ok(slot)) return SYS_ECONNRESET;
+		/* The identity test and the send are one step under the network
+		*  lock, so the handle cannot change hands between them. */
+		net_lock();
+
+		if(!sysnet_identity_ok(slot))
+		{
+			net_unlock();
+			return SYS_ECONNRESET;
+		}
 
 		/* TCP_CLOSE_WAIT is not an error to send in: the peer has closed its
 		*  direction and ours is still open, which is a half open connection
 		*  and a legal one. Anything else means the stream is finished. */
 		state = tcp_state(khandle);
 		if(state != TCP_ESTABLISHED && state != TCP_CLOSE_WAIT)
+		{
+			net_unlock();
 			return SYS_ECONNRESET;
+		}
 
 		took = tcp_send(khandle, (const void *)buf, len);
+
+		net_unlock();
+
 		if(took > 0) return took;
 		if(took < 0) return SYS_ECONNRESET;
 
@@ -2419,9 +2369,17 @@ static int sys_recv(struct regs *r)
 		*  peer has merely closed is still listed and still ours, so this does
 		*  not swallow the end of the stream -- tcp.c only frees the slot once
 		*  we close as well. */
-		if(!sysnet_identity_ok(slot)) return SYS_ECONNRESET;
+		net_lock();
+
+		if(!sysnet_identity_ok(slot))
+		{
+			net_unlock();
+			return SYS_ECONNRESET;
+		}
 
 		got = tcp_recv(khandle, (void *)buf, len);
+
+		net_unlock();
 
 		if(got > 0) return got;
 		if(got == TCP_ECLOSED) return 0;
@@ -2466,16 +2424,20 @@ static int sys_close(struct regs *r)
 	int slot;
 	int khandle;
 	int state;
+	int mine;
 
 	slot = sysnet_slot_of((int)r->ebx);
 	if(slot < 0) return SYS_EINVAL;
 
 	khandle = sysnet_conns[slot].khandle;
 
-	if(sysnet_identity_ok(slot))
-	{
-		tcp_close(khandle);
+	net_lock();
+	mine = sysnet_identity_ok(slot);
+	if(mine) tcp_close(khandle);
+	net_unlock();
 
+	if(mine)
+	{
 		start = (uint32_t)timer_get_ticks();
 
 		for(;;)
@@ -2495,7 +2457,9 @@ static int sys_close(struct regs *r)
 		}
 	}
 
+	net_lock();
 	sysnet_conns[slot].used = 0;
+	net_unlock();
 	return 0;
 }
 

@@ -1055,7 +1055,7 @@ static void network_init(void)
 	/* The resolver binds its UDP port here rather than on first use: binding
 	*  is the only thing about it that can fail for a reason worth reporting,
 	*  and a lookup that has to bind first would discover that halfway into a
-	*  command. It asks nobody anything until dns_resolve() is called, and it
+	*  command. It asks nobody anything until dns_lookup() is called, and it
 	*  does not need the address yet -- the DNS server's address comes from
 	*  the DHCP lease, which is obtained later and from the shell. */
 	dns_init();
