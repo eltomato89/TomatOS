@@ -35,12 +35,6 @@
 *  newlib flavour searches last (mk/newlib.mk says why last). */
 #include <tomatos/sys.h>
 
-/* The legacy calls that have no v0.8 number and are not retired: exit,
-*  getpid, brk, getrandom, sysinfo, fsinfo. Their numbers and structures
-*  are still only in the old user/include/syscall.h. When that header goes,
-*  these six need a home in abi.h first; nothing else here uses it. */
-#include "syscall.h"
-
 /* A v0.8 result as POSIX wants it: >= 0 passes through, -TOS_Exxx becomes
 *  errno and -1. The TOS_E* values are newlib's errno values, so there is
 *  nothing to translate. */
@@ -57,10 +51,6 @@ static inline int __tomatos_ret(int r)
 /* Sets errno and answers -1: the shape of every failure decided here
 *  rather than by the kernel. */
 int __tomatos_fail(int err);
-
-/* A legacy SYS_E* code (-1 .. -15, user/include/syscall.h) as errno, and
-*  -1. Only the legacy calls above still answer in those. */
-int __tomatos_sysfail(int sysret);
 
 /* The kernel's stat record into newlib's struct stat, field by field. -1
 *  with EOVERFLOW for a size newlib's 32-bit off_t cannot hold. */

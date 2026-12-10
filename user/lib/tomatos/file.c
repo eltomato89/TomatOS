@@ -261,17 +261,17 @@ char *realpath(const char *restrict path, char *restrict resolved)
 /* statvfs                                                             */
 /* ------------------------------------------------------------------ */
 
-/* There is one mounted volume, and the legacy SYS_FSINFO describes it in
+/* There is one mounted volume, and fsinfo() (abi.h) describes it in
 *  kilobytes and its cluster size; the path is checked to exist and then
 *  answered for that volume. FAT has no inode table, so the file counts are
 *  0, which is what statvfs() reports for "not applicable". */
 static int fill_statvfs(struct statvfs *out)
 {
-	sys_fsinfo fi;
-	int r = sys_statfs(&fi);
+	tos_fsinfo fi;
+	int r = tos_fsinfo_get(&fi);
 	unsigned long unit;
 
-	if(r != 0) return __tomatos_sysfail(r);
+	if(r < 0) return __tomatos_fail(-r);
 
 	unit = fi.cluster_bytes != 0 ? fi.cluster_bytes : 512;
 	memset(out, 0, sizeof *out);

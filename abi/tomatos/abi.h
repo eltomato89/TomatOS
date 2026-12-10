@@ -36,6 +36,11 @@
 *    - one read or write moves at most TOS_IO_MAX bytes, and a short count
 *      is a normal answer, not an error.
 *
+*  A call that returns an address (brk) cannot use "negative is an error":
+*  an address above 2 GiB is negative as an int. It follows Linux instead --
+*  a result from -4095 to -1 is an error, anything else is the address --
+*  and TOS_IS_ERR() tells the two apart.
+*
 *  The legacy calls (0..34, SYS_* in the old headers) keep their own error
 *  codes (-1..-15) and are not described here.
 *
@@ -88,7 +93,16 @@
 #define TOS_SYS_GETPPID       67   /* getppid() -> pid, 0 for the kernel shell  */
 #define TOS_SYS_CLOCK_GETTIME 68   /* clock_gettime(clock, tos_timespec *)      */
 #define TOS_SYS_NANOSLEEP     69   /* nanosleep(const tos_timespec *, tos_timespec *rem) */
-/* 70 .. 79 reserved */
+/* The system itself. The first six came from the legacy block, where they
+*  were 0, 2, 30, 29, 28 and 10, and are here so that every call a program
+*  makes follows one convention -- see "Carried over" below. */
+#define TOS_SYS_EXIT          70   /* exit(status) -- does not return           */
+#define TOS_SYS_GETPID        71   /* getpid() -> pid                           */
+#define TOS_SYS_BRK           72   /* brk(addr or 0) -> the break; TOS_IS_ERR() */
+#define TOS_SYS_GETRANDOM     73   /* getrandom(buf, len) -> bytes, at most TOS_RANDOM_MAX */
+#define TOS_SYS_SYSINFO       74   /* sysinfo(tos_sysinfo *, size) -> bytes     */
+#define TOS_SYS_FSINFO        75   /* fsinfo(tos_fsinfo *)                      */
+/* 76 .. 79 reserved */
 
 /* Sockets */
 #define TOS_SYS_SOCKET        80   /* socket(domain, type, protocol) -> fd      */
@@ -112,7 +126,14 @@
 #define TOS_SYS_WM_MAP        99   /* wm_map(id, tos_wm_map *)                  */
 #define TOS_SYS_WM_UNMAP     100   /* wm_unmap(id)                              */
 #define TOS_SYS_WM_POST      101   /* wm_post(id, const tos_win_event *)        */
-/* 102 .. 111 reserved */
+/* The screen and the console, for the desktop. Carried over from the legacy
+*  block (24, 25, 26, 33, 34) like the system calls at 70. */
+#define TOS_SYS_FB_MAP       102   /* fb_map(tos_fbinfo *) -- the whole screen  */
+#define TOS_SYS_FB_UNMAP     103   /* fb_unmap()                                */
+#define TOS_SYS_INPUT        104   /* input(tos_input_event *, timeout_ms) -> 1 or 0 */
+#define TOS_SYS_CON_READ     105   /* con_read(uint32_t *pos, buf, len) -> bytes */
+#define TOS_SYS_CON_WRITE    106   /* con_write(keys, len) -> keys taken        */
+/* 107 .. 111 reserved */
 
 #define TOS_SYSCALL_MAX      128   /* the table size; numbers above are ENOSYS  */
 
@@ -567,5 +588,104 @@ typedef struct
 	uint32_t pitch;
 	uint32_t format;
 } tos_wm_map;
+
+/* ===========================================================================
+*  Carried over -- the system, the screen, the console
+*
+*  Calls that TomatOS had before v0.8 and that POSIX has no word for: the
+*  break, the kernel's own random numbers, what the system is doing, the
+*  framebuffer and raw input for the desktop, and the console's scroll-back
+*  for the desktop's Terminal. Until v0.8 they were legacy calls 0, 2, 10,
+*  24..26, 28..30, 33 and 34 with the legacy error codes. They are given
+*  numbers in the new blocks (70..75, 102..106) and the new convention --
+*  -TOS_Exxx -- and the kernel answers both numbers from the same handler,
+*  so the structures below are the legacy ones with fixed-width fields:
+*  the same bytes, a name that does not collide with the C library's.
+*  =========================================================================== */
+
+/* brk() and anything else that returns an address: an error is -4095..-1. */
+#define TOS_IS_ERR(rc)       ((uint32_t)(rc) >= (uint32_t)-4095)
+
+#define TOS_RANDOM_MAX       256   /* most bytes one getrandom() returns     */
+
+/* What fb_map() hands back. The pitch is BYTES per row and is not width *
+*  bytes: a card may pad a row. The channel positions are given because 32
+*  bpp is usually but not always 0x00RRGGBB. 32 bytes. */
+typedef struct
+{
+	uint32_t addr;         /* first byte, in the caller's space           */
+	uint32_t size;         /* bytes mapped                                */
+	uint32_t width;        /* pixels                                      */
+	uint32_t height;
+	uint32_t pitch;        /* BYTES per row                               */
+	uint32_t bpp;          /* 32, 24, 16 or 15                            */
+	uint8_t  red_pos;
+	uint8_t  red_size;
+	uint8_t  green_pos;
+	uint8_t  green_size;
+	uint8_t  blue_pos;
+	uint8_t  blue_size;
+	uint8_t  reserved[2];
+} tos_fbinfo;
+
+#define TOS_INPUT_KEY        1
+#define TOS_INPUT_MOUSE      2
+
+/* One thing the user did, for the holder of the screen. 36 bytes. */
+typedef struct
+{
+	uint32_t type;         /* TOS_INPUT_KEY or TOS_INPUT_MOUSE            */
+	uint32_t time_ms;
+	int32_t  x;            /* mouse: where the pointer is now             */
+	int32_t  y;
+	int32_t  dx;           /* mouse: how far it moved this time           */
+	int32_t  dy;
+	uint32_t buttons;      /* mouse: which are down now                   */
+	uint32_t changed;      /* mouse: which changed, 0 for a move          */
+	uint32_t key;          /* key: the character                          */
+} tos_input_event;
+
+/* The mounted volume. Sizes in KIBIBYTES: a byte count in 32 bits stops at
+*  4 GiB. 40 bytes. */
+typedef struct
+{
+	char     type[8];      /* "FAT12" / "FAT16" / "FAT32", empty if none  */
+	char     label[12];    /* the volume label, may be empty              */
+	uint32_t total_kib;
+	uint32_t free_kib;
+	uint32_t cluster_bytes;
+	int32_t  drive;        /* the ATA drive it sits on, -1 if none        */
+} tos_fsinfo;
+
+/* What the kernel is up to. Grows only at the end; the kernel fills in at
+*  most the size it is given and says in .size how much that was. */
+#define TOS_SYSINFO_VERSION  1
+
+#define TOS_NET_CARD         0x01  /* a network card is driven               */
+#define TOS_NET_UP           0x02  /* the stack is configured                */
+#define TOS_NET_ADDRESS      0x04  /* it has an IPv4 address                 */
+#define TOS_NET_DHCP         0x08  /* ... from a DHCP lease                  */
+
+typedef struct
+{
+	uint32_t size;
+	uint32_t version;
+	uint32_t uptime_ms;
+	uint32_t mem_total_kib;
+	uint32_t mem_free_kib;
+	uint32_t heap_used;
+	uint32_t heap_total;
+	uint32_t tasks;
+	uint32_t tasks_blocked;
+	uint32_t syscalls;
+	uint32_t net_flags;    /* TOS_NET_*                                   */
+	uint32_t net_ip;       /* host byte order, 0 if none                  */
+	uint32_t net_mask;
+	uint32_t net_gateway;
+	uint32_t net_dns;
+	char     net_card[16];
+	char     kernel_version[16];
+	char     kernel_build[16];
+} tos_sysinfo;
 
 #endif /* TOMATOS_ABI_H */

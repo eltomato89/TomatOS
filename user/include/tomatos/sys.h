@@ -13,7 +13,8 @@
 *  open(), read() and the rest, which a program may include in the same
 *  file. Three calls share their name with an ABI structure and are called
 *  differently here: stat() is tos_path_stat(), win_create() is
-*  tos_win_open() and wm_map() is tos_wm_map_window(). The numbers, structures and constants come from abi/tomatos/abi.h,
+*  tos_win_open(), wm_map() is tos_wm_map_window(), and sysinfo() and
+*  fsinfo() are tos_sysinfo_get() and tos_fsinfo_get(). The numbers, structures and constants come from abi/tomatos/abi.h,
 *  the one header both the kernel and user space build against; nothing is
 *  copied here.
 *
@@ -234,5 +235,46 @@ static __inline__ int tos_wm_unmap(uint32_t id)
 
 static __inline__ int tos_wm_post(uint32_t id, const tos_win_event *ev)
 { return tos_syscall2(TOS_SYS_WM_POST, (int)id, TOS_P(ev)); }
+
+/* --- carried over: the system, the screen, the console ------------------ */
+
+static __inline__ void tos_exit(int status)
+{
+	tos_syscall1(TOS_SYS_EXIT, status);
+	for (;;) { }               /* not reached: the kernel never returns */
+}
+
+static __inline__ int tos_getpid(void)
+{ return tos_syscall0(TOS_SYS_GETPID); }
+
+/* The break after the call (0 asks for the current one); TOS_IS_ERR() on
+*  the result tells an error from an address. */
+static __inline__ int tos_brk(uint32_t addr)
+{ return tos_syscall1(TOS_SYS_BRK, (int)addr); }
+
+static __inline__ int tos_getrandom(void *buf, uint32_t len)
+{ return tos_syscall2(TOS_SYS_GETRANDOM, TOS_P(buf), (int)len); }
+
+static __inline__ int tos_sysinfo_get(tos_sysinfo *out, uint32_t size)
+{ return tos_syscall2(TOS_SYS_SYSINFO, TOS_P(out), (int)size); }
+
+static __inline__ int tos_fsinfo_get(tos_fsinfo *out)
+{ return tos_syscall1(TOS_SYS_FSINFO, TOS_P(out)); }
+
+static __inline__ int tos_fb_map(tos_fbinfo *out)
+{ return tos_syscall1(TOS_SYS_FB_MAP, TOS_P(out)); }
+
+static __inline__ int tos_fb_unmap(void)
+{ return tos_syscall0(TOS_SYS_FB_UNMAP); }
+
+/* 1 with an event in *out, 0 when timeout_ms passed without one. */
+static __inline__ int tos_input(tos_input_event *out, int timeout_ms)
+{ return tos_syscall2(TOS_SYS_INPUT, TOS_P(out), timeout_ms); }
+
+static __inline__ int tos_con_read(uint32_t *pos, void *buf, uint32_t len)
+{ return tos_syscall3(TOS_SYS_CON_READ, TOS_P(pos), TOS_P(buf), (int)len); }
+
+static __inline__ int tos_con_write(const void *keys, uint32_t len)
+{ return tos_syscall2(TOS_SYS_CON_WRITE, TOS_P(keys), (int)len); }
 
 #endif

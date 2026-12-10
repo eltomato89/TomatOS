@@ -439,16 +439,16 @@ done:
 /* The system                                                          */
 /* ------------------------------------------------------------------ */
 
-/* The kernel's own version and build, from the legacy sysinfo call, which
-*  is where the boot banner gets them too. */
+/* The kernel's own version and build, from sysinfo(), which is where the
+*  boot banner gets them too. */
 int uname(struct utsname *out)
 {
-	sys_sysinfo si;
+	tos_sysinfo si;
 
 	if(out == 0) return __tomatos_fail(EFAULT);
 	memset(out, 0, sizeof *out);
 	memset(&si, 0, sizeof si);
-	sys_info(&si);
+	tos_sysinfo_get(&si, sizeof si);
 
 	strcpy(out->sysname, "TomatOS");
 	strcpy(out->nodename, "tomatos");
@@ -470,7 +470,7 @@ int getpagesize(void)
 *  errno for the ones that have no limit, as POSIX specifies. */
 long sysconf(int name)
 {
-	sys_sysinfo si;
+	tos_sysinfo si;
 
 	switch(name)
 	{
@@ -484,7 +484,7 @@ long sysconf(int name)
 	case _SC_PHYS_PAGES:
 	case _SC_AVPHYS_PAGES:
 		memset(&si, 0, sizeof si);
-		if(sys_info(&si) <= 0) return -1;
+		if(tos_sysinfo_get(&si, sizeof si) <= 0) return -1;
 		return (long)((name == _SC_PHYS_PAGES ? si.mem_total_kib
 		                                      : si.mem_free_kib) / 4);
 	case _SC_HOST_NAME_MAX:    return 64;

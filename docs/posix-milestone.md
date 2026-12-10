@@ -39,7 +39,9 @@ newlib's wherever newlib has the constant, and Linux's where it has none.
 | 64–69 | processes and time | `sysproc.c` |
 | 80–88 | sockets | `syssock.c` |
 | 89–91 | reserved: `bind`, `listen`, `accept` (the SSH milestone) | |
+| 70–75 | carried over: exit, getpid, brk, getrandom, sysinfo, fsinfo | `syscall.c` (adapters on the legacy handlers) |
 | 96–101 | windows | `syswin.c` |
+| 102–106 | carried over: framebuffer, input, console mirror (the desktop) | `syscall.c` (adapters) |
 
 Raw wrappers for user space are in `user/include/tomatos/sys.h`. They are
 named `tos_open()`, `tos_read()` and so on, return the kernel's answer
@@ -124,14 +126,6 @@ checked, small stack frames. In addition:
 
 Collected from the streams' reports, so that nothing gets lost:
 
-- **Calls libtomatos still takes from the legacy header.** exit (0),
-  getpid (2), fsinfo (10), sysinfo (28), getrandom (29) and brk (30) have
-  no `TOS_SYS_*` name yet, so libtomatos includes `user/include/syscall.h`
-  for them. None of them is in the list of calls to retire. Give them names
-  in `abi.h` under their existing numbers, then drop the include.
-- **`isatty()` fallback.** `user/lib/tomatos/syscalls.c` treats a
-  character device as a terminal when TCGETS fails with ENOTTY. The
-  console answers TCGETS since stream B, so the fallback can go.
 - **twin.c.** Move it from `user/lib/twin/` into `user/lib/tomatos/`; that
   directory's wildcard adds it to libtomatos.a.
 - **twin waits by polling.** twin's event wait is a non-blocking read with

@@ -2951,6 +2951,74 @@ static int sys_conwrite(struct regs *r)
 *  SYSCALL_MAX finds a null entry, one at or above it fails the bounds check,
 *  and the null test is what keeps the next number added to syscall.h safe
 *  before it has a handler. */
+/* ------------------------------------------------------------------ */
+/* Carried-over calls under their v0.8 numbers                         */
+/* ------------------------------------------------------------------ */
+
+/* Eleven of the legacy calls have no POSIX counterpart and are still needed:
+*  exit, getpid, brk, getrandom, sysinfo and fsinfo, and the desktop's
+*  framebuffer, input and console mirror. A program built against the C
+*  library calls them under their numbers in the v0.8 blocks (abi.h:
+*  70..75, 102..106) and expects -TOS_Exxx on failure, like every other
+*  call from 40 up. The handlers stay the legacy ones, which a v0.7 program
+*  still reaches under the old numbers; the adapters below only translate
+*  the error codes. The structures are the legacy layouts with fixed-width
+*  names -- the asserts make sure they stay the same bytes. */
+typedef char abi_fbinfo_same[sizeof(tos_fbinfo) == sizeof(sys_fbinfo) ? 1 : -1];
+typedef char abi_input_same[sizeof(tos_input_event) == sizeof(sys_input_event) ? 1 : -1];
+typedef char abi_fsinfo_same[sizeof(tos_fsinfo) == sizeof(sys_fsinfo) ? 1 : -1];
+typedef char abi_sysinfo_same[sizeof(tos_sysinfo) == sizeof(sys_sysinfo) ? 1 : -1];
+typedef char abi_random_same[TOS_RANDOM_MAX == SYS_RANDOM_MAX ? 1 : -1];
+
+/* A legacy result as a v0.8 one: the legacy codes are -1 .. -15, each with
+*  an errno of the same meaning; anything else passes through. */
+static int legacy_errno(int rc)
+{
+	switch(rc)
+	{
+	case SYS_ENOSYS:     return -TOS_ENOSYS;
+	case SYS_EFAULT:     return -TOS_EFAULT;
+	case SYS_ENOENT:     return -TOS_ENOENT;
+	case SYS_EIO:        return -TOS_EIO;
+	case SYS_EINVAL:     return -TOS_EINVAL;
+	case SYS_ENOMEM:     return -TOS_ENOMEM;
+	case SYS_ENETDOWN:   return -TOS_ENETDOWN;
+	case SYS_ETIMEDOUT:  return -TOS_ETIMEDOUT;
+	case SYS_ECONNRESET: return -TOS_ECONNRESET;
+	case SYS_EEXIST:     return -TOS_EEXIST;
+	case SYS_EROFS:      return -TOS_EROFS;
+	case SYS_ENOSPC:     return -TOS_ENOSPC;
+	case SYS_ENODEV:     return -TOS_ENODEV;
+	case SYS_EBUSY:      return -TOS_EBUSY;
+	case SYS_EAGAIN:     return -TOS_EAGAIN;
+	}
+	return rc;
+}
+
+/* brk answers an address, which may be negative as an int, so only the two
+*  codes it can actually fail with are translated -- never an address that
+*  happens to equal one. (Both are tiny negative numbers; no break is ever
+*  within 15 bytes of 4 GiB.) */
+static int carry_brk(struct regs *r)
+{
+	int rc;
+
+	rc = sys_brk(r);
+	if(rc == SYS_EINVAL) return -TOS_EINVAL;
+	if(rc == SYS_ENOMEM) return -TOS_ENOMEM;
+	return rc;
+}
+
+static int carry_getpid(struct regs *r)    { return legacy_errno(sys_getpid(r)); }
+static int carry_getrandom(struct regs *r) { return legacy_errno(sys_getrandom(r)); }
+static int carry_sysinfo(struct regs *r)   { return legacy_errno(sys_sysinfo_call(r)); }
+static int carry_fsinfo(struct regs *r)    { return legacy_errno(sys_statfs(r)); }
+static int carry_fb_map(struct regs *r)    { return legacy_errno(sys_mapfb(r)); }
+static int carry_fb_unmap(struct regs *r)  { return legacy_errno(sys_unmapfb(r)); }
+static int carry_input(struct regs *r)     { return legacy_errno(sys_input(r)); }
+static int carry_con_read(struct regs *r)  { return legacy_errno(sys_conread(r)); }
+static int carry_con_write(struct regs *r) { return legacy_errno(sys_conwrite(r)); }
+
 /*
 *  From v0.8 on every entry names its number, because the table is no longer
 *  one run: the legacy calls 0..34, then the POSIX layer in blocks from 40
@@ -3026,6 +3094,14 @@ static syscall_fn syscall_table[SYSCALL_MAX] =
 	[TOS_SYS_CLOCK_GETTIME] = sys_clock_gettime,
 	[TOS_SYS_NANOSLEEP]     = sys_nanosleep,
 
+	/* the system, carried over: the adapters above */
+	[TOS_SYS_EXIT]          = sys_exit,
+	[TOS_SYS_GETPID]        = carry_getpid,
+	[TOS_SYS_BRK]           = carry_brk,
+	[TOS_SYS_GETRANDOM]     = carry_getrandom,
+	[TOS_SYS_SYSINFO]       = carry_sysinfo,
+	[TOS_SYS_FSINFO]        = carry_fsinfo,
+
 	/* sockets: syssock.c */
 	[TOS_SYS_SOCKET]        = sys_socket,
 	[TOS_SYS_CONNECT]       = sys_sock_connect,
@@ -3043,7 +3119,14 @@ static syscall_fn syscall_table[SYSCALL_MAX] =
 	[TOS_SYS_WM_POLL]       = sys_wm_poll,
 	[TOS_SYS_WM_MAP]        = sys_wm_map,
 	[TOS_SYS_WM_UNMAP]      = sys_wm_unmap,
-	[TOS_SYS_WM_POST]       = sys_wm_post
+	[TOS_SYS_WM_POST]       = sys_wm_post,
+
+	/* the screen and the console, carried over */
+	[TOS_SYS_FB_MAP]        = carry_fb_map,
+	[TOS_SYS_FB_UNMAP]      = carry_fb_unmap,
+	[TOS_SYS_INPUT]         = carry_input,
+	[TOS_SYS_CON_READ]      = carry_con_read,
+	[TOS_SYS_CON_WRITE]     = carry_con_write
 };
 
 /* Returns THE FRAME TO RETURN INTO: the one it was given, or the incoming
@@ -3076,8 +3159,10 @@ struct regs *syscall_handler(struct regs *r)
 	/* SYS_EXIT has elected another task by now (or has already written its
 	*  own error into eax). Writing the result here would clobber the
 	*  incoming task's eax, so the one call that does not return to its
-	*  caller is also the one whose result is not delivered. */
-	if(num == SYS_EXIT)
+	*  caller is also the one whose result is not delivered. It has two
+	*  numbers since v0.8 -- the legacy 0 and TOS_SYS_EXIT -- and both reach
+	*  the same handler, so both have to be recognised here. */
+	if(num == SYS_EXIT || num == TOS_SYS_EXIT)
 		return syscall_switch_to != 0 ? syscall_switch_to : r;
 
 	r->eax = (unsigned int)result;
