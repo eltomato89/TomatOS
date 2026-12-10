@@ -185,11 +185,11 @@
 *  draws a fresh ephemeral port out of 16384 and a fresh unpredictable ISN,
 *  so the four tuple of the next connection is almost certainly different,
 *  and if it is not, the sequence space is. Waiting four minutes to defend
-*  against that would cost one of four connection slots for four minutes,
-*  and a shell that fetches five pages in a row would stall on the fifth.
+*  against that would cost a connection slot for four minutes each, and a
+*  program that fetches nine pages in a row would stall on the ninth.
 *
 *  The slot is not even really spent: TIME_WAIT keeps the control block, but
-*  its buffers are released the moment it is entered -- 12 KB of heap per
+*  its buffers are released the moment it is entered -- 36 KB of heap per
 *  connection is what this wait would otherwise hold hostage -- and
 *  tcp_connect() will reclaim the oldest waiting slot rather than fail. So
 *  ten seconds is what the acknowledgement needs, and nothing has to pay for
@@ -200,7 +200,7 @@
 *  after we have closed our direction. Half open is normal and is exactly
 *  what an HTTP client does, so this has to be generous; it is bounded all
 *  the same, because a peer that never closes would otherwise hold a slot
-*  forever and there are four of them. Thirty seconds is longer than any
+*  forever and there are only TCP_MAX_CONNS of them. Thirty seconds is longer than any
 *  page this machine will fetch takes to arrive. */
 #define TCP_FIN_WAIT2_MS  30000UL
 
@@ -209,6 +209,13 @@
 *  this the slot is released outright. tcp_connect() reclaims one sooner if
 *  it needs to, so this is a tidiness bound and not a resource limit. */
 #define TCP_LINGER_MS     30000UL
+
+/* FIN_WAIT_2 for a connection nobody holds a handle to any more -- see
+*  tcp_disown(). The peer has our FIN and has acknowledged it; the only thing
+*  left to wait for is its own FIN, and nothing that arrives before it can be
+*  read by anybody. Half open is still legal, so the wait is not zero, but it
+*  is not the thirty seconds a caller still reading is given either. */
+#define TCP_ORPHAN_FIN_WAIT2_MS  5000UL
 
 /* The peer's MSS, clamped. A peer that states no MSS option gets 536, which
 *  is what RFC 1122 requires of a receiver that was told nothing. The floor
@@ -273,6 +280,7 @@ typedef struct
     uint32_t snd_wl2;              /* irq:  ack of the last window update   */
     uint32_t snd_fin_seq;          /* task: the sequence our FIN occupies   */
     uint8_t  fin_queued;           /* task: tcp_close() was called          */
+    uint8_t  orphan;               /* task: tcp_disown() -- nobody reads    */
 
     /* Receive sequence space. */
     uint32_t irs;                  /* irq:  the peer's initial sequence     */
@@ -574,8 +582,8 @@ static int tcp_outstanding(const tcp_conn *c)
 *  state that makes a buffer releasable and this runs afterwards.
 *
 *  The two buffers become useless at different moments and are freed at those
-*  moments rather than both at the end, because between them they are 12 KB
-*  and there are four connections:
+*  moments rather than both at the end, because between them they are 36 KB
+*  and there are eight connections:
 *
 *    The send ring is dead once our FIN has been acknowledged. Nothing can
 *    ever be queued after a close and nothing unacknowledged is left, so
@@ -705,7 +713,13 @@ static void tcp_free_slot(tcp_conn *c)
 *  has ended in order to refuse a connection that has not is the wrong way
 *  round. This is what keeps TIME_WAIT from ever being the reason a fetch
 *  fails, and it is why ten seconds of it costs nothing when the machine is
-*  busy: the wait is only ever served out of slack. */
+*  busy: the wait is only ever served out of slack.
+*
+*  An orphan -- closed by its program and finishing the protocol on its own,
+*  see tcp_disown() -- counts as finished for this purpose, whatever state it
+*  is in. Nobody is waiting on it; a peer that still writes to it after the
+*  slot is gone gets a reset from tcp_receive(), which is what it would have
+*  got anyway. */
 static tcp_conn *tcp_alloc_slot(void)
 {
     tcp_conn *best;
@@ -725,7 +739,8 @@ static tcp_conn *tcp_alloc_slot(void)
     for (i = 0; i < TCP_MAX_CONNS; i++)
     {
         if (tcp_conns[i].state != TCP_CLOSED &&
-            tcp_conns[i].state != TCP_TIME_WAIT)
+            tcp_conns[i].state != TCP_TIME_WAIT &&
+            !tcp_conns[i].orphan)
             continue;
 
         age = tcp_ms_since(tcp_conns[i].state_ms);
@@ -1794,6 +1809,19 @@ static void tcp_receive_conn(tcp_conn *c, const tcp_header *th,
     /* --- data ----------------------------------------------------- */
     all_taken = 1;
 
+    /* Data for a connection whose program has closed and gone: there is
+    *  nobody to deliver it to, ever, and acknowledging it would tell the
+    *  peer it arrived. A reset tells it the truth. The segment passed the
+    *  window test above, so at least part of it is new. */
+    if (payload > 0 && c->orphan)
+    {
+        tcp_ctl(c, TCP_RST, 1);
+        tcp_error = "data arrived after the program had closed";
+        tcp_kill(c, 1);
+        tcp_release(c);
+        return;
+    }
+
     if (payload > 0 && (c->state == TCP_ESTABLISHED ||
                         c->state == TCP_FIN_WAIT_1 ||
                         c->state == TCP_FIN_WAIT_2))
@@ -2047,8 +2075,8 @@ static void tcp_poll_conn(tcp_conn *c)
         /* Finished. The slot is kept for a while so that a caller polling
         *  tcp_state() sees TCP_CLOSED and can still read the last of what
         *  arrived; after that it is given back. tcp_connect() takes one
-        *  sooner when it has to. */
-        if (tcp_ms_since(c->state_ms) >= TCP_LINGER_MS)
+        *  sooner when it has to. An orphan has no caller to keep it for. */
+        if (c->orphan || tcp_ms_since(c->state_ms) >= TCP_LINGER_MS)
             tcp_free_slot(c);
         return;
 
@@ -2063,8 +2091,10 @@ static void tcp_poll_conn(tcp_conn *c)
     case TCP_FIN_WAIT_2:
         /* Half open for too long. The peer has our FIN and has acknowledged
         *  it, and is simply never going to close its own direction. Legal,
-        *  and not something four connection slots can wait on forever. */
-        if (tcp_ms_since(c->state_ms) >= TCP_FIN_WAIT2_MS)
+        *  and not something a handful of connection slots can wait on
+        *  forever. */
+        if (tcp_ms_since(c->state_ms) >=
+            (c->orphan ? TCP_ORPHAN_FIN_WAIT2_MS : TCP_FIN_WAIT2_MS))
         {
             tcp_ctl(c, TCP_RST, 0);
             tcp_error = "the peer never closed its half of the connection";
@@ -2239,8 +2269,8 @@ static int tcp_connect_unlocked(uint32_t dst, uint16_t port)
         return TCP_ENOCONN;
     }
 
-    /* Both buffers or neither. 12 KB per connection is the reason they are
-    *  not in .bss: four of them would be 48 KB of image that is resident
+    /* Both buffers or neither. 36 KB per connection is the reason they are
+    *  not in .bss: eight of them would be 288 KB of image that is resident
     *  whether or not anything is connected, and this kernel was shrunk from
     *  341 KB of .bss to 67 KB precisely to stop paying for what it is not
     *  using. */
@@ -2587,6 +2617,99 @@ void tcp_abort(int handle)
     net_lock();
     tcp_abort_unlocked(handle);
     net_unlock();
+}
+
+static void tcp_disown_unlocked(int handle)
+{
+    tcp_conn *c;
+
+    c = tcp_lookup(handle);
+    if (c == 0)
+        return;
+
+    /* Over already, never begun, or with data the program did not read: no
+    *  orderly close to finish. tcp_abort() sends the reset where one is
+    *  due and gives the slot back now. */
+    if (c->state == TCP_CLOSED || c->state == TCP_SYN_SENT ||
+        (c->rcv_buf != 0 && seq_diff(c->rcv_rd, c->rcv_end) > 0))
+    {
+        tcp_abort_unlocked(handle);
+        return;
+    }
+
+    c->orphan = 1;
+    tcp_close_unlocked(handle);
+}
+
+void tcp_disown(int handle)
+{
+    net_lock();
+    tcp_disown_unlocked(handle);
+    net_unlock();
+}
+
+static int tcp_conn_info_unlocked(int handle, uint32_t *readable,
+                                  uint32_t *writable, int *reset)
+{
+    tcp_conn *c;
+    uint32_t r;
+    uint32_t w;
+
+    c = tcp_lookup(handle);
+    if (c == 0)
+        return TCP_ENOCONN;
+
+    r = 0;
+    if (c->rcv_buf != 0)
+        r = seq_diff(c->rcv_rd, c->rcv_end);
+
+    /* The same test tcp_send() makes, so the number is what it would take. */
+    w = 0;
+    if ((c->state == TCP_ESTABLISHED || c->state == TCP_CLOSE_WAIT) &&
+        c->snd_buf != 0 && !c->fin_queued)
+        w = (uint32_t)TCP_SND_BUF - seq_diff(c->snd_una, c->snd_end);
+
+    if (readable != 0)
+        *readable = r;
+    if (writable != 0)
+        *writable = w;
+    if (reset != 0)
+        *reset = c->reset ? 1 : 0;
+
+    return (int)c->state;
+}
+
+int tcp_conn_info(int handle, uint32_t *readable, uint32_t *writable,
+                  int *reset)
+{
+    int r;
+
+    net_lock();
+    r = tcp_conn_info_unlocked(handle, readable, writable, reset);
+    net_unlock();
+
+    return r;
+}
+
+int tcp_busy(void)
+{
+    int busy;
+    int i;
+
+    busy = 0;
+
+    net_lock();
+    for (i = 0; i < TCP_MAX_CONNS; i++)
+    {
+        if (tcp_conns[i].used && tcp_conns[i].state != TCP_CLOSED)
+        {
+            busy = 1;
+            break;
+        }
+    }
+    net_unlock();
+
+    return busy;
 }
 
 static int tcp_state_unlocked(int handle)

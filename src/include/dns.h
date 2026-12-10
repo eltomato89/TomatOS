@@ -95,10 +95,11 @@ extern void dns_lookup_abandon(void);
 extern void dns_release_task(int pid);
 
 /* Drives the retransmission timer and gives up when the attempts are used up.
-*  dns_lookup() calls it on every step, and a caller waiting between steps
-*  calls it too: nothing else moves a lookup forward, since the interesting
-*  failure is the one where no answer arrives at all. Returns the current
-*  state. */
+*  dns_lookup() calls it on every step, and the network's drain task calls it
+*  in between (net.c, NET_TIMER_MS), so a lookup moves on whether or not its
+*  owner is asking -- the interesting failure is the one where no answer
+*  arrives at all, and something has to notice the time passing. Returns the
+*  current state. */
 extern int dns_poll(void);
 
 extern int dns_state(void);

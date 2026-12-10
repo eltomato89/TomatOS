@@ -46,8 +46,14 @@
 
 /* Connections open at once. Each one costs its buffers, and those come from
 *  the heap when it opens rather than from .bss, so this is a limit on
-*  simultaneous use and not a permanent cost. */
-#define TCP_MAX_CONNS      4
+*  simultaneous use and not a permanent cost.
+*
+*  Eight, up from four: a web page is a document plus its pictures and style
+*  sheets, a browser fetches several at once, and connections a program has
+*  closed stay in the table for a while to finish the protocol (FIN, then
+*  TIME_WAIT). The handle packs the index into four bits, so sixteen is the
+*  ceiling this could grow to without touching tcp.c. */
+#define TCP_MAX_CONNS      8
 
 /* The largest segment we will send or advertise. 1460 = the 1500 byte ethernet
 *  MTU less 20 bytes of IP and 20 of TCP header. There is no fragmentation in
@@ -58,9 +64,15 @@
 
 /* Per connection buffers. The send buffer holds what has gone out and is not
 *  yet acknowledged, so it bounds how much can be in flight; the receive buffer
-*  is what the window advertises. Both are heap allocated on connect. */
+*  is what the window advertises. Both are heap allocated on connect.
+*
+*  The receive buffer is 32 KiB, up from 8: the window is the most a peer may
+*  send before it hears from us, so with 8 KiB a transfer across the internet
+*  moved at most 8 KiB per round trip -- 80 KiB/s at 100 ms. 32 KiB is still
+*  below 64 KiB, the largest window a 16-bit field can state, so no window
+*  scaling is needed. Both must stay powers of two (tcp.c checks). */
 #define TCP_SND_BUF     4096
-#define TCP_RCV_BUF     8192
+#define TCP_RCV_BUF     32768
 
 /* The states, in the order a client passes through them. The names are the
 *  ones in RFC 793 because every description of TCP in the world uses them, and
@@ -138,10 +150,34 @@ extern int tcp_close(int handle);
 *  failed rather than ended. */
 extern void tcp_abort(int handle);
 
+/* Closes and lets go: the caller will never use this handle again, and the
+*  stack finishes the close on its own -- our FIN and its retransmissions,
+*  the peer's FIN, TIME_WAIT -- from tcp_poll(). The handle stops resolving
+*  for the caller's purposes at once; the slot is freed when the protocol is
+*  done with it, or taken over by tcp_connect() when it needs one.
+*
+*  Two cases end in a reset rather than a FIN, as on other systems: data the
+*  caller never read is still in the receive buffer, and data arriving
+*  afterwards. Either way there is a peer sending into a connection nobody
+*  will read, and a FIN would tell it the transfer went fine. */
+extern void tcp_disown(int handle);
+
+/* What a program waiting on a connection needs to know without blocking:
+*  the state (returned, or a negative error), bytes tcp_recv() would hand over
+*  now, bytes tcp_send() would take now, and whether the connection ended in
+*  a reset or a refusal rather than an orderly close. Any pointer may be 0. */
+extern int tcp_conn_info(int handle, uint32_t *readable, uint32_t *writable,
+                         int *reset);
+
+/* Non-zero while any connection is in a state whose timers have to run --
+*  anything but CLOSED. The drain task polls faster while it is. */
+extern int tcp_busy(void);
+
 /* Drives every connection's timers: retransmission, the handshake timeout,
-*  TIME_WAIT. Call it regularly while anything is open -- the receive path only
-*  reacts to segments that do arrive, and the interesting failure is the one
-*  where none does. */
+*  TIME_WAIT. The network's drain task calls it whenever it runs and at least
+*  every NET_TIMER_MS while tcp_busy(), and anybody waiting on a connection
+*  may call it too -- the receive path only reacts to segments that do
+*  arrive, and the interesting failure is the one where none does. */
 extern void tcp_poll(void);
 
 extern int tcp_state(int handle);

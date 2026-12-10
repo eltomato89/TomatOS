@@ -17,7 +17,7 @@
 #include "system.h"
 
 #define SYSCALL_VECTOR   0x80
-#define SYSCALL_MAX      32      /* table size, keep in step with the list */
+#define SYSCALL_MAX      48      /* table size, keep in step with the list */
 
 /* Call numbers. Keep them stable, user code encodes them literally.
 *
@@ -44,11 +44,23 @@
 *  rather than asking the shell to do it -- the reason "fetch" is a program on
 *  the disk and not another command compiled into the kernel.
 *
-*  All five BLOCK, with a timeout of their own, and that is a deliberate
-*  simplification: a non-blocking interface would need a way to wait for one of
-*  several things at once, which is a scheduler feature this kernel does not
-*  have. Blocking is honest here because vector 0x80 is a trap gate -- the task
-*  is descheduled while it waits and everything else keeps running.
+*  By default all five BLOCK, with a timeout of their own: the task is
+*  descheduled while it waits (vector 0x80 is a trap gate) and everything else
+*  keeps running. That suits a program that does one thing at a time, like
+*  "fetch".
+*
+*  A program with an event loop -- a window that has to keep answering the
+*  mouse while a page loads -- cannot sit in a call for fifteen seconds, and
+*  this kernel has no call that waits for "a key OR a packet". So such a
+*  program switches its network calls to NOT WAITING with SYS_NETOPT, and then
+*  asks again on every turn of its loop:
+*    - resolve answers from the cache, or starts or continues a lookup and
+*      answers SYS_EAGAIN until there is an address;
+*    - connect sends the SYN and hands back the handle at once; SYS_NETSTATE
+*      says when it is open, or that it was refused;
+*    - send and recv move what they can and answer SYS_EAGAIN instead of
+*      waiting when that is nothing.
+*  close never waits, in either mode: the kernel finishes the close itself.
 */
 #define SYS_RESOLVE     15       /* resolve(name, uint32_t *ip)                */
 #define SYS_CONNECT     16       /* connect(ip, port) -> handle                */
@@ -119,6 +131,14 @@
 *  fault, and every system call that takes a buffer wants it present. */
 #define SYS_BRK         30       /* brk(addr) -> break                         */
 
+/* The network calls' mode, and what a connection is doing -- see the note at
+*  SYS_RESOLVE. SYS_NETOPT sets an option for the calling task alone and
+*  answers its previous value; it is cleared when the task ends. */
+#define SYS_NETOPT      31       /* netopt(option, value) -> previous value    */
+#define SYS_NETSTATE    32       /* netstate(handle, sys_connstate *out)        */
+
+#define SYS_NETOPT_NOWAIT  1     /* 1 = network calls answer SYS_EAGAIN        */
+
 /* Error returns. Negative so a valid result stays distinguishable. */
 #define SYS_ENOSYS       (-1)    /* no such call number                        */
 #define SYS_EFAULT       (-2)    /* argument pointer outside the caller's reach */
@@ -134,6 +154,7 @@
 #define SYS_ENOSPC      (-12)    /* the volume is full                         */
 #define SYS_ENODEV      (-13)    /* there is no framebuffer to map             */
 #define SYS_EBUSY       (-14)    /* another task holds the screen              */
+#define SYS_EAGAIN      (-15)    /* not yet -- nothing to do now, ask again    */
 
 /* ---------------------------------------------------------------------------
 *  Structures crossing the gate
@@ -268,6 +289,22 @@ typedef struct
 	char     kernel_version[16]; /* "0.5"                                    */
 	char     kernel_build[16];   /* build stamp                              */
 } sys_sysinfo;
+
+/* What SYS_NETSTATE hands back about one connection. */
+#define SYS_NET_CONNECTING   1   /* the handshake is under way                 */
+#define SYS_NET_OPEN         2   /* both directions open                       */
+#define SYS_NET_PEER_CLOSED  3   /* the peer has finished sending; ours is open */
+#define SYS_NET_CLOSED       4   /* over: refused, reset, or given up on       */
+
+#define SYS_NET_RESET     0x01   /* flags: it ended in a reset or a refusal    */
+
+typedef struct
+{
+	int32_t  state;              /* SYS_NET_*                                  */
+	uint32_t readable;           /* bytes recv() would hand over now           */
+	uint32_t writable;           /* bytes send() would take now                */
+	uint32_t flags;              /* SYS_NET_RESET                              */
+} sys_connstate;
 
 /* Installs the IDT gate for 0x80 with DPL 3. Call after idt_install(). */
 extern void syscall_install(void);

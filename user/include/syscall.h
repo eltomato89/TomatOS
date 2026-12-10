@@ -58,6 +58,10 @@
 #define SYS_SYSINFO 28       /* sysinfo(sys_sysinfo *out, size) -> bytes    */
 #define SYS_GETRANDOM 29     /* getrandom(buf, len) -> bytes                */
 #define SYS_BRK     30       /* brk(addr) -> the break, or SYS_ENOMEM       */
+#define SYS_NETOPT  31       /* netopt(option, value) -> previous value     */
+#define SYS_NETSTATE 32      /* netstate(handle, sys_connstate *out)         */
+
+#define SYS_NETOPT_NOWAIT 1  /* 1 = network calls answer SYS_EAGAIN         */
 #define SYS_RANDOM_MAX 256   /* most bytes one getrandom call returns       */
 
 /* --- Error returns -- mirror of src/include/syscall.h ------------------- */
@@ -75,6 +79,7 @@
 #define SYS_ENOSPC  (-12)    /* the volume is full                          */
 #define SYS_ENODEV  (-13)    /* there is no framebuffer to map              */
 #define SYS_EBUSY   (-14)    /* another task holds the screen               */
+#define SYS_EAGAIN  (-15)    /* not yet -- nothing to do now, ask again     */
 
 /* --- Structures crossing the gate -- mirror of src/include/syscall.h ----
 *
@@ -198,6 +203,22 @@ typedef struct
 	char          kernel_version[16];
 	char          kernel_build[16];
 } sys_sysinfo;
+
+/* What sys_netstate() says about one connection. */
+#define SYS_NET_CONNECTING   1   /* the handshake is under way                */
+#define SYS_NET_OPEN         2   /* both directions open                      */
+#define SYS_NET_PEER_CLOSED  3   /* the peer has finished sending; ours is open */
+#define SYS_NET_CLOSED       4   /* over: refused, reset, or given up on      */
+
+#define SYS_NET_RESET     0x01   /* flags: it ended in a reset or a refusal   */
+
+typedef struct
+{
+	long          state;             /* SYS_NET_*                             */
+	unsigned long readable;          /* bytes sys_recv() would hand over now  */
+	unsigned long writable;          /* bytes sys_send() would take now       */
+	unsigned long flags;             /* SYS_NET_RESET                         */
+} sys_connstate;
 
 
 /* ------------------------------------------------------------------ */
@@ -388,15 +409,24 @@ static __inline__ int sys_spawn(const char *path, const char *args, int prio)
 
 /* --- Networking --------------------------------------------------------
 *
-*  All five block, each with a timeout of its own. That is deliberate: a
-*  non-blocking interface would need a way to wait for several things at once,
-*  which this kernel's scheduler cannot express. Blocking costs nothing here --
-*  the task is descheduled while it waits and everything else keeps running.
+*  By default all five block, each with a timeout of its own. Blocking costs
+*  nothing here -- the task is descheduled while it waits and everything else
+*  keeps running -- and it is the simplest shape for a program that does one
+*  thing at a time.
+*
+*  A program with an event loop calls sys_netopt(SYS_NETOPT_NOWAIT, 1) once,
+*  and from then on its network calls come back at once: SYS_EAGAIN where
+*  they would have waited, sys_connect() with the handle as soon as the SYN
+*  is out. sys_netstate() says what a connection is doing in between. The
+*  program asks again on its next turn -- there is no call that waits for a
+*  key OR a packet, so the 20 ms tick of sys_input() is the rhythm.
+*
+*  sys_close() never waits, in either mode.
 */
 
 /* Turns a name into an address. Returns 0 and fills in *ip, or a negative
 *  error -- SYS_ENETDOWN when no DNS server is known, which means no lease has
-*  been obtained yet. */
+*  been obtained yet. Not waiting: SYS_EAGAIN until the answer is in. */
 static __inline__ int sys_resolve(const char *name, unsigned long *ip)
 {
 	return syscall2(SYS_RESOLVE, (int)name, (int)ip);
@@ -404,7 +434,9 @@ static __inline__ int sys_resolve(const char *name, unsigned long *ip)
 
 /* Opens a TCP connection and waits for the handshake. Returns a handle, or a
 *  negative error: SYS_ECONNRESET when the peer refused, SYS_ETIMEDOUT when
-*  nothing answered at all. The address is in host order, as everywhere. */
+*  nothing answered at all. The address is in host order, as everywhere.
+*  Not waiting: the handle comes back as soon as the SYN is out, and
+*  sys_netstate() says when the connection is open or that it failed. */
 static __inline__ int sys_connect(unsigned long ip, int port)
 {
 	return syscall2(SYS_CONNECT, (int)ip, port);
@@ -419,17 +451,36 @@ static __inline__ int sys_send(int handle, const void *buf, unsigned long len)
 
 /* Receives. Blocks until something arrives. Returns the number of bytes, or
 *  0 once the peer has closed and everything it sent has been read -- 0 is the
-*  end of the stream, not an error, and a reader stops there. */
+*  end of the stream, not an error, and a reader stops there. Not waiting:
+*  SYS_EAGAIN instead of blocking, so 0 still means only the end. */
 static __inline__ int sys_recv(int handle, void *buf, unsigned long len)
 {
 	return syscall3(SYS_RECV, handle, (int)buf, (int)len);
 }
 
-/* Closes our end. The connection may linger in the kernel afterwards, which is
-*  the protocol working correctly and not a leak. */
+/* Closes our end and gives the handle back at once. The kernel finishes the
+*  close on its own -- the connection may linger in "netstat" for a while,
+*  which is the protocol working correctly and not a leak. Data that was never
+*  read ends it with a reset rather than a FIN. */
 static __inline__ int sys_close(int handle)
 {
 	return syscall1(SYS_CLOSE, handle);
+}
+
+/* Sets one of this program's network options and returns its old value.
+*  SYS_NETOPT_NOWAIT is the only one: 1 makes the network calls answer
+*  SYS_EAGAIN instead of waiting. */
+static __inline__ int sys_netopt(int option, int value)
+{
+	return syscall2(SYS_NETOPT, option, value);
+}
+
+/* What a connection is doing, without waiting: open yet, how much can be read
+*  and written right now, and whether it is over. Returns 0 and fills *out, or
+*  SYS_EINVAL for a handle that is not this program's. */
+static __inline__ int sys_netstate(int handle, sys_connstate *out)
+{
+	return syscall2(SYS_NETSTATE, handle, (int)out);
 }
 
 /* --- Writing files -----------------------------------------------------
