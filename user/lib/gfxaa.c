@@ -1,7 +1,7 @@
 /* TomatOS - drawing from ring 3, with soft edges
 *  Desc: Blending, anti-aliased rounded rectangles, soft shadows, tinted
 *        masks, premultiplied pictures and proportional text, for the
-*        desktop. The hard-edged shapes stay in gfxlib.c.
+*        desktop. The hard-edged shapes stay in gfxdraw.c.
 *
 *  ------------------------------------------------------------------------
 *  Why a desktop needs this file
@@ -9,7 +9,7 @@
 *  What makes a desktop look like one made this decade is almost entirely
 *  partial coverage: a pixel on the curve of a rounded corner that is 40 %
 *  window and 60 % wallpaper, a shadow that fades out over twenty pixels, the
-*  grey fringe on every stroke of every letter. gfxlib.c's shapes cover a
+*  grey fringe on every stroke of every letter. gfxdraw.c's shapes cover a
 *  pixel or they do not. Everything here instead MIXES a colour into the
 *  pixel that is already there, by an amount from 0 to 255, and that one
 *  operation -- blend() below -- is what all of it is built from.
@@ -48,7 +48,7 @@
 *  together) and they are .bss, so they cost RAM at start and nothing on
 *  the disk.
 *
-*  Everything clips to the surface's clip window like gfxlib.c does, by the
+*  Everything clips to the surface's clip window like gfxdraw.c does, by the
 *  same contract: partly outside is drawn in place as far as it reaches,
 *  never shifted, never refused.
 */

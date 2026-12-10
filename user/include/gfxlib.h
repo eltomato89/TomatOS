@@ -170,7 +170,7 @@
 *  that goes into the framebuffer, so a fill writes it and converts nothing.
 *
 *  unsigned INT and not unsigned long, although the two are the same width on
-*  this ILP32 target. The distinction is not pedantry: gfxlib.c casts a pixel
+*  this ILP32 target. The distinction is not pedantry: gfxdraw.c casts a pixel
 *  pointer to this type to store a 32 bpp pixel in one go, and the host test
 *  harness compiles the same file for an LP64 machine, where "unsigned long"
 *  would make that one store write eight bytes and walk into the next pixel.
@@ -403,7 +403,7 @@ extern void gfx_fill_rect(gfx_surface *s, int x, int y, int w, int h,
                           gfx_color colour);
 
 /* Text, from a private copy of the kernel's 8x8 font -- see the table at the
-*  top of gfxlib.c for why it is a copy and not a reference.
+*  top of gfxdraw.c for why it is a copy and not a reference.
 *
 *  scale blows each glyph pixel up into a scale x scale block; 1 is the font's
 *  own size, and it takes a scale because the font is FIXED at 8x8 while the
@@ -445,6 +445,15 @@ extern unsigned char *gfx_row(const gfx_surface *s, int y);
 *  second surface rather than a repaint of the picture. */
 extern void gfx_copy(gfx_surface *dst, const gfx_surface *src,
                      int x, int y, int w, int h);
+
+/* The same with the two places apart: the rectangle (sx, sy, w, h) of src
+*  onto (dx, dy) of dst. Clipped to src and to dst's clip window, and a cut
+*  on either side moves both corners alike, so what is copied lands where it
+*  would have uncut. This is how the desktop shows a program's window: src
+*  is the window's pixel buffer (tomatos/twin.h), dst the canvas, clipped
+*  to the window's body. Same pixel width on both sides, or nothing. */
+extern void gfx_copy_at(gfx_surface *dst, int dx, int dy,
+                        const gfx_surface *src, int sx, int sy, int w, int h);
 
 
 /* ------------------------------------------------------------------ */

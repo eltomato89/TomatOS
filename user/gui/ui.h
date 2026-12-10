@@ -16,7 +16,7 @@
 *  Nothing in here allocates. Every structure is a file scope static in the
 *  module that owns it -- written when the stack was one 4 KiB page and there
 *  was no heap, and still the simplest arrangement for a program whose every
-*  structure has a fixed size. gfxlib.c tells that story.
+*  structure has a fixed size. gfxscreen.c tells that story.
 */
 #ifndef __GUI_UI_H
 #define __GUI_UI_H

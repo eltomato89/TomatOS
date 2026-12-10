@@ -2,7 +2,7 @@
 *  Desc: The 8x16 CP437 glyphs the kernel's framebuffer console draws with,
 *        for the Terminal window, which shows what that console prints.
 *
-*  A COPY of src/video/font8x16.c, for the reason gfxlib.c gives for its
+*  A COPY of src/video/font8x16.c, for the reason gfxdraw.c gives for its
 *  copy of the 8x8 glyphs: this program links against the user libraries
 *  and nothing else, and reaching into src/ would make a ring 3 binary
 *  depend on a kernel object it is not built with.
