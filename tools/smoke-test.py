@@ -148,6 +148,13 @@ DESKTOP_UP = "gui: desktop up"
 #    which proves both the way back and that the shell noticed it.
 PROMPT = "@TomatOS>"
 
+# 8. The address. A kernel task asks for one by DHCP as soon as the card is
+#    up (net_dhcp_task() in src/kernel/main.c) and says so in one line --
+#    QEMU's user network always hands out the same lease, so the line is
+#    known to the letter. Nothing has been typed when it appears: that is
+#    the point of it.
+AUTO_DHCP = "DHCP: 10.0.2.15 from 10.0.2.2, lease"
+
 # What the shell prints when a program it started has ended -- see
 # sys_exit() in src/kernel/syscall.c and the fault handler in isrs.c. Seen
 # before the desktop is up, it means the desktop ended without coming up.
@@ -247,7 +254,9 @@ TERMINAL_COMMANDS = [
 #
 # What each step proves:
 #
-#   dhcp          the card, the driver and the stack: a lease, from QEMU.
+#   dhcp          the lease asked for again by hand, on top of the one the
+#                 DHCP task took at boot: the shell's exchange and the
+#                 task's must not get in each other's way.
 #   /chunked      fetch over plain HTTP/1.1, the body in chunks of growing
 #                 size, so the decoder in user/lib/http/http.c has to put
 #                 the page back together -- the LAST line is the needle.
@@ -996,6 +1005,11 @@ def main():
                  "the image is not one the FAT driver recognises", text)
         print("  ok      : %-14s %s on %s"
               % ("filesystem", match.group(1), match.group(2)))
+
+        # --- the address, asked for at boot -----------------------------
+        text = expect("the address the DHCP task asks for at boot, before "
+                      "anything was typed", AUTO_DHCP)
+        print("  ok      : %-14s %s" % ("dhcp at boot", "10.0.2.15"))
 
         # --- and now make it do something -------------------------------
         for command, expectations in commands:
