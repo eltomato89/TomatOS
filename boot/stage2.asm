@@ -1530,9 +1530,11 @@ s2_msg_disk:    db      "disk error", 13, 10, 0
 s2_msg_unreal:  db      "unreal/a20 check failed", 13, 10, 0
 
 ; The two ways the RAM disk is skipped. Neither halts: the kernel boots on and
-; says what it can and cannot reach. "too big" is almost always junk another
-; operating system wrote onto the stick (an index, a recycle bin) pushing the
-; last used cluster far up the volume; see docs/booting-from-usb.md.
+; says what it can and cannot reach. "too big" means the copy would not end
+; 16 MiB below the top of RAM, or would pass 32 MiB: a machine with little
+; memory, or a volume larger than the one the build makes, filled far up --
+; junk another operating system wrote onto the stick (an index, a recycle
+; bin) moves the last used cluster up too. See docs/booting-from-usb.md.
 s2_msg_rd_fat:  db      "skipped, not FAT16", 13, 10, 0
 s2_msg_rd_big:  db      "skipped, too big", 13, 10, 0
 s2_msg_halt:    db      "halted", 13, 10, 0

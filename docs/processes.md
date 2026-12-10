@@ -28,8 +28,8 @@ Every program started by the kernel gets a `struct proc` (`src/include/proc.h`):
 - the region where its windows' pixel buffers are mapped.
 
 The kernel shell, which runs the Terminal's commands, is a kernel task and
-has no `proc`. A program it starts gets the console on 0, 1 and 2 and `/`
-as its working directory.
+has no `proc`. A program it starts gets the console on 0, 1 and 2 and the
+shell's working directory, which `cd` sets and which starts at `/`.
 
 ## Descriptors
 
@@ -118,9 +118,11 @@ typedef struct {
 
 The program file is held open while it is being loaded, so it cannot be
 deleted or replaced during that time (`EBUSY`). It is not held while the
-program runs. If the file cannot be opened, the kernel falls back to the
-boot module with the same name, so a program can start another one on a
-machine whose disk the kernel cannot read.
+program runs. There is no fallback: until v0.9 the kernel tried a boot
+module of the same name when the file could not be opened, but programs
+are no longer modules. On a machine whose disk the kernel cannot read,
+`/BIN` is on the boot RAM disk like every other file
+([booting-from-usb.md](booting-from-usb.md)).
 
 ### posix_spawn
 
@@ -474,9 +476,11 @@ Two clocks, both counting milliseconds (`src/kernel/timer.c`):
   RTC without a date gives 1970 plus the uptime.
 
 `clock_gettime()` accepts these two clocks and nothing else (`EINVAL`), and
-`clock_getres()` reports 1 ms. `gettimeofday()` and `time()` read the
-realtime clock. `clock()` and `times()` count wall time since the program's
-first call, because the kernel does not account processor time per task.
+`clock_getres()` reports 1 ms. `gettimeofday()` and `time()` read the realtime
+clock. `clock()` and `times()` count wall time since the program's first call.
+Since v0.9 the kernel does charge each tick to the task it interrupted, and
+`ps` shows that time through `kinfo(TOS_KI_TASK)`; `times()` does not use it
+yet.
 
 `nanosleep()` sleeps for at least the requested time, rounded up to whole
 milliseconds. It is never interrupted, so `rem` is always zero. A request

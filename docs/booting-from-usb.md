@@ -7,17 +7,20 @@ BIOS with a working CSM should behave the same — but the BIOS settings below
 are named the way Lenovo names them, and the port advice is about that
 chassis.
 
-Read the section *What a successful boot looks like* before you start, because
-the single most surprising thing about this is that **a correct boot ends with
-no filesystem mounted and `df` reporting nothing**. That is the expected
-outcome on a T430, not a failure, and knowing it in advance saves an hour of
-debugging something that is working.
+Read *The boot RAM disk* before you start, because the single most
+surprising thing about this is that **on a T430 the running kernel cannot
+read the stick it booted from**, and still has every program, font, picture
+and setting on it. It gets them from a copy of the whole volume that stage 2
+put into memory before the kernel started. Everything works on that copy —
+and everything written to it is gone at the next boot. Knowing that in
+advance saves both an hour of debugging and a lost file.
 
 There is no GRUB here and no EFI stub. `build/tomatos_boot.img` carries the
-whole chain itself: stage 1 in the boot sector, stage 2 and a flat kernel and
-the user programs in the FAT volume's reserved sectors, and an MBR partition
-table so that a BIOS is willing to call the stick a hard disk. See *Booting
-without GRUB* in the README for what each of those pieces does.
+whole chain itself: stage 1 in the boot sector, stage 2 and a flat kernel in
+the FAT volume's reserved sectors, the programs and their files in the
+volume proper, and an MBR partition table so that a BIOS is willing to call
+the stick a hard disk. See *Booting without GRUB* in the README for what each
+of those pieces does.
 
 
 ## Writing the stick
@@ -30,34 +33,31 @@ make usb-boot DEV=/dev/sdX
 ```
 
 `make bootdisk` produces `build/tomatos_boot.img`, a 32 MB image, and prints
-the layout as it writes it. A good build ends like this:
+the layout as it writes it. A good build ends like this (the sizes are those
+of one build; yours will differ):
 
 ```
-  IMG     build/tomatos_boot.img  (32 MB, FAT16, 5136 reserved sectors)
+  IMG     build/tomatos_boot.img  (32 MB, FAT16, 1040 reserved sectors)
   BOOT    LBA 0        stage 1  (jump + code, BPB preserved)
   BOOT    off 446  partition 1  active, type 0x0e, LBA 0 + 65520, CHS 0/0/1 - 64/15/63
   BOOT    LBA 1        stage 2  (4608 bytes)
-  BOOT    off 524   s2_kernel_sectors = 552 (stage2.bin itself keeps its 1023 default)
-  BOOT    LBA 17       kernel   (282624 bytes, flat)
-  BOOT    LBA 1040 ..    7 modules, 1751 / 4096 sectors
-  BOOT    off 528   s2_mod_count = 7, off 532  16 x 24 byte table
-  BOOT    7 modules verified against build/*.elf, byte for byte
+  BOOT    off 524   s2_kernel_sectors = 448 (stage2.bin itself keeps its 1023 default)
+  BOOT    LBA 17       kernel   (229376 bytes, flat)
+  BOOT    RAM disk 2948 KiB of 8192 KiB  (sector 0, FATs, root, used data)
   Boot image ready: build/tomatos_boot.img   (BPB intact, 0x55AA present)
 ```
 
-The module area is 4096 sectors, two mebibytes, and two programs fill most of
-what is used of it. `gui` carries its fonts, icons and wallpaper inside the
-program and is some 500 KB; `fetch` is some 240 KB, most of it TLS --
-BearSSL's code and the 113 root certificates it checks a server against.
-The other five programs together are about 150 KB; each links what it uses
-of newlib, the C library, and printing alone costs a program some 20 KB. Test programs such as
-`fputest` are not modules at all; they live in `/BIN` only
-(`USER_DISK_PROGS` in the Makefile).
+The reserved area — LBA 0 to 1039 — is exactly the boot chain. The FAT16
+volume starts behind it and holds everything else: `/BIN` with every
+program, `/SHARE` with the fonts, pictures, texts, app descriptions and TLS
+root certificates, `/ETC` with the settings.
 
-That last-but-one line is worth more than it looks. The build extracts every
-module back out of the finished image by its recorded LBA and length and
-compares it with the ELF it came from, so "the image is not what the module
-table says it is" is a build failure rather than a mystery at the prompt.
+The `RAM disk` line is the one worth reading. It is the size of what stage 2
+will copy into memory on every boot, measured by `tools/fat-extent.sh` the
+way stage 2 measures it, and the build fails if it would pass 8 MiB
+(`RAMDISK_BUDGET` in the Makefile). The budget is about time, not memory:
+every one of those sectors is an int 13h read from the stick, and BIOS reads
+from USB are slow.
 
 ### Finding the right device
 
@@ -114,6 +114,21 @@ table on anything whose first sector is a filesystem; `fdisk` reads the entry
 and prints it. The BIOS is the one consumer whose opinion matters, and it
 looks at bytes 446..509 without asking Linux what it thinks.
 
+### Keep the stick clean
+
+The stick is an ordinary FAT16 volume, and plugging it into another computer
+to copy a file onto it is fine — a file added after the build is copied into
+memory at boot like any other, and the settings in `/ETC/SYSTEM.CFG` are meant
+to be edited that way. But stage 2 copies **up to the last cluster in use**,
+wherever that is, not just the files TomatOS shipped. An operating system that
+writes its own housekeeping onto every stick it sees — a search index, a
+trash folder, `._` resource files — can put a cluster near the end of the
+volume, and then the copy is nearly the whole 32 MB however little is in
+use: ten times the reading at every boot, and that much less memory for
+programs, since a copy on `ram0` is never given back. On a machine with
+little RAM it is also what turns `ramdisk ok` into `ramdisk skipped, too
+big` (see below). Delete such files, or rewrite the stick from the image.
+
 
 ## What the ThinkPad's BIOS has to be set to
 
@@ -150,8 +165,8 @@ is genuinely not being seen, and you are debugging the right problem.
 
 Some BIOS levels also expose `Startup` → `CSM Support`; if it is there, it
 must be **Yes**. The CSM is what provides int 13h, and int 13h is the entire
-mechanism by which stage 1, stage 2, the kernel and all seven modules reach
-memory.
+mechanism by which stage 1, stage 2, the kernel and the copy of the volume
+reach memory.
 
 ### `Security` → `Secure Boot` = **Disabled**
 
@@ -213,6 +228,140 @@ Once the kernel is running, the port makes no difference at all, because the
 kernel drives neither controller. See below.
 
 
+## The boot RAM disk
+
+### Why it exists
+
+**The kernel cannot read the medium it booted from**, for two independent
+reasons, both of them permanent facts about this machine:
+
+- The kernel's `ata.c` speaks **legacy IDE ports** over programmed I/O. The
+  T430's SATA controller runs in AHCI and does not decode those ports at all,
+  so reads return `0xFF` and the driver gives up. There is nothing wrong and
+  nothing to fix by fiddling with the BIOS.
+- The kernel's USB mass storage driver reaches the bus through **UHCI**, and
+  the QM77 chipset has EHCI and xHCI and no UHCI whatsoever. Panther Point
+  dropped it. So the stick the machine just booted from is, to the running
+  kernel, unreachable.
+
+The BIOS has no such trouble — int 13h is how stage 1 and stage 2 got into
+memory in the first place. So stage 2, while int 13h is still callable, reads
+the volume too (`s2_load_ramdisk` in `boot/stage2.asm`) and hands it to the
+kernel as one Multiboot module named `ramdisk`, at physical `0x200000`
+(`RAMDISK_PHYS` in `boot/layout.inc`). It is the same module GRUB's ISO
+(`module /boot/ramdisk.img ramdisk`) and `make run` (`-initrd`) hand over, so
+the kernel has one way of receiving it.
+
+Until v0.8 only the programs made this trip, as one module each, and
+everything else on the stick was out of reach. Since the fonts, pictures,
+texts and settings became files too, the whole volume has to come along, and
+it does.
+
+### What is copied
+
+Not the whole 32 MB: a *compact image* of the volume.
+
+- sector 0, the BPB;
+- both FATs and the root directory;
+- the data area up to the last sector of the **highest cluster in use** —
+  found by scanning FAT #1 downward for the first non-zero entry.
+
+The reserved sectors in between are the boot chain itself, and nobody needs
+a second copy of them; free space past the last used cluster is not copied
+either. With today's volume that is some 3 MB, which int 13h reads in a
+second or two.
+
+Because the end is "last cluster in use" and not "the files TomatOS shipped",
+a file somebody copies onto the stick after the build is in the copy just the
+same — and so is junk another operating system left behind, which is how a
+stick's copy grows (see *Keep the stick clean*).
+
+### Which volume the kernel mounts
+
+The kernel (`src/fs/ramdisk.c`, `rd_init()` and `rd_settle()` in
+`src/kernel/kernel.c`) registers the copy and then looks at every disk it
+*can* reach — IDE drives first, then a USB stick on UHCI. A disk whose sector
+0 has the copy's **serial, label and size** is the boot medium itself,
+readable after all: it is mounted, and the copy's memory goes back to the
+allocator:
+
+```
+Boot RAM disk: hd0 is the boot volume -- 2948 KiB given back
+```
+
+That is what happens under QEMU with the image as an IDE disk, and on a
+machine whose controller runs in legacy IDE mode. A FAT volume with a
+different serial is never mounted while there is a copy: a stray FAT
+partition on the internal disk would otherwise hide the system the machine
+just booted.
+
+When no disk matches — on a T430, always — the copy itself is mounted as
+block device `ram0`:
+
+```
+Filesystem: FAT16 on ram0 (boot RAM disk), … KiB of … KiB free
+  The boot medium is out of reach: changes are lost at reboot
+```
+
+### "Changes are lost at reboot"
+
+That line means exactly what it says. On `ram0` everything works — programs
+run, the desktop draws with its fonts and pictures, `sysconf -w` writes the
+settings file, `cp` and `rm` and Files do what they always do — but all of it
+happens in memory. **Nothing is written back to the stick**, and the next
+boot starts from what is on the stick, not from what the session did. A
+change meant to last — a setting, a file — has to be made on the stick from
+another computer.
+
+`df` says so in two places:
+
+```
+@TomatOS> df
+Filesystem: FAT16 on ram0, label TOMATOS
+  size  … MiB   used  … MiB   free  … MiB   cluster 2048 bytes
+  This is the boot RAM disk: changes are lost at reboot.
+
+Devices:
+  ram0  …  boot RAM disk   mounted -- changes are lost at reboot (… KiB written)
+```
+
+The volume has its full size even though only its used part was loaded: a
+read past the copy returns zeros, and a write there takes a fresh page frame,
+eight sectors at a time. That is the `KiB written` in the device line. To
+keep a busy session from eating every frame, such a write is refused once
+fewer than 2048 frames (8 MiB) are free, and the filesystem reports a full
+disk.
+
+### Size limits, and the two ways stage 2 skips it
+
+Stage 2 prints one line for the RAM disk, between `load` and `vbe`. It is one
+of three:
+
+| Line | Means |
+|---|---|
+| `ramdisk ok` | the copy is in memory and the kernel will get it |
+| `ramdisk skipped, not FAT16` | the volume's sector 0 is not a FAT16 boot sector stage 2 can load: no `0x55AA`, not 512-byte sectors, a FAT32 or FAT12 cluster count. A stick that was reformatted, or written from something other than `tomatos_boot.img` |
+| `ramdisk skipped, too big` | the copy would not fit: it may be at most 32 MiB (`RAMDISK_MAX_BYTES`), and it must end at least 16 MiB below the top of the machine's RAM, so the kernel has room to live |
+
+The 32 MiB cap is more than the shipped 32 MB volume can ever need — its
+copy leaves out the 1040 reserved sectors — so with the image as built,
+`too big` means *not enough RAM*: under about 50 MiB, with a copy grown by
+files from elsewhere (*Keep the stick clean*). On a machine with gigabytes
+it means the stick no longer holds the image's volume, but a larger one
+somebody formatted or grew, with clusters in use past 32 MiB.
+
+**Neither skip stops the boot.** Stage 2 refuses rather than truncates: a cut
+copy would be a FAT whose files read back as zeros, garbage the kernel cannot
+tell from data, whereas a missing copy is a boot message and an empty
+filesystem, which it can. The kernel then comes up with no volume — the
+shell's built-ins (`help`, `taskmgr`, `mem`, `page`) work, and every program
+says it is not found because there is no `/BIN` to look in.
+
+The 8 MiB build budget is a separate, stricter limit: it is what `make
+bootdisk` lets the shipped image grow to, so the boot from a stick stays
+quick. Stage 2 itself accepts a copy up to the 32 MiB above.
+
+
 ## What a successful boot looks like
 
 There are four things on the screen, in this order.
@@ -231,168 +380,103 @@ TomatOS stage2 (hold shift for text mode)
 a20 ok
 e820 ok
 load ok
-mods ok
+ramdisk ok
 vbe
 ```
 
-Each word is printed *before* the step it names and the `ok` after it, so if
-the machine stops here the last word on the screen is the step that failed —
-that is the whole design of the progress output. `vbe` has no `ok`, because a
+Each word is printed *before* the step it names and the result after it, so
+if the machine stops here the last word on the screen is the step that failed
+— that is the whole design of the progress output. `ramdisk` is the slow one
+on a stick: it is where the volume is read. `vbe` has no `ok`, because a
 successful mode set replaces the text screen with a framebuffer and the
 teletype output disappears with it.
 
-The other things that line can say:
+The other things those lines can say:
 
 | Line | Means |
 |---|---|
+| `e820 none` | the BIOS gave no memory map; the kernel falls back to the two sizes int 15h reported. Not fatal |
+| `ramdisk skipped, …` | see *Size limits, and the two ways stage 2 skips it* |
 | `vbe text` | there is no usable VBE at all; the kernel comes up on 80x25 |
 | `vbe safe` | there *is* a usable VBE and you told stage 2 not to use it — you held shift |
-| `mods none` | stage 2 found no module table in its own image. Fine on an image built without programs, a diagnosis on one that was supposed to have them |
 
 **Read the banner once and remember it**, because it is the only place the
 escape hatch is ever advertised, and the day you need it the screen will be
 black. Holding **either shift key down while the machine powers on** makes
 stage 2 skip the VBE mode set entirely and hand the kernel an ordinary 80x25
 text screen. It is sampled from the BIOS keyboard shift-state byte at
-`0040:0017` at the very top of stage 2, before the kernel and the modules are
+`0040:0017` at the very top of stage 2, before the kernel and the volume are
 read, so it catches the state you set up before pressing the power button —
 nobody holds a key for the whole of a USB load. It also **beeps**: the
 confirmation message opens with a BEL, which the BIOS teletype call sounds on
 the PC speaker, and on a machine whose panel shows nothing that beep is the
 entire user interface.
 
-*(These lines are quoted from the message strings in `boot/stage2.asm`,
-confirmed present in the built `build/stage2.bin` with `strings`. They are on
-screen for a fraction of a second before the mode switch wipes them, and I did
-not manage to photograph them in QEMU — several attempts at stepping the guest
-and reading `0xB8000` never caught the window. The shift-held path in
-particular could not be exercised at all: QEMU has no way to hold a key down
-through POST.)*
+*(These lines are quoted from the message strings in `boot/stage2.asm`. They
+are on screen for a fraction of a second before the mode switch wipes them,
+and the shift-held path in particular could not be exercised at all: QEMU
+has no way to hold a key down through POST.)*
 
 ### 3. The kernel
 
-Everything from here on **is** quoted from a real run: the image built by
-`make clean && make all bootdisk` on 2026-09-01, booted as a `usb-storage`
-device behind a `usb-ehci` controller — one of the two shapes a T430 has —
-with the `t430.py` harness. The prompt arrived **1.40 s** after QEMU started.
+`make run-usbboot` boots the image the way a T430 does — from a
+`usb-storage` device behind `qemu-xhci`, with no IDE disk — and the smoke
+test's `--boot usb` run, which CI does on every push, checks it. The lines
+that matter, taken from the kernel's own message formats:
 
 ```
-TomatOS/x86 boot v0.2
-Higher half: kernel 0xC0100000 virt = 0x100000 phys
-Intel Specific Features:
+Boot RAM disk: 2948 KiB, volume TOMATOS XXXX-XXXX
 ...
-Memory map (usable):
-  0x0  639 KiB  type 1
-  0x100000  64376 KiB  type 1
-  Total: 65015 KiB (63 MiB) in 2 regions
-PMM: 65015 KiB usable, 16350 frames of 4 KiB, 15982 free
-VMM: paging on, 16350 pages in 20 tables, page 0 left unmapped
-Framebuffer: RGB 1280x800 32 bpp, pitch 5120, at 0xFD000000 (outside the direct mapping, console active)
-63 MB Memory (65015 KB) in 16350 Frames
-Modules: 8 (hello, ls, cat, fetch, rm, cp, gui, fputest)
-Loading TomatOS/x86
-Loading Driver Components.
+USB: 1x xHCI found, this kernel drives UHCI only
 ...
-Protected Mode Kernel Running.
-PCI: 7 device(s) on 1 bus(es)
-USB: 1x EHCI found, this kernel drives UHCI only
-net: no network card, stack stays down
-eltomato's TomatOS 0.31 [Version 0.31 Build 2011/27/09]
-(c) Copyright 2006-2011 Jens K.hler
-@TomatOS>
+Filesystem: FAT16 on ram0 (boot RAM disk), … KiB of … KiB free
+  The boot medium is out of reach: changes are lost at reboot
+Settings: /ETC/SYSTEM.CFG -- host tomatos, keyboard de, zone CET-1CEST,M3.5.0,M10.5.0/3
 ```
 
-The resolution in the `Framebuffer:` line will be whatever the panel asked
-for, not a fixed number: stage 2 now reads the display's EDID and refuses
-modes larger than the preferred timing it reports, which is why the run above
-came out at 1280x800 rather than the 1920x1080 QEMU's mode list also offers.
-(QEMU's std VGA reports 1280x800 unless it is given `-global VGA.xres=1920
--global VGA.yres=1080`, which `make run-bootdisk` and the smoke test now do.)
-On the T430 expect the panel's own 1366x768 or 1600x900. What matters is that
-the line is there at all.
+**`Boot RAM disk: … KiB, volume …`** comes first, before any driver: the
+kernel found stage 2's copy and it holds a FAT boot sector. The size should
+be the `RAM disk` size `make bootdisk` printed, plus whatever was added to
+the stick since. No such line means stage 2 skipped the copy — scroll up for
+its reason, if the mode switch left any — and `Boot RAM disk: ignored, …`
+means the copy arrived but was unusable.
 
-**The boot no longer stops at that prompt.** Since 0.5 the shell starts the
-desktop as soon as it is up: right after the copyright line it prints
-`Starting the desktop -- Escape returns to the console.`, and a moment later
-the screen shows a menu bar along the top, a dock along the
-bottom and a Welcome window. Nothing above is lost — the console keeps its
-scrollback while the desktop has the screen. Press **Escape**, or click the
-console icon at the right-hand end of the dock, and the console is back with
-everything quoted here and the prompt under it. The rest of this section
-happens at that prompt; `gui` starts the desktop again.
+**`USB: 1x xHCI found, this kernel drives UHCI only`**, or its EHCI twin, is
+the kernel correctly reporting USB hardware that is not hardware this driver
+speaks. It is a limit of the driver, not a fault of the machine, and `lsusb`
+says the same at greater length with the controller's PCI address and ID.
+**If you instead see a UHCI controller, you are not on a T430** — that is the
+QEMU control configuration, and the kernel will mount the stick itself and
+give the copy back.
+
+**`Filesystem: FAT16 on ram0 (boot RAM disk)`** is the line that decides
+whether the machine is usable, and on a T430 it is the expected one: every
+file on the stick is there, and the next line is the warning about
+reboots. `Settings:` follows once `/ETC/SYSTEM.CFG` has been read from it.
+
+The resolution in the kernel's `Framebuffer:` line will be whatever the panel
+asked for, not a fixed number: stage 2 reads the display's EDID and refuses
+modes larger than the preferred timing it reports. (QEMU's std VGA reports
+1280x800 unless it is given `-global VGA.xres=1920 -global VGA.yres=1080`,
+which `make run-bootdisk` and the smoke test do.) On the T430 expect the
+panel's own 1366x768 or 1600x900.
+
+**The boot does not stop at the prompt.** The shell starts what the
+`autostart` setting names — the desktop, by default — as soon as it is up,
+with `Starting the desktop -- its Terminal is this shell, and Escape` /
+`returns to the console.`, and a moment later the screen shows a menu bar, a
+dock and a Welcome window. Nothing above is lost — the console keeps its
+scrollback while the desktop has the screen. Press **Escape** and the console
+is back with the boot log and the prompt under it; `gui` starts the desktop
+again.
 
 The desktop adapts to the mode rather than needing 1920x1080: at 1366x768
-the windows open smaller relative to the screen and on a small one they
-overlap more, but everything is reachable. Without a mounted volume there is
-simply no disk icon on the desktop, and Files says there is no volume.
-
-A boot that must not start the desktop — to read the log with nothing in the
-way, say — is a shift-held boot (text mode never starts it, there is nothing
-to draw on), or the GRUB ISO's second menu entry, which passes `nogui`.
-
-Three lines are the ones to read.
-
-**`USB: 1x EHCI found, this kernel drives UHCI only`.** On a T430 expect this
-or its xHCI twin, `USB: 1x xHCI found, this kernel drives UHCI only`. This is
-the kernel correctly reporting that there is USB hardware present and it is
-not hardware this driver speaks. It is a limit of the driver, not a fault of
-the machine, and `lsusb` will say the same thing at greater length along with
-the PCI address and ID of the controller it found. **If you instead see
-`USB: UHCI, 2 root port(s)`, you are not on a T430** — that is the QEMU
-control configuration.
-
-**`Modules: 7 (hello, ls, cat, fetch, rm, cp, gui)`.** This is the line
-that decides whether the machine is usable. Those seven programs were read off the
-stick by *stage 2*, through int 13h, while the BIOS was still available, and
-handed to the kernel as Multiboot modules — exactly the way GRUB would have.
-They are the only commands the machine will have. A count lower than seven, or
-`Modules: 0`, means stage 2's module table and the sectors disagree, and the
-place to look is the `make bootdisk` output quoted at the top of this
-document.
-
-**`df` says nothing is mounted**, and *this is the correct outcome*:
-
-```
-@TomatOS> df
-Filesystem:
-  Nothing is mounted -- no path can be read.
-Drives the ATA driver found:
-  None. Either no controller answered or nothing is attached
-  to it -- booting without a disk is a normal case here.
-```
-
-Two independent reasons, both of them permanent facts about this machine:
-
-- The kernel's `ata.c` speaks **legacy IDE ports** over programmed I/O. The
-  T430's SATA controller runs in AHCI and does not decode those ports at all,
-  so reads return `0xFF` and the driver gives up. There is nothing wrong and
-  nothing to fix by fiddling with the BIOS.
-- The kernel's USB mass storage driver reaches the bus through **UHCI**, and
-  the QM77 chipset has EHCI and xHCI and no UHCI whatsoever. Panther Point
-  dropped it. So the stick the machine just booted from is, to the running
-  kernel, unreachable.
-
-**The kernel cannot read the medium it booted from.** That is the entire
-reason the modules exist. A version of this that expected to find `/BIN` on
-the stick would come up on a T430 with a shell and no commands at all — which
-is exactly what happened during development, and why `boot/layout.inc` spends
-a page explaining it.
-
-So on the real machine, `ls` and `cat` will *run* and then correctly tell you
-there is no filesystem:
-
-```
-@TomatOS> ls
-ls: no filesystem is mounted.
-    Either no disk was found or nothing on it could be read --
-    booting without a disk is a normal case here, not a fault.
-    "df" shows what the drivers did find.
-Task 3 exited with status 1
-```
-
-That message is printed by the ring 3 program `ls`, which was loaded from a
-module, given its own address space and run. Seeing it is *proof the module
-mechanism works*, not evidence that something is broken.
+the windows open smaller relative to the screen and overlap more, but
+everything is reachable. A boot that must not start the desktop — to read the
+log with nothing in the way, say — is a shift-held boot (text mode never
+starts it, there is nothing to draw on), `autostart = none` in
+`/ETC/SYSTEM.CFG` (see [configuration.md](configuration.md)), or the GRUB
+ISO's second menu entry, which passes `nogui`.
 
 ### 4. Something that actually does something
 
@@ -401,25 +485,14 @@ mechanism works*, not evidence that something is broken.
 ```
 @TomatOS> hello
 Hello from user space! This is a real ELF with its own address space.
-  pid       : 2
-  argc      : 1
-  argv[0]   : hello
-  uptime    : 16599 ms since boot
-  ticking   : ..........
-  slept     : 2002 ms (asked for 2000 ms)
+  ...
 Goodbye - exiting with status 42.
-Task 2 exited with status 42
 ```
 
-Note `argv[0] : hello`, lower case and without an extension. That is the
-module's name from stage 2's table. When the same program is loaded from a FAT
-volume instead, `argv[0]` reads `HELLO.ELF` — the 8.3 name off the disk. So
-that one field tells you, at a glance, which of the two paths the program came
-down, and on a T430 it must read `hello`.
-
-`help` lists what is available, `ps` shows the modules, and `mem`, `page`,
-`taskmgr` and `gfx -i` all work — they are in the kernel and need no
-filesystem.
+That program was read off `/BIN/HELLO.ELF` on `ram0` — off the copy stage 2
+made — given its own address space and run. `df` shows `ram0` mounted, `ls
+/bin` lists every program, and `help` lists the shell's built-ins and the
+programs in `/BIN`. See [commands.md](commands.md) for what each is.
 
 
 ## When it does not work
@@ -445,7 +518,7 @@ Now it is about how the CSM classifies the device, not about boot mode.
 1. In F12, look at **which heading** the stick is listed under. `USB HDD` is
    what the partition table is there to produce. `USB FDD` means the CSM
    decided it is a floppy; that should still boot, because stage 1 stashes
-   whatever `DL` the BIOS handed it (`mov [drive], dl`, `boot/stage1.asm:73`)
+   whatever `DL` the BIOS handed it (`mov [drive], dl` in `boot/stage1.asm`)
    and reloads it before every int 13h call rather than assuming `0x80` — but
    this specific case has never been exercised on real hardware, because QEMU
    always presents a `usb-storage` device as a hard disk.
@@ -470,7 +543,7 @@ Now it is about how the CSM classifies the device, not about boot mode.
 
 **This is the most likely way a fully working boot looks like a hang.** The
 first thing to do is not to reboot but to get the picture back, and there is
-now a one-key way to do that.
+a one-key way to do that.
 
 **Power the machine off, hold either shift key down, and switch it back on.**
 Keep it held until you hear a beep or see text. Stage 2 samples the BIOS
@@ -482,16 +555,15 @@ in the same gesture.
 
 Why this happens at all: `boot/vbe.inc` does not request a particular mode. It
 enumerates whatever the video BIOS lists, scores each one, and takes the
-winner. It now also reads the display's EDID with `int 10h AX=4F15h` and
-refuses any mode larger than the preferred timing the panel reports — which is
-the right fix and is why the QEMU run above came out at 1280x800 instead of
-1920x1080. But an Intel HD 4000 legacy VBIOS lists 1920x1080 because the
-machine has VGA and DisplayPort outputs that can drive it, the internal LVDS
-panel is 1366x768 or 1600x900 and cannot, and the EDID is exactly the thing a
-machine in this state is most likely to be lying about or not providing at
-all. When that happens `4F02h` succeeds, the kernel boots perfectly, and the
-panel shows black or an "input not supported" message. The shift hatch exists
-because the EDID filter cannot be trusted to save every machine.
+winner. It also reads the display's EDID with `int 10h AX=4F15h` and refuses
+any mode larger than the preferred timing the panel reports. But an Intel HD
+4000 legacy VBIOS lists 1920x1080 because the machine has VGA and DisplayPort
+outputs that can drive it, the internal LVDS panel is 1366x768 or 1600x900
+and cannot, and the EDID is exactly the thing a machine in this state is most
+likely to be lying about or not providing at all. When that happens `4F02h`
+succeeds, the kernel boots perfectly, and the panel shows black or an "input
+not supported" message. The shift hatch exists because the EDID filter cannot
+be trusted to save every machine.
 
 Two more things worth trying in the same session:
 
@@ -515,34 +587,37 @@ the console for as long as the program is still reading the keyboard. If
 Escape does nothing, power off and boot with shift held, which never starts
 it.
 
-If the screen went black **before** `vbe`, so you saw `a20`/`e820`/`load` and
-then nothing, that is not the video path. Read the last word printed: it names
-the step that did not finish. `load` stopping means `disk error` from stage 2
-— the BIOS stopped answering int 13h partway through the kernel, which points
-at the port or the stick, not at the kernel.
+If the screen went black **before** `vbe`, so you saw `a20`/`e820`/`load`/
+`ramdisk` and then nothing, that is not the video path. Read the last word
+printed: it names the step that did not finish. `load` or `ramdisk` followed
+by `disk error` (stage 2 halts there, after retrying) means the BIOS
+stopped answering int 13h partway through the kernel or the volume, which
+points at the port or the stick, not at the
+kernel. A `ramdisk` that takes much longer than a few seconds is a slow stick
+or a copy grown by junk files.
 
 ### It boots to a prompt, but there are no commands
 
-Look at the `Modules:` line in the scrollback.
+Typing `ls` says *Unknown command* and `help` lists no programs under
+`/BIN`. The kernel has no volume. Scroll up in the boot log:
 
-- **`Modules: 0`, or fewer than eight.** Stage 2 did not load them. The build
-  cross-checks the module table against the image, so a mismatch here is
-  almost certainly a stick that was written from a stale image or written
-  incompletely — rebuild with `make bootdisk` and rewrite. If the count is
-  right in the build output and zero on the machine, stage 2 read the module
-  sectors and got something else back, which is an int 13h problem: try the
-  other port and a different stick.
-- **`Modules: 8` and typing `hello` still says command not found.** Then the
-  modules loaded but were destroyed afterwards. This has happened once, and it
-  is documented in `boot/layout.inc`: the modules used to be loaded at
-  `0x140000`, which is inside the kernel's `.bss`, and the kernel wiped five
-  of the seven while zeroing it. They now go to `MODULES_PHYS = 0x200000` and
-  the build refuses an image whose modules would land below the kernel's real
-  end computed from its ELF program headers. If you see this, that check has
-  been defeated somehow — report the `Modules:` line and the kernel's
-  `PMM: bitmap at …` line together.
-- **`ls` says "no filesystem is mounted".** That is not this fault. That is a
-  program that ran correctly. See *What a successful boot looks like*.
+- **No `Boot RAM disk:` line at all.** Stage 2 did not hand over a copy. Boot
+  again and watch its `ramdisk` line, or hold shift so the text stays on
+  screen: `skipped, too big` means the machine has too little RAM for the
+  copy (*Keep the stick clean*) or the stick holds a larger volume than the
+  image's;
+  `skipped, not FAT16` means the stick is not the image any more — rewrite
+  it.
+- **`Boot RAM disk: ignored, …` or `… too short to hold a volume`.** The
+  copy arrived but is not a FAT volume. With stage 2 that should not happen;
+  rebuild with `make bootdisk` and rewrite the stick.
+- **`Filesystem: none (the boot RAM disk would not mount: …)`.** The copy
+  looked like FAT in its boot sector and was not one past it; the reason is
+  in the parentheses. Rewrite the stick.
+- **`Boot RAM disk: … is the boot volume -- … KiB given back`**, and still no
+  programs. The kernel found a disk it can read with the same serial, label
+  and size and mounted that instead of the copy. On a T430 it cannot have
+  been the stick; report the line.
 
 ### It boots, but the keyboard does nothing
 
@@ -562,9 +637,10 @@ the status bar at the top right of the screen.**
 - **No status bar at all** — you are probably in text mode (`vbe text` or
   `vbe safe` in stage 2's output) or the console never came up. Different problem.
 
-The layout is German (`src/drivers/input/`, the kernel's own scancode table),
-which is decided by the kernel and not by the BIOS or by QEMU's `-k`, so it is
-the same table on the real machine as in every test here.
+The keys typing the wrong characters is a different matter: the layout is the
+`keyboard` setting in `/ETC/SYSTEM.CFG`, `de` unless it says `us`, and the
+kernel decides it, not the BIOS. `sysconf keyboard us` switches for the
+session; see [configuration.md](configuration.md).
 
 
 ## What is still untested, and can only be tested on the laptop
@@ -601,9 +677,12 @@ cannot be from here:
    above that, and stage 2 truncates cleanly rather than overrunning. What was
    *not* tested is a region **above 4 GiB**, which a 8 or 16 GB T430 will
    report: `qemu-system-i386` clamps low memory at about 3071 MiB and never
-   presented such an entry in any run here.
-6. **An external USB keyboard against the firmware's SMM PS/2 emulation.**
-7. **The FAT16 volume on the stick.** It is known good — the UHCI control run
-   mounts it and reports `32040 KiB of 32160 KiB free` — but on a T430 nothing
-   will ever read it, so it is 32 MB of correct, unreachable filesystem
-   waiting for an EHCI or xHCI driver.
+   presented such an entry in any run here. Stage 2 checks the RAM disk
+   against the RAM size only, not against the map; the kernel gives back only
+   what the map calls available when it releases the copy, but a reserved
+   range between 2 and 34 MiB that stage 2 copies over has not been seen.
+6. **How long the `ramdisk` step takes on the real CSM.** Under QEMU the copy
+   is read in a second or two; a 2012 CSM reading a USB stick through int 13h
+   may be several times slower. The 8 MiB build budget is a guess at what
+   stays bearable.
+7. **An external USB keyboard against the firmware's SMM PS/2 emulation.**

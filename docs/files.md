@@ -38,11 +38,26 @@ exactly the file the kernel would open.
 | Empty path | | `ENOENT` |
 | Pointer the program cannot read | | `EFAULT` |
 
-There is one volume and `/` is its root. There is no `/dev`, `/tmp` or
-`/etc`. Programs live in `/BIN`, under their 8.3 names (`HELLO.ELF`). The
-Terminal runs a program in `/BIN` by its name, long or short, in any case
-and with or without `.elf`, and any other program by its path from the
-root (`/fstest/mytool.elf`, or `/fstest/mytool`, which gets `.ELF` added).
+There is one volume and `/` is its root. There is no `/dev` or `/tmp`. The
+volume the system ships is laid out like this, every name upper-case 8.3:
+
+| Directory | What | Whose |
+|---|---|---|
+| `/BIN` | the programs, under their 8.3 names (`HELLO.ELF`) | the system's |
+| `/SHARE` | `DOCS`, `FONTS`, `IMAGES`, `LANG/EN`, `LANG/DE`, `APPS`, `TLS`: what ships with the programs | the system's; an update replaces it |
+| `/ETC` | `SYSTEM.CFG`, `DESKTOP.CFG`, optionally `TLS/CACERTS.PEM` | the user's; an update never touches it |
+
+[configuration.md](configuration.md) describes `/ETC`,
+[graphics.md](graphics.md) the fonts, pictures and texts, and
+[desktop.md](desktop.md) the app files. The volume may be the disk itself or
+the boot RAM disk, a copy in memory whose changes are lost at reboot; `df`
+says which ([booting-from-usb.md](booting-from-usb.md)).
+
+The Terminal runs a program in `/BIN` by its name, long or short, in any
+case and with or without `.elf`, and any other program by its path — from
+the root when it starts with `/`, otherwise from the shell's working
+directory (`/fstest/mytool.elf`, or `fstest/mytool` from `/`, which gets
+`.ELF` added).
 
 **The working directory.** `chdir()` checks that the directory exists and
 is one, then stores the normalised path in the process. Nothing is held
@@ -51,7 +66,8 @@ be renamed or removed, and that program's relative paths then fail with
 `ENOENT`, as they do on Unix for a removed working directory. `getcwd()`
 returns the stored string, so it never contains `.` or `..`. A spawned
 program inherits its parent's working directory. A program started from the
-Terminal starts in `/`.
+Terminal starts in the shell's working directory, which `cd` changes and
+`pwd` prints.
 
 ## Opening a file
 
@@ -387,8 +403,8 @@ mounted again.
   FAT's own limit is 4 GiB - 1 (`EFBIG`).
 - 128 files open system-wide, 256 open file descriptions, 32 descriptors
   per program.
-- Timestamps follow the zone compiled into the kernel, not the program's
-  `TZ`.
+- Timestamps follow the kernel's zone, the `timezone` setting, not the
+  program's `TZ`.
 - FAT's read-only attribute is the only permission. Every program runs as
   root, and `access()` answers from the owner's bits in `st_mode`: `W_OK`
   fails with `EACCES` for a read-only file, as writing it would.

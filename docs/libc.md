@@ -100,16 +100,17 @@ without a warning.
 
 ## Writing a program
 
-A program lives in `user/<name>/` and is listed by name, either in a
-Makefile fragment of its own:
+A program lives in `user/<name>/` and is listed by name in `USER_PROGS`,
+in a Makefile fragment of its own or in the Makefile's list:
 
 ```make
 # mk/myprog.mk
-USER_DISK_PROGS += myprog
+USER_PROGS += myprog
 ```
 
-or in `USER_PROGS` in the Makefile, if it is to be a boot module as well
-as a file in `/BIN`. Nothing else is needed.
+Nothing else is needed: it goes into `/BIN` on the volume, and a machine
+that cannot read its boot medium gets it with the rest of the volume, as
+the boot RAM disk ([booting-from-usb.md](booting-from-usb.md)).
 
 Every `.c` file in `user/myprog/` is compiled, and the program is linked:
 
@@ -118,7 +119,8 @@ crt0.o  your objects  [USER_LIBS_myprog]  --start-group libtomatos.a libc.a libm
 ```
 
 `USER_LIBS_myprog` is empty unless the fragment sets it to one of the
-libraries `mk/gfx.mk` and `mk/net.mk` build, such as `$(LIBGFX_A)`.
+libraries `mk/gfx.mk`, `mk/apps.mk` and `mk/net.mk` build, such as
+`$(LIBGFX_A)`, or `$(LIBTK_A) $(LIBGFX_A)` for a desktop app.
 
 The link uses `user/user.ld` and `--gc-sections`, so only what is called
 ends up in the program. The program is then stripped like every other one.
@@ -141,8 +143,10 @@ standard says they are. Headers are searched in this order:
    `<tomatos/sys.h>` has the raw kernel calls (`tos_open()` and so on),
    which return `-errno` and set no `errno`, for code that wants them;
    `<tomatos/twin.h>` is the window library ([windows.md](windows.md)),
-   and `gfxlib.h`, `http.h` and `tls.h` go with the libraries in
-   `mk/gfx.mk` and `mk/net.mk`.
+   `conf.h` and `strtab.h` read settings and translated texts
+   ([configuration.md](configuration.md), [graphics.md](graphics.md)),
+   and `gfxlib.h`, `tk.h`, `http.h` and `tls.h` go with the libraries in
+   `mk/gfx.mk`, `mk/apps.mk` and `mk/net.mk`.
 3. `user/libc-include/`: the additions listed above.
 4. newlib's headers.
 5. GCC's own headers (`stddef.h`, `stdarg.h`, intrinsics).
@@ -160,16 +164,17 @@ The figures are with GCC 13.3, stripped:
 | the same with `%s %d %f` | 45 KB |
 | `nltest`, which uses most of the library | 138 KB |
 
-The floating point formatter is most of the difference. The boot module
-area is 2 MiB, so test programs and large ports belong on the disk
-(`USER_DISK_PROGS`).
+The floating point formatter is most of the difference. Every byte in
+`/BIN` is also a byte stage 2 reads into the boot RAM disk on every boot
+from a stick, and the build refuses an image whose RAM disk passes 8 MiB,
+so size still matters.
 
 The formatter comes with any `printf` that GCC does not turn into `puts`,
 `%f` or not: newlib's `vfprintf` is one function. A program that prints no
 floating point can call newlib's integer-only `iprintf()`, `fiprintf()` and
 `sniprintf()` instead. They take every other conversion, `%lld` included,
-and leave about 22 KB out. The commands in the module area (`hello`, `ls`,
-`cat`, `rm`, `cp`) do; `hello` is 25 KB that way.
+and leave about 22 KB out. The small commands (`hello`, `ls`, `cat`, `rm`,
+`cp`, `ps`, `df` and most of the others) do; `hello` is 25 KB that way.
 
 ## What is supported
 
@@ -230,7 +235,7 @@ side behaves is in [files.md](files.md), [processes.md](processes.md),
 
 ## Porting a program
 
-1. Add `mk/<name>.mk` with `USER_DISK_PROGS += <name>`, and put the
+1. Add `mk/<name>.mk` with `USER_PROGS += <name>`, and put the
    sources in `user/<name>/`. If the program has its own `config.h`, start
    from the Linux one and turn off what is listed above.
 2. Replace `fork()` followed by `exec*()` with `posix_spawnp()`, and
@@ -239,11 +244,13 @@ side behaves is in [files.md](files.md), [processes.md](processes.md),
    `SIGWINCH`. None of these is ever delivered. Pass `MSG_NOSIGNAL` to
    `send()` if the code expects it.
 4. File names are FAT names: case-insensitive, at most 255 characters,
-   paths at most 1024 bytes. There is no `/tmp`, `/etc` or `/dev`. `HOME`
-   is `/`.
+   paths at most 1024 bytes. There is no `/tmp` or `/dev`; `/ETC` holds
+   the system's settings and `/SHARE` what ships with it
+   ([configuration.md](configuration.md)). `HOME` is `/`.
 5. Time: `time_t` is 64 bits, `clock_gettime` has millisecond resolution,
-   and the zone comes from `TZ`. crt0 and the shell set it to the rule the
-   kernel's clock follows (`CET-1CEST,M3.5.0,M10.5.0/3`).
+   and the zone comes from `TZ`. The shell sets it from the `timezone`
+   setting, the rule the kernel's clock follows, and crt0 asks the kernel
+   for it when a program was started without one.
 6. Check sizes with `size build/debug/<name>.elf`. If a program is larger
    than expected, `ld --print-gc-sections` shows what was dropped, and a
    map file (`-Map`) shows what was kept and why.

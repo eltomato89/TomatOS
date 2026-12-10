@@ -28,7 +28,7 @@ the last line wins. The file may be at most 4 KiB.
 | `autostart` | `gui` | The command line started before the first prompt when the machine has a framebuffer to put a desktop on; `none` for nothing. `nogui` on the kernel command line still wins. |
 | `network` | `dhcp` | `dhcp`, `static` or `off`. |
 | `address` | | With `network = static`: this machine's address. Required; without it the kernel uses DHCP and says so. |
-| `netmask` | | With `network = static`. |
+| `netmask` | | With `network = static`. Required, and a run of ones followed by zeros; without a usable one the kernel uses DHCP and says so. |
 | `gateway` | | With `network = static`. |
 | `dns` | | With `network = static`: the name server. |
 
@@ -58,7 +58,9 @@ line:
 - A missing file prints `Settings: no /ETC/SYSTEM.CFG -- the defaults`.
 - A file larger than 4 KiB, a directory of that name, or a file that cannot
   be read prints one `config:` line and the defaults stand.
-- `network = static` without an `address` falls back to DHCP with a line.
+- `network = static` without an `address` falls back to DHCP with a line,
+  and so does one without a usable `netmask`
+  (`Network: /ETC/SYSTEM.CFG has no usable netmask -- asking DHCP instead`).
 
 ### The environment
 

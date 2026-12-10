@@ -1,16 +1,24 @@
 # TomatOS
 
 A 32-bit x86 hobby kernel (Multiboot 1) — preemptive scheduler, VGA text
-console, PS/2 keyboard with German layout, PIT timer, CMOS clock, physical
-frame allocator, kernel heap, paging, ring 3 with system calls, per-task
-address spaces, loadable programs, an ATA driver with a FAT12/16/32
-filesystem that reads and writes long file names, VGA graphics, a framebuffer
+console, PS/2 and USB keyboards with a German or US layout, PIT timer, CMOS
+clock, physical frame allocator, kernel heap, paging, ring 3 with system
+calls, per-task address spaces, loadable programs, an ATA driver with a
+FAT12/16/32 filesystem that reads and writes long file names, a framebuffer
 console in whatever mode the display will take, its own GRUB-free boot chain
 that starts from a USB stick, and a small shell. Programs see a POSIX subset —
 file descriptors, processes, a terminal, TCP sockets, `poll()` — through
 newlib, a complete C library, and can put up windows of their own on a
 desktop that runs in ring 3. Originally written between 2006 and 2011, ported
 to a current Linux toolchain in 2026.
+
+**v0.9 made the system a set of files.** The commands that used to be built
+into the kernel shell are programs in `/BIN`, and so are the desktop's apps;
+the fonts, pictures and texts are files under `/SHARE`; the settings —
+host name, time zone, keyboard, language, network — are `/ETC/SYSTEM.CFG`.
+A machine whose boot medium the kernel cannot read still gets all of it,
+because stage 2 hands the kernel a copy of the whole volume as a RAM disk.
+An update can replace `/BIN` and `/SHARE` without touching a line in `/ETC`.
 
 ## Requirements
 
@@ -88,6 +96,13 @@ reads back what the guest wrote — a long name the kernel created has to be a
 long name to a tool that knows nothing of TomatOS — and the last step hands
 the whole volume to `fsck.fat -n`.
 
+`--boot usb` boots the same image a second way: as a USB stick behind an
+xHCI controller and with no IDE disk, which is how a ThinkPad T430 boots it.
+The kernel cannot reach that stick and runs on the RAM disk stage 2 loaded,
+so this run is the one that proves a machine like that has every file —
+and that the stick comes back unchanged. CI runs both, `--boot ide` (the
+default) first.
+
 ## Running under QEMU
 
 ```sh
@@ -100,13 +115,21 @@ terminal. That path has no framebuffer, so it ends at the shell prompt;
 `make run-bootdisk` boots the way a real machine does and ends in the
 desktop (see *A desktop in ring 3* below).
 
-The shell's own commands are `help`, `taskmgr`, `start`, `mem`, `page`,
-`user`, `ps`, `exec`, `df`, `gfx`, `mouse`, `lspci`, `lsusb`, the network
-commands (`ifconfig`, `dhcp`, `arp`, `ping`, `nslookup`, `netstat`), `reboot`
-and `exit`; everything else it runs as a program — `ls`, `cat`, `cp`, `rm`,
-`fetch`, `hello` and the desktop, `gui` (see *Programs* below). `help` lists
-both. `taskmgr` without an argument prints its own syntax, `mem` and `page`
-show the memory and paging state, and `mem -t` / `page -t` run self-tests.
+`make run` hands the kernel the volume twice: as the IDE disk, which the
+kernel mounts, and as a RAM disk through `-initrd`, which it then gives back
+(see *Booting without GRUB*). `make run RAMDISK=only` leaves the disk out, so
+the kernel runs from the RAM disk as a machine that cannot read its own
+medium does — and nothing written survives the session. `make run-usbboot`
+boots the boot image from a USB stick behind xHCI, the way a T430 does.
+
+The kernel shell keeps only what has to be in the kernel: `help`, `cd` and
+`pwd`, `taskmgr`, the self-tests `mem`, `page` and `user`, `reboot` and
+`exit`. Everything else is a program in `/BIN` — `ls`, `ps`, `df`,
+`ifconfig`, `ping`, `lsusb`, `sysconf`, `date`, the desktop `gui` and the
+rest (see *Programs* below). `help` lists both. `taskmgr` without an
+argument prints its own syntax, and `mem -t` / `page -t` run self-tests.
+[docs/commands.md](docs/commands.md) says which program each former
+built-in became and what was removed.
 
 ### Memory layout
 
@@ -198,18 +221,22 @@ Alternatively, `sudo pacman -S qemu-ui-gtk` adds a native window; then
 
 ### Keyboard layout
 
-The kernel carries a German keymap, so `make run` starts QEMU with `-k de`.
-Without it, QEMU translates via the keysym under Wayland and assumes the US
-layout — the minus key would then arrive as `ß`. For a different layout:
+The kernel carries two layouts, German (`de`, the default) and US (`us`),
+and the `keyboard` setting in `/ETC/SYSTEM.CFG` picks one; `sysconf keyboard
+us` switches for the session. The layout is the kernel's, not QEMU's, so
+`make run` starts QEMU with `-k de` to match. Without it, QEMU translates via
+the keysym under Wayland and assumes the US layout — the minus key would then
+arrive as `ß`. With `keyboard = us`:
 
 ```sh
 make run QEMU_KEYMAP=en-us
 ```
 
-AltGr types what is printed on the front of the German keys — `@ \ { } [ ] ~ |
-µ ²` — and the key left of Y types `< > |`, on a PS/2 keyboard and a USB one
-alike: one function in `kb.c` picks the character for both, from one AltGr
-table. Ctrl with a letter types the control codes 1 to 26; **Ctrl+C** stops
+Each layout is written down once, by scancode, in `keymap.c`; the USB driver
+turns a HID usage into the scancode of the same key first, so a PS/2 keyboard
+and a USB one type the same. With `de`, AltGr types what is printed on the
+front of the German keys — `@ \ { } [ ] ~ | µ ²` — and the key left of Y types
+`< > |`. Ctrl with a letter types the control codes 1 to 26; **Ctrl+C** stops
 what the shell is running — a program, `ping`, a name lookup — and at the
 prompt abandons the line.
 
@@ -227,8 +254,8 @@ same configuration the smoke test boots in CI:
   them the card's EDID asks for 1280x800, stage 2 honours it, and the desktop
   comes up smaller than designed.
 - **Use local time for base clock: off.** The kernel reads the CMOS clock as
-  UTC and converts it to CET/CEST itself, so a clock already in local time
-  comes out an hour or two ahead.
+  UTC and converts it to the `timezone` setting itself, so a clock already
+  in local time comes out an hour or two ahead.
 
 ## All targets
 
@@ -237,18 +264,20 @@ same configuration the smoke test boots in CI:
 | `make` | Build the kernel to `build/kernel.elf` and the programs to `build/*.elf` |
 | `make user` | Build the ring 3 programs only |
 | `make newlib` | Download, check and build newlib into `build/newlib/install`, and nothing else (every build does this first when it has to) |
-| `make run` | Boot directly in QEMU (fastest test cycle) |
+| `make run` | Boot directly in QEMU (fastest test cycle); `RAMDISK=only` leaves the disk out and runs from the RAM disk |
 | `make disk` | Build the 32 MB FAT16 hard disk `build/tomatos_disk.img` |
 | `make iso` | BIOS-bootable `build/tomatos.iso` via GRUB 2 |
 | `make run-iso` | Boot that ISO in QEMU |
 | `make bootdisk` | Build `build/tomatos_boot.img` — the same FAT16 volume plus TomatOS' own boot chain, with no GRUB anywhere |
 | `make run-bootdisk` | Boot that image in QEMU as a hard disk, starting at stage 1 |
+| `make run-usbboot` | Boot that image from a USB stick behind xHCI with no IDE disk, as a T430 does: everything from the boot RAM disk |
 | `make floppy` | Place the kernel into a copy of the GRUB Legacy floppy image (see note) |
 | `make run-floppy` | Boot that floppy image in QEMU (see note) |
 | `make debug` | Start QEMU halted with a GDB stub on port 1234 |
 | `make usb DEV=/dev/sdX` | Write the ISO to a USB stick (asks first) |
 | `make usb-boot DEV=/dev/sdX` | Write `build/tomatos_boot.img` to a USB stick — the one for real hardware, see [docs/booting-from-usb.md](docs/booting-from-usb.md) |
-| `make assets` | Regenerate the desktop's fonts, icons and wallpaper with `tools/gen-assets.py` (Python 3 and Pillow; not part of a normal build, the output is committed). `PREVIEW=dir` also writes contact sheets |
+| `make assets` | Regenerate the faces and pictures under `sysroot/SHARE` and the few compiled-in ones with `tools/gen-assets.py` (Python 3 and Pillow; not part of a normal build, the output is committed). `PREVIEW=dir` also writes contact sheets |
+| `make trust-anchors` | Fetch `sysroot/SHARE/TLS/CACERTS.PEM`, the pinned Mozilla root store (needs the network) |
 | `make clean` | Remove `build/` |
 | `make help` | This list |
 
@@ -272,31 +301,31 @@ of the kernel means writing it as a program and adding its name to
 `USER_PROGS`, nothing else. `help` lists both categories and reads the second
 one off `/BIN` rather than from a hardcoded list, so it cannot drift.
 
-Programs also arrive as **multiboot modules**, which is how they work with no
-disk attached: the bootloader loads them next to the kernel, `ps` lists them
-and `exec <name>` runs one. Typing a bare name works either way — the loader
-looks for a module and for `/BIN/NAME.ELF` and only gives up when neither
-exists — so the same command line runs the same program whichever source it
-came from. `argv[0]` is the one thing that differs: `hello` from a module,
-`HELLO.ELF` from the filesystem.
+**Every program is a file, and only a file.** Until v0.8 the programs a
+person types also travelled as multiboot modules, one each, because a
+machine that cannot read its own boot medium had no other way to get them;
+`exec` ran one by name. That covered programs and nothing else, and once
+fonts, pictures, texts and settings became files too, the bootloader had to
+bring the whole volume instead: stage 2, GRUB and `make run` all hand the
+kernel one module named `ramdisk`, a copy of the volume, and a kernel that
+cannot reach the real disk mounts the copy as `ram0` (see *Booting without
+GRUB*). So a typed name always means `/BIN/NAME.ELF`, on whichever device
+the volume came from, and the module table, `exec` and the module area are
+gone.
 
 ```sh
 make user      # builds build/hello.elf and every other program
-make run       # QEMU passes them via -initrd, and attaches the disk image
-make run-iso   # GRUB passes them via module lines
-make bootdisk  # stage 2 reads them off the disk and passes them itself
+make run       # attaches the disk image, and passes the RAM disk via -initrd
+make run-iso   # GRUB passes the RAM disk with a module line
+make bootdisk  # stage 2 reads the volume off the disk and passes it itself
 ```
 
-The last of those is not a convenience. It is what makes the system usable on
-hardware whose medium the kernel cannot read — see *Booting without GRUB*.
-
-**Not every program is a module.** The module area holds 2 MiB for all of
-them together, so it carries what a person types — `hello`, `ls`, `cat`,
-`fetch`, `rm`, `cp` and the desktop, `USER_PROGS` in the Makefile — and the
-rest live in `/BIN` alone (`USER_DISK_PROGS`): the test programs `fdtest`,
-`fstest`, `proctest`, `ttytest`, `socktest`, `nltest` and `fputest`, which
-print `OK` when every check held and run in every smoke test, and `wdemo`,
-the program with a window of its own.
+`/BIN` holds every program in `USER_PROGS` — the Makefile's own list and
+the `mk/*.mk` fragments that add to it: the commands, the desktop and its
+apps, the test programs `fdtest`, `fstest`, `proctest`, `ttytest`,
+`socktest`, `nltest` and `fputest`, which print `OK` when every check held
+and run in every smoke test, `gfxtest` for the font, picture and text files,
+and `wdemo`, the program with a window of its own.
 
 The commands are ordinary POSIX programs, and since they moved onto the file
 descriptors they take long names, subdirectories and paths relative to the
@@ -320,9 +349,14 @@ short:
   nothing can slip in between a check and the create, and it is also what
   stops a copy of a file onto itself however differently the two names are
   spelled.
-- `fetch [-i] [-k] [-o FILE] URL` is in *HTTPS* below. With `-o` it writes
-  the body of a 200, and only of a 200, to a file that must not exist yet,
-  and a key press stops a transfer in any phase but the name lookup.
+- `fetch [-i] [-k | -A FILE] [-o FILE] URL` is in *HTTPS* below. With `-o`
+  it writes the body of a 200, and only of a 200, to a file that must not
+  exist yet, and a key press stops a transfer in any phase but the name
+  lookup.
+
+The commands that left the kernel shell in v0.9 — `ps`, `df`, the network
+and device commands, and the new `kill`, `mkdir`, `rmdir`, `mv`, `uname`,
+`sysconf` and `date` — are in [docs/commands.md](docs/commands.md).
 
 A program is a static ELF32 built separately from the kernel, against newlib
 — see `user/` and *The C library and the system calls* below. Its entry point
@@ -438,8 +472,9 @@ TomatOS's own interfaces have their headers under `user/include/tomatos/`.
 `tos_read()` and so on — which return the kernel's answer unchanged and set no
 `errno`, for code that wants exactly that, as the test programs do, and for
 the calls only the desktop makes. `twin.h` is the window library, `gfxlib.h`
-the drawing library the desktop and `wdemo` use, and `http.h` and `tls.h` the
-two libraries under `fetch`.
+the drawing library, `tk.h` the theme and app loop the desktop's apps share,
+`conf.h` and `strtab.h` the readers for settings files and translated texts,
+and `http.h` and `tls.h` the two libraries under `fetch`.
 
 The contract with the kernel is **one header**, `abi/tomatos/abi.h`, which
 the kernel and every program include, and which holds call numbers,
@@ -461,11 +496,12 @@ because glibc's headers describe the host; and the hardening defaults of
 Ubuntu's gcc are switched off, because the stack protector reads its canary
 from `%gs` and a TomatOS program has no `%gs`. Every function is a section of
 its own and the linker drops what nothing calls, and the programs are
-stripped — the symbol tables are a third of a small program's file, and the
-module area pays for file bytes. `build/debug/<name>.elf` keeps the symbols
-for gdb. The small commands in the module area — `hello`, `ls`, `cat`, `rm`
-and `cp` — print with newlib's integer-only `iprintf()`, which leaves out the
-floating point formatter and the 22 KB it costs.
+stripped — the symbol tables are a third of a small program's file, and
+every byte on the volume is a byte stage 2 reads into the boot RAM disk.
+`build/debug/<name>.elf` keeps the symbols for gdb. The small commands —
+`hello`, `ls`, `cat`, `rm`, `cp` and most of those in `mk/cmds.mk` — print
+with newlib's integer-only `iprintf()`, which leaves out the floating point
+formatter and the 22 KB it costs.
 
 #### Writing a program
 
@@ -492,20 +528,19 @@ lists:
 
 ```make
 # mk/greet.mk
-USER_DISK_PROGS += greet
+USER_PROGS += greet
 ```
 
 Then `make bootdisk` — or `make run`, which builds the disk it attaches — puts
 it on the volume as `/BIN/GREET.ELF`, and `greet you` at the prompt prints the
 local time, because every program's environment carries the `TZ` rule the
-kernel's clock follows. The name may be longer than eight characters: the
-shell finds `/BIN/<name>.ELF` by its long name as well, in any case. A
-command that should also work on a machine that cannot read its own disk
-goes into `USER_PROGS` in the
-Makefile instead, which makes it a boot module as well and costs it a share of
-the 2 MiB module area. A program that draws or speaks HTTPS names the library
-it needs in `USER_LIBS_<name>`, as `mk/gfx.mk` does for the desktop and
-`mk/net.mk` for `fetch`.
+kernel's clock follows — the `timezone` setting. The name may be longer than
+eight characters: the shell finds `/BIN/<name>.ELF` by its long name as
+well, in any case. There is nothing more to do for a machine that cannot
+read its own disk: the program is on the volume, and the volume reaches such
+a machine as the boot RAM disk. A program that draws or speaks HTTPS names
+the library it needs in `USER_LIBS_<name>`, as `mk/apps.mk` does for the
+desktop and its apps and `mk/net.mk` for `fetch`.
 
 What newlib and libtomatos support, what they do not — no `fork`, no signal
 delivery, no threads, no locales but "C", no servers, pipes or links yet — the
@@ -572,10 +607,10 @@ program, and no call is interrupted, so there is no `EINTR`.
 
 **A program starts with an environment.** Arguments and environment are on
 its stack, as above, and a program the shell starts gets `PATH=/BIN`,
-`HOME=/`, `TERM=tomatos` and `TZ=CET-1CEST,M3.5.0,M10.5.0/3` — the rule the
-kernel's own clock follows, so `localtime()` in a program and the desktop's
-menu bar agree. crt0 falls back to the same four when a program was given an
-empty environment.
+`HOME=/`, `TERM=tomatos`, and `TZ` and `LANG` from the settings — the very
+TZ string the kernel's own clock follows, so `localtime()` in a program and
+the desktop's menu bar agree. crt0 asks the kernel for `TZ` and `LANG` when
+a program was started without them.
 
 **The console is a terminal** with a line discipline, `src/kernel/tty.c`. In
 canonical mode, the default, a line is edited before a program sees it —
@@ -617,14 +652,20 @@ drive's interrupt. On top of it `src/fs/blockdev.c` presents a sector, whatever 
 and `src/fs/fat.c` reads and writes FAT12, FAT16 and FAT32 volumes, long
 names and subdirectories included.
 
-`make disk` builds a 32 MB FAT16 image with mtools and puts the user
-programs plus a few text files on it; the run targets attach it as a hard
-disk. `df` shows what was found, `ls` and `cat` read it, and `exec` can load
-a program **from the filesystem** rather than from a boot module:
+`make disk` builds a 32 MB FAT16 image with mtools from the staging tree —
+the programs and everything under `sysroot/` — and the run targets attach it
+as a hard disk. `df` shows what was mounted and from which device. The
+volume is laid out for updates:
 
 ```
-@TomatOS> exec /bin/hello.elf
+/BIN      the programs
+/SHARE    what ships with them: DOCS, FONTS, IMAGES, LANG/EN and LANG/DE,
+          APPS, TLS -- replaced whole by an update
+/ETC      the user's settings, which an update never touches
 ```
+
+Every name on it is upper-case 8.3, so a volume written by the build reads
+the same under any FAT driver.
 
 Two details worth knowing about FAT. The type follows from the **data
 cluster count** (below 4085 is FAT12, below 65525 FAT16), never from the
@@ -643,7 +684,8 @@ normalises it before FAT sees it — `.` dropped, `..` taking the component
 before it — which is purely lexical, because there are no symbolic links that
 could make `a/b/..` mean anything other than `a`. The working directory is a
 string kept with the process, not something held open; a spawned program
-inherits it, and one started from the Terminal starts in `/`.
+inherits it, and one started by the shell starts in the shell's own, which
+`cd` sets.
 
 **Long names are read and written.** At the system call interface a name is
 UTF-8, on the disk it is UTF-16, and `fat.c` converts both ways. Lookups
@@ -673,8 +715,8 @@ next file created in that directory could take its place, and the open node
 would then write into somebody else's entry.
 
 **Timestamps.** FAT keeps local time with no zone, to two seconds. The kernel
-stamps a file with its own local time, Central European with EU summer time,
-and `stat()` converts the stamp back to UTC with the same rule, so
+stamps a file with its own local time, in the zone of the `timezone`
+setting, and `stat()` converts the stamp back to UTC with the same rule, so
 `localtime(&st.st_mtime)` in a program shows what the desktop's clock showed
 when the file was written. `st_ctime` is the creation time: FAT keeps no
 status-change time, and of the three times it does keep, the creation time
@@ -706,28 +748,40 @@ The apps are the ones a small machine can honestly offer:
 | Files | The startup disk as a list, into its subfolders and with long names — back and forward, a sidebar of places, folders first and then names in order regardless of case, size and kind (by the last extension), a status bar with the count and the free space. Read only. |
 | Calculator | The four operations, ±, %, operator precedence, nine digits, keyboard and mouse. |
 | Clock | The time with seconds, the date, the time zone, the uptime. |
-| Activity | Memory, kernel heap, tasks, system calls — and the desktop's own frame statistics. |
-| Help | How the desktop works. It is the window the desktop opens with. |
+| Activity | Memory, tasks, uptime, the pointer, and the programs using the most memory. |
+| Welcome | How the desktop works. It is the window the desktop opens with. |
 | About TomatOS | Version, processor (from `cpuid`), memory, screen, startup disk, network. |
 | Terminal | The console's shell in a window: every command and every program, with 1000 lines of scrollback. The icon at the right-hand end of the dock. |
 
-It is all **one ordinary program**, `gui` — `/BIN/GUI.ELF`, also carried as a
-module — and the shell starts it by itself once it is up, if the console is on
-a framebuffer. **Escape** (or *Return to Console* in the tomato menu) ends it
-and gives the console back with its scrollback intact; `gui` at the prompt
-starts it again, `gui -l de` starts it in German and `gui -t` with the
-Terminal open. Tab brings the next window forward; the
-Calculator takes digits, `+ - * / = , %` and Backspace from the keyboard.
-Text mode never starts it, so `make run` and a shift-held boot go straight to
-the prompt, and so does `nogui` on the kernel command line — the ISO's GRUB
-menu has a second entry with it.
+The desktop is `gui`, `/BIN/GUI.ELF`, and since v0.9 **every app but the
+Terminal is a program of its own** — `files`, `calc`, `clock`, `activity`,
+`about`, `welcome` in `/BIN` — with a window from the kernel like any other
+program's, drawn with `libtk` (`user/lib/tk`, `<tomatos/tk.h>`), the theme
+and event loop they share with the desktop. An app that crashes takes only
+its own window with it, each can be typed in the Terminal like a command,
+and a new one needs no change to the desktop: the dock is the `dock` line of
+`/ETC/DESKTOP.CFG`, and each app's name, icon and place are in
+`/SHARE/APPS/<ID>.APP`. Until v0.8 they were all compiled into `gui`, which
+carried every font and picture besides. [docs/desktop.md](docs/desktop.md)
+has the files, the dock and how to add an app.
 
-Other programs can put up windows of their own on it, and the desktop shows
-them beside its apps through four more calls that only the holder of the
+The shell starts the desktop by itself once it is up, if the console is on a
+framebuffer — or whatever the `autostart` setting names instead.
+**Escape** (or *Return to Console* in the tomato menu) ends it and every app
+with it, and gives the console back with its scrollback intact; `gui` at the
+prompt starts it again, `gui -l de` starts it and its apps in German and
+`gui -t` with the Terminal open. Tab brings the next window forward. Text
+mode never starts it, so `make run` and a shift-held boot go straight to the
+prompt, and so does `nogui` on the kernel command line — the ISO's GRUB menu
+has a second entry with it.
+
+Any program can put up a window of its own on it, and the desktop shows
+it through four more calls that only the holder of the
 screen may make — see *Windows for programs* below.
 
-The kernel's part is three calls for the screen and the input, plus one that
-exists for the menu bar's network item, Activity and the About window, all
+The kernel's part is three calls for the screen and the input, plus one the
+menu bar's network item, Activity and About read the machine's figures with
+(beside `kinfo()`, the call the v0.9 commands read the kernel with), all
 from `<tomatos/sys.h>`:
 
 ```
@@ -796,9 +850,9 @@ console's `getch()` reads instead of the keyboard while somebody else has the
 screen; the shell echoes them, and the echo comes back through the stream.
 
 When the desktop ends, the console's reader is handed a Ctrl+R, and the
-shell prints its prompt and the half-typed line again on the console. `gfx`
-and `mouse`, which draw on the screen and read the mouse themselves, refuse
-while the desktop has it.
+shell prints its prompt and the half-typed line again on the console. `gfx`,
+which takes the screen itself, says "the desktop has the screen" while the
+desktop has it.
 
 #### Redrawing is the whole problem
 
@@ -821,10 +875,7 @@ nothing else — is 3332 bytes. One session of opening, dragging, zooming and
 typing came to 185 frames and 13 MB copied in 150 ms, where flushing the whole
 screen every frame would have moved 1.5 GB. Damage is coalesced until the
 event queue runs dry or a 16 ms budget expires, so a drag burst becomes frames
-rather than one blit per mouse packet. Activity shows those numbers live, and
-deliberately refreshes only twice a second: a window that repainted itself
-with every pointer movement would put its own size into the very frames it
-reports on.
+rather than one blit per mouse packet.
 
 What a change damages is a window's whole *footprint* — the frame plus the
 reach of its shadow on every side — or the shadow leaves a ghost on every
@@ -866,11 +917,11 @@ call into libgcc; when this was written libgcc was not linked and a
 shift-and-subtract helper did it, and now that every program links libgcc,
 `/` and `%` are what they look like.
 
-#### Text and pictures are generated once and committed
+#### Faces and pictures are generated once, and shipped as files
 
 The text is **Inter 4.0** (SIL Open Font License 1.1, the licence is in
-`user/lib/fonts/`) in eight faces from 11 to 48 pixels, rendered to 8-bit
-coverage at eight times the size and box-filtered down — which is what
+`/SHARE/FONTS/LICENSE.TXT`) in eight faces from 11 to 48 pixels, rendered to
+8-bit coverage at eight times the size and box-filtered down — which is what
 macOS's unhinted rendering looks like; rendering at the final size with
 FreeType's hinting snaps the capitals a pixel taller and the text reads as
 Windows. Glyph advances are kept in 1/64 pixel, so spacing does not drift
@@ -879,25 +930,42 @@ ellipsis a long file name is cut short with.
 
 The pointer, the dock icons, the tomato, the drive, the file icons, the
 traffic-light glyphs and the wallpaper are all drawn by
-`tools/gen-assets.py` from shapes in code — nothing is copied from anywhere —
-and written out as C next to the fonts. The output is committed, so building
-needs neither Python nor Pillow; `make assets` regenerates it (it downloads
-the pinned Inter release once, checked by SHA-256) and `make assets
-PREVIEW=dir` also writes contact sheets to look at. All of it comes to about
-340 KB of initialised data, which is why the module area grew to a mebibyte —
-and newlib, whose stdio and `printf` every program now carries, is why it is
-two.
+`tools/gen-assets.py` from shapes in code — nothing is copied from anywhere.
+The output is committed, so building needs neither Python nor Pillow; `make
+assets` regenerates it (it downloads the pinned Inter release once, checked
+by SHA-256) and `make assets PREVIEW=dir` also writes contact sheets to look
+at.
+
+**Since v0.9 the faces and the larger pictures are files**, `/SHARE/FONTS/*.TFN`
+and `/SHARE/IMAGES/*.BMP`, rather than C arrays linked into every program
+that draws. As arrays they were some 350 KB of the desktop's 500, and with
+the apps about to become programs of their own each would have carried
+another copy; as files a program pays for a face when it draws with it, and
+an update replaces them without rebuilding anything. Only what a program
+must draw with no volume at all stays compiled into libgfx — the pointer,
+the window-chrome masks, the 16 px file icons — and a face that is missing
+or broken falls back to an 8x8 bitmap font scaled to its size, so a broken
+install still draws, and says which file it could not use.
+[docs/graphics.md](docs/graphics.md) has the file formats, every check the
+loader makes and the fallbacks.
 
 #### Two languages, and room for more
 
-Every string the desktop shows goes through one table per language, and so
-do the date (`Wed 9 Dec 21:52` against `Mi. 9. Dez. 21:52`), the decimal
-separator and digit grouping (`1,234.5` against `1.234,5`), and the size
-units (`37 bytes` against `37 Byte`). English is the default and German is
-`gui -l de`, with the Mac's own German words — *Ablage*, *Im Dock ablegen*,
-*Einsetzen*. No layout assumes a width: every menu title, menu and button is
-measured in the language it is drawn in, and windows whose height depends on
-their text size themselves to it.
+Every string the desktop and its apps show is a line in a text file,
+`/SHARE/LANG/EN/<DOMAIN>.TXT` and `/SHARE/LANG/DE/<DOMAIN>.TXT`, and so are
+the date (`Wed 9 Dec 21:52` against `Mi. 9. Dez. 21:52`), the decimal
+separator and digit grouping (`1,234.5` against `1.234,5`), and the size units
+(`37 bytes` against `37 Byte`). A language is a directory of files rather than
+a column of C. English is also compiled in, generated from the English files
+at build time, so a program always has its words even with no file at all;
+another language is read from its file, one key overriding one text, and a
+translation whose `printf` conversions differ from the English text's is
+refused rather than allowed to crash the program. The language is the
+`language` setting, `LANG` in the environment, or `gui -l de` for the desktop
+and every app it starts — with the Mac's own German words, *Ablage*, *Im Dock
+ablegen*, *Einsetzen*. No layout assumes a width: every menu title, menu and
+button is measured in the language it is drawn in, and windows whose height
+depends on their text size themselves to it.
 
 #### The mode is negotiated, not chosen
 
@@ -957,12 +1025,14 @@ keeps whatever was on it.
 
 #### Where windows go
 
-Each app has a home on the screen, given as a fraction of the free space
-around it — the Clock top left, the Calculator to the right, Activity bottom
-right, Files and Help in the middle — so that at 1920x1080 a handful of
+Each app has a home on the screen, the `place` line of its `.APP` file,
+given in thousandths of the free space around it — the Clock top left, the
+Calculator to the right, Activity bottom right, Files and Welcome in the
+middle — so that at 1920x1080 a handful of
 windows spread out instead of stacking, and on a smaller screen they still
 land inside it. A window that would cover another exactly steps down and
-right. After that a window opens where it was closed, as on a Mac. Zoom fills
+right. After that the Terminal opens where it was closed, as on a Mac; an
+app is a new program each time and starts at its home again. Zoom fills
 the space between the menu bar and the dock; windows can be dragged behind
 the dock but never above the menu bar. The layout was checked at 1920x1080,
 1280x800 and 1024x768.
@@ -1017,9 +1087,13 @@ the other way round too. When the desktop ends, the windows and their
 programs live on, every program is told that nobody shows its window, and the
 next desktop takes them over.
 
-There are at most 16 windows with 16 MiB of pixels between them, and the
-desktop shows eight at a time; a ninth waits for a slot and appears when one
-frees up. Program windows are listed in the Window menu, not in the dock.
+A window may ask to be dark, to have a zoom button or to have no title
+(`TOS_WIN_F_DARK`, `ZOOM`, `NO_TITLE`, through `twin_open_flags()`); the
+kernel only passes the wishes on and the desktop decides what to make of
+them — which is all the Calculator and Files needed to leave the desktop and
+become programs. There are at most 16 windows with 16 MiB of pixels between
+them. A program's window is in the dock only when it is
+an app listed in `/ETC/DESKTOP.CFG`; every window is in the Window menu.
 [docs/windows.md](docs/windows.md) has the calls, the events, the desktop's
 side and a minimal program.
 
@@ -1035,8 +1109,9 @@ whose registers are in I/O space and whose data structures are three small
 things.
 
 A machine built in the last decade has **xHCI and nothing else**, so `lsusb`
-says so rather than reporting "no USB": it walks the PCI bus itself for class
-0C:03 and, finding an xHCI, names it and says whose limit that is. That
+says so rather than reporting "no USB": the kernel walks the PCI bus for
+class 0C:03 and lists every controller it finds, driven or not, and `lsusb`
+names an xHCI and says whose limit that is. That
 distinction — no USB hardware versus USB this driver cannot speak — is what a
 person actually needs.
 
@@ -1191,7 +1266,10 @@ fail on demand.
 
 TomatOS mounts a USB stick and runs programs off it. `ls` loaded from
 `/BIN/LS.ELF` on the stick lists the stick, and `cat /note.txt` reads a file
-written on the host.
+written on the host. With a boot RAM disk present, though, only the stick
+the machine booted from is mounted — same serial, label and size — and the
+copy in memory is given back; any other FAT volume would hide the system
+just booted (see *Booting without GRUB*).
 
 The piece that made that possible is not the driver but a **block layer**.
 `fat.c` used to call `ata_read()` by name, which was honest while ATA was the
@@ -1239,10 +1317,12 @@ separate and reachable only through xHCI.
 
 ### The mouse
 
-`mouse` shows the pointer live: position, movement, buttons, and counters for
-packets, resyncs, overflows and dropped events. It blocks while nothing moves
-rather than polling — `ps` from another command shows the task as `Blocked`,
-waiting on the channel `mouse_wait_channel()` returns.
+`mouse` shows what the kernel knows about the pointer: which kind of mouse
+has reported, where the pointer is, the buttons and the packet count — a
+count that stays still while the mouse moves answers most questions. Until
+v0.9 it was a live view in the kernel shell that took the driver's event
+queue; while the desktop runs that queue is the desktop's, so the program
+reads `kinfo(MOUSE)` instead and takes nothing away.
 
 The interface in `src/include/mouse.h` deliberately says nothing about PS/2 —
 no ports, no scancodes, no packet format. A USB HID driver is meant to fill the
@@ -1310,66 +1390,25 @@ cannot.
 
 ### Graphics
 
-`gfx` draws a demonstration picture, and **which surface it draws into depends
-on how the machine booted** — because the two graphics paths on this machine
-have almost nothing in common.
+`gfx` draws a demonstration picture and gives the screen back at the first
+key. It is an ordinary program since v0.9: it takes the framebuffer with
+`tos_fb_map()`, exactly as the desktop does, draws with libgfx, and so
+answers "the desktop has the screen" while the desktop holds it.
 
-Mode 13h (320x200, 256 palette entries) is reached at *runtime* by programming
-the VGA registers, which is all `src/video/vga.c` needs and why it works from the
-text console. The VBE framebuffer (1024x768x32) is established by our own
-stage 2 *before the kernel starts*, and cannot be entered later: VBE is a real
-mode BIOS interface and is out of reach once the kernel is in protected mode.
+There used to be a second path. A machine that booted in text mode was
+switched to VGA mode 13h — 320x200, 256 palette entries, reached at run time
+by programming the VGA registers — and the kernel drew into that through a
+drawing layer of its own, with another for the framebuffer beside it. Both
+layers, their 8x8 font, the mode switch in `src/video/vga.c` and the shell's
+`gfx -t` and `gfx -i` are gone. Mode 13h was a one-way trip on a machine
+already in a VBE mode, it was the only thing in the kernel that drew besides
+the console, and a text-mode boot is now simply a machine with no screen to
+draw on, which `gfx` says.
 
-That asymmetry decides the design. A machine booted with `make run-bootdisk` is
-already in the better mode, and switching it to 13h would be a one-way trip —
-there would be no way back to 1024x768. So on that path the picture is drawn
-into the framebuffer that is already there (`src/video/fbdraw.c`) and the console is
-restored afterwards from `fbcon`'s shadow buffer, which is the only record of
-what was on the screen.
-
-`fbdraw.h` mirrors `vga.h` down to the argument order, including taking a
-**palette index** rather than an RGB triple — mode 13h has no choice about
-that, its hardware palette *is* what colour means there, and RGB on the other
-side would have meant two copies of every drawing routine above it. `gfx`
-picks between them with a function-pointer table chosen once, so there is one
-copy of the picture and one of the layout. Two calls need adapters and are
-worth knowing about: `fbdraw_palette()` takes 0..255 per channel where
-`vga_palette()` takes the DAC's 0..63, and a table programmed into both without
-scaling comes out at a quarter brightness.
-
-The layout is **proportional, not scaled**. Every constant maps from the
-320x200 reference onto the real surface, which is the identity at 320x200 so
-mode 13h is untouched. Scaling by three would put a 960x600 stamp on a
-1024x768 screen with a dead margin, and no integer factor is right for 800x600
-*and* 640x480 *and* 1024x768 — all three are possible outcomes of the boot
-negotiation, so nothing is hardcoded to any of them.
-
-`gfx -t` self-tests both paths with six checks each, and they are not the same
-six: half of what mode 13h asserts has no meaning on a framebuffer. The
-framebuffer's include the one difference that is visible to a user — changing
-a palette entry after drawing leaves the pixels alone, because the screen holds
-colours there rather than indices — and the invariant this path must never
-break: that `vga_mode()` is still text and no mode was switched.
-
-`gfx -i` reports which surface the machine has, answered by the same function
-the drawing uses so the report cannot drift from the behaviour.
-
-
-`gfx` switches to VGA mode 13h — 320x200 at 256 colours — draws a picture
-with the built-in primitives, and returns to the shell on a keypress.
-There is no BIOS to call from protected mode, so the mode is set by writing
-the register tables directly.
-
-Two things make the round trip work. The text mode font lives in plane 2 of
-the very memory the graphics mode uses as its framebuffer, so it is saved
-before the switch and written back afterwards — without that the console
-returns to a screen of blanks. The visible text is a second casualty for the
-same reason and is saved separately, which is why the scrollback survives.
-
-Nothing prints while graphics mode is up: writes to `0xB8000` are discarded
-by the hardware in that mode, but they would still move the cursor and
-scroll a screen the saved copy no longer matches. The status bar task is
-suspended for the duration for the same reason.
+The framebuffer itself is established by stage 2 *before the kernel starts*,
+and cannot be entered later: VBE is a real mode BIOS interface and is out of
+reach once the kernel is in protected mode. See *The mode is negotiated, not
+chosen*.
 
 ### Booting without GRUB
 
@@ -1383,15 +1422,16 @@ procedure for that, written for a ThinkPad T430.
 LBA    0        stage 1, sharing the boot sector with the FAT16 BPB
 LBA    1 .. 16  stage 2
 LBA   17 ..1039 the kernel, as a flat image
-LBA 1040 ..5135 the user programs, as Multiboot modules
-LBA 5136 ..     the FAT16 filesystem the kernel then mounts
+LBA 1040 ..     the FAT16 filesystem: /BIN, /SHARE, /ETC
 ```
 
-Stage 2, the kernel and the programs live in the volume's **reserved
-sectors**, the area a FAT filesystem sets aside before its first FAT. So the
-boot chain needs no FAT reader in assembly, and the filesystem stays perfectly
-ordinary. `boot/layout.inc` is the single source of truth for those numbers;
-the Makefile reads them out of it rather than repeating them.
+Stage 2 and the kernel live in the volume's **reserved sectors**, the area a
+FAT filesystem sets aside before its first FAT. So the boot chain finds the
+kernel without a FAT reader in assembly — loading the RAM disk below reads the
+BPB and scans one FAT for its last used entry, and follows no chain — and the
+filesystem stays perfectly ordinary. `boot/layout.inc` is the single source of
+truth for those numbers; the Makefile reads them out of it rather than
+repeating them.
 
 The boot sector also carries an **MBR partition table** at offset 446 — one
 active entry, type 0x0e, starting at LBA 0 and spanning the volume. It buys
@@ -1404,23 +1444,38 @@ that describes it. `fdisk` reads the entry and prints it; `partx` and `blkid`
 decline to look for a partition table on anything whose first sector is a
 filesystem. Nothing in the boot path consults either.
 
-**The programs are on the disk twice**, once as files in `/BIN` and once as
-raw sectors stage 2 hands over as Multiboot modules, and that redundancy is
-the whole point. On the machine this boot chain is aimed at, the kernel cannot
-read the stick it booted from: `ata.c` speaks legacy IDE ports and a stick is
-not that, and the USB mass storage driver reaches the bus through UHCI, which
-Panther Point and everything since dropped in favour of EHCI and xHCI. The
-BIOS has no such problem — int 13h is how stage 1 and stage 2 got there in the
-first place — so stage 2 loads the programs the same way it loads the kernel.
-Without them a real boot would reach a shell with no commands at all. With
-them, `df` on a T430 correctly reports nothing mounted and `hello`, `ls` and
-`cat` still run.
+**Stage 2 also loads the volume itself**, as the boot RAM disk. On the
+machine this boot chain is aimed at, the kernel cannot read the stick it
+booted from: `ata.c` speaks legacy IDE ports and a stick is not that, and the
+USB mass storage driver reaches the bus through UHCI, which Panther Point and
+everything since dropped in favour of EHCI and xHCI. The BIOS has no such
+problem — int 13h is how stage 1 and stage 2 got there in the first place —
+so `s2_load_ramdisk` reads sector 0, both FATs, the root directory and the
+data area up to the last cluster in use, a few megabytes, and hands them over
+as one Multiboot module named `ramdisk` at physical `0x200000`. GRUB's ISO
+(`module /boot/ramdisk.img ramdisk`) and `make run` (`-initrd`) deliver the
+same compact image, cut by `tools/fat-extent.sh`.
 
-The handover is deliberately identical to GRUB's: `eax = 0x2BADB002` and
-`ebx` pointing at a multiboot info structure that stage 2 fills in itself —
-memory map from `int 15h/E820`, the module list, and the framebuffer fields
-from VBE. Both boot paths therefore remain available, and the kernel cannot
-tell them apart.
+Until v0.8 only the programs made that trip, seven of them as modules out of
+a module area in the reserved sectors; once fonts, pictures, texts and
+settings became files, a module table could no longer carry what a machine
+needs, and the whole volume has to. The kernel (`src/fs/ramdisk.c`) registers
+the copy as block device `ram0`, then probes every disk it can reach. One
+with the same serial, label and size *is* the boot medium — it is mounted and
+the copy's memory goes back (`Boot RAM disk: hd0 is the boot volume -- N KiB
+given back`). Without one the kernel mounts `ram0`, everything works, and
+**changes are lost at reboot**, which the boot log and `df` both say. Stage 2
+refuses a volume that is not FAT16 or would not fit rather than truncate it,
+and the build refuses an image whose copy would exceed 8 MiB, because every
+sector of it is a BIOS read from a slow stick.
+[docs/booting-from-usb.md](docs/booting-from-usb.md) has the limits, the
+messages and what to do about each.
+
+The handover is deliberately identical to GRUB's: `eax = 0x2BADB002` and `ebx`
+pointing at a multiboot info structure that stage 2 fills in itself — memory
+map from `int 15h/E820`, the RAM disk module, and the framebuffer fields from
+VBE. Both boot paths therefore remain available, and the kernel cannot tell
+them apart.
 
 **The reason for doing this at all:** stage 2 runs in real mode, where
 `int 0x10` is available. That is the only place a VBE mode such as 1024x768
@@ -1433,8 +1488,8 @@ boots it has to.
 Booted from `make run-bootdisk`, stage 2 establishes a VBE mode — whichever
 one the negotiation above settles on, 1920x1080 under the run targets' QEMU
 flags — and the console renders text into it: **240x67 characters** at that
-size, against the 80x25 of text mode. `gfx -i` reports the mode, the mapping and the console
-geometry.
+size, against the 80x25 of text mode. The boot's `Framebuffer:` line
+reports the mode and the mapping.
 
 Three things make it work:
 
@@ -1623,9 +1678,11 @@ fixed:
 | `10.0.2.3` | DNS forwarder |
 | `255.255.255.0` | netmask |
 
-There is a DHCP client, and the address is not typed in at all: a kernel task
-asks for one the moment the boot hands over — without holding up the boot or
-the desktop — and says what it got in one line on the console:
+There is a DHCP client, and the address is not typed in at all: unless the
+`network` setting in `/ETC/SYSTEM.CFG` says `static` (with the four addresses)
+or `off`, a kernel task asks for one the moment the boot hands over — without
+holding up the boot or the desktop — and says what it got in one line on the
+console:
 
 ```
 DHCP: 10.0.2.15 from 10.0.2.2, lease 86400 s (1 d)
@@ -1636,12 +1693,14 @@ at half its length, and on a network that does not answer it says why once and
 then asks again quietly — after 30 s, 1, 2 and 4 minutes, then every 5 — which
 is what makes a cable plugged in after boot work without a word typed.
 
-`dhcp` asks again, now, and prints the exchange as it happens — DISCOVER,
-OFFER, REQUEST, ACK — and then what the lease says.
+`dhcp` asks again, now, and prints what the lease says once it is bound.
 `ifconfig 10.0.2.15 255.255.255.0 10.0.2.2` still works and still wins: from
 then on the background task leaves the interface alone, `dhcp -f` is what
 replaces typed numbers with a lease again, and `ifconfig` without arguments
-shows which of the two the address came from.
+shows which of the two the address came from. Both are programs since v0.9,
+and so are `ping`, `nslookup`, `arp`, `netstat` and `lspci`: they read the
+kernel's tables with `kinfo()` and change the interface with `kctl()`, the
+same path the boot takes ([docs/commands.md](docs/commands.md)).
 
 The lease also names a DNS server, so names work:
 
@@ -1662,8 +1721,7 @@ fetch 10.0.2.2 /index.html 8080
 
 `fetch` is **not a shell command** — it is `/BIN/FETCH.ELF`, a ring 3 program
 that opens the connection itself through a socket, and speaks HTTPS (see
-*HTTPS* below). `netstat` shows what is open, which is the kernel's business
-and stays in the kernel.
+*HTTPS* below). `netstat` shows what is open.
 
 `lspci` lists what the bus enumeration found — the command to run when the
 card is not detected. `arp` shows the cache, `ifconfig` without arguments the
@@ -1819,19 +1877,17 @@ anywhere but loopback — a relay agent, or a switch running spanning tree on a
 port that just came up, takes longer — and a flat retry would put fifteen
 broadcasts on a segment that has already shown nobody is listening.
 
-**Two tasks share one client.** The address is obtained at boot by a task of
-its own (`net_dhcp_task()` in `main.c`), and `dhcp` in the shell drives the
-very same exchange in `dhcp.c` — one state, one transaction id, one mailbox.
-`net_lock()` makes each call whole, but that is not enough on its own: two
-pollers taking turns would each read the other's result as theirs. So the
-shell's exchange always wins. `dhcp` counts its run *before* `dhcp_start()`,
-and the task tests that count under the network lock in the same breath as
-each of its own starts and polls — so either the task sees the count and lets
-go, or the shell's start waits for the lock and replaces the task's exchange,
-never the other way round. Afterwards the task simply adopts what the shell
-got. `ifconfig` abandons any exchange in flight, writes its numbers and marks
-them as typed, all under the same lock, so a late ACK cannot put the leased
-address back over a typed one.
+**One task drives the client.** The exchange in `dhcp.c` is one state, one
+transaction id, one mailbox, and the DHCP task in `src/net/netcfg.c` is the
+only thing that ever polls it. Until v0.9 the shell's `dhcp` drove the same
+exchange from its own loop, and two pollers taking turns needed a rule about
+who wins and a counter to tell the task to step aside. The `dhcp` program
+instead asks — `kctl(TOS_KC_DHCP)` starts an exchange before it returns, so
+`kinfo(DHCP)` already says *asking* — and then watches until the state moves
+on, which cannot mistake an older lease for this one. `ifconfig` abandons any
+exchange in flight, writes its numbers and marks them as typed, all under
+the network lock, so a late ACK cannot put the leased address back over a
+typed one.
 
 Renewing is the whole exchange again, from DISCOVER, rather than RFC 2131's
 unicast REQUEST to the server that granted the lease. The address stays
@@ -2030,9 +2086,16 @@ static RSA key exchange.
 **The certificate is checked.** The chain has to end in one of Mozilla's root
 certificates, every signature on the way has to verify, every certificate has
 to be inside its dates, and the first has to name the host. The roots are
-generated by `tools/gen-trust-anchors.py` from curl's copy of Mozilla's list,
-pinned by date and SHA-256, and committed as C — `user/lib/tls/trust_anchors.c`,
-113 roots; `make trust-anchors` regenerates them. A failure is said in words
+files since v0.9: `/SHARE/TLS/CACERTS.PEM` is curl's copy of Mozilla's list,
+113 roots, which `make trust-anchors` (`tools/gen-trust-anchors.py`)
+downloads and holds to a pinned SHA-256, and `/ETC/TLS/CACERTS.PEM`, if
+there is one, adds roots of the user's own — a company's CA, a test server.
+Compiled into every program that spoke TLS they were 6300 lines of generated
+C, and an update of Mozilla's list meant rebuilding the programs; as files an
+update replaces one, and the user's file is never touched. A program reads
+them on its first checked connection; `fetch -A FILE` trusts the roots in
+FILE alone. [docs/configuration.md](docs/configuration.md) has the details.
+A failure is said in words
 ("the certificate has expired", "issued for a different name", "not signed by
 any authority this machine trusts") and nothing from that server is shown.
 Not checked: revocation, since BearSSL has no OCSP. The dates need the clock,
@@ -2086,21 +2149,31 @@ overflow faults instead of silently eating the next task's saved registers. On
 x86-32 a ring 0 fault does not switch stacks, so the machine triple-faults and
 resets — still far better than corrupting a page table and continuing.
 
-**`ls` and `cat` are programs now**, `/BIN/LS.ELF` and `/BIN/CAT.ELF`. They
-were pure filesystem formatting, and a handful of file calls did everything
-they needed — the path-and-offset calls then, `opendir()`, `readdir()`,
-`stat()` and `read()` on a descriptor since v0.8. The immediate saving was
-small — what left was largely balanced by the machinery that arrived — but
-that machinery is a one-off, and the next command to leave subtracts cleanly.
+**`ls` and `cat` were the first commands to become programs**, `/BIN/LS.ELF`
+and `/BIN/CAT.ELF`. They were pure filesystem formatting, and a handful of
+file calls did everything they needed — the path-and-offset calls then,
+`opendir()`, `readdir()`, `stat()` and `read()` on a descriptor since v0.8.
+The immediate saving was small — what left was largely balanced by the
+machinery that arrived — but that machinery is a one-off, and the next
+command to leave subtracts cleanly.
 
-**What deliberately stays.** Most of the shell cannot move and should not:
-`page` walks page tables, `mem` drives the allocators, `user` is a ring 3
-self-test wearing a command's clothes, and `gfx`, `lspci` and the network
-commands reach hardware with no system call behind it. A command that needs
-kernel internals belongs in the kernel; moving it would mean inventing a
-system call that exports those internals, which is worse than the problem.
-`df` stays for a smaller reason: it reports the ATA drive table as well as the
-filesystem, and only the filesystem half has a call.
+**In v0.9 almost all of the rest followed.** The argument that kept `ps`,
+`df`, `lspci`, `lsusb`, `mouse` and the network commands in the kernel was
+that they read kernel tables no system call exported, and that inventing one
+per command would export the internals. The answer was one call that exports
+*records*, not internals: `kinfo(kind, index, buf, len)` copies one entry of
+one table — a task, a block device, a PCI function, an ARP entry, the lease
+— in a layout fixed in `abi/tomatos/abi.h`, and `kctl()` does the few things
+a program may ask for — reboot, ask DHCP again, set the addresses, change a
+setting. `icmp_echo()` is one ping. With those three, each command became a
+program that prints with newlib's `printf`, field widths included.
+
+**What deliberately stays.** `page` walks page tables, `mem` drives the
+allocators and `user` is a ring 3 self-test wearing a command's clothes:
+they test the kernel from the inside, and a program cannot. `taskmgr` stays
+because it can stop a kernel task, which `kill` must not; `cd` because the
+working directory is the shell's own. [docs/commands.md](docs/commands.md)
+lists every command that moved.
 
 Smaller items in the same pass:
 
@@ -2129,7 +2202,7 @@ make usb-boot DEV=/dev/sdX
 ```
 
 That writes `build/tomatos_boot.img` — TomatOS' own boot chain, the flat
-kernel and the programs as modules — with no GRUB anywhere.
+kernel and the FAT16 volume with every file — with no GRUB anywhere.
 [docs/booting-from-usb.md](docs/booting-from-usb.md) is the full procedure:
 which BIOS settings a ThinkPad T430 needs and why, which port to use, what a
 successful boot looks like line by line, and what to do about each way it can
@@ -2171,27 +2244,31 @@ src/            kernel sources, grouped by subsystem
   mm/             physical frames, paging, the heap
   fs/             the block device layer and FAT
   net/            the IPv4 stack: ip, udp, tcp, dhcp, dns
-  video/          text console, framebuffer console, drawing, fonts
+  video/          text console, framebuffer console and its font
   drivers/        one directory per bus: block, input, bus, usb, net
   include/        own headers, deliberately flat -- see below
 abi/            the system call contract the kernel and the programs share:
                 tomatos/abi.h, numbers, structures and constants only
 user/           ring 3 programs, one directory each
   include/        tomatos/: the headers for TomatOS's own interfaces --
-                  sys.h (the raw calls), twin.h, gfxlib.h, http.h, tls.h
+                  sys.h (the raw calls), twin.h, gfxlib.h, tk.h, conf.h,
+                  strtab.h, http.h, tls.h
   libc-include/   the POSIX headers newlib's generic target lacks:
                   sockets, netdb, poll, termios, ioctl and a few more
   lib/            what programs link besides newlib
     crt/            crt0, every program's entry point
     tomatos/        libtomatos: newlib's system calls, the POSIX functions
-                    newlib has none of, and twin, for a window of one's own
-    gfx*.c          libgfx, the drawing library of the desktop and wdemo
-    fonts/          generated by tools/gen-assets.py, committed
+                    newlib has none of, twin for a window of one's own, and
+                    the readers for settings and text files
+    gfx*.c          libgfx, the drawing library, and the loaders for the
+                    face and picture files
+    tk/             libtk, the theme and app loop the desktop's apps share
     http/           URLs, the HTTP request and the response parser
     tls/            BearSSL driven without waiting, and the root
-                    certificates generated by tools/gen-trust-anchors.py
-  gui/            the desktop: window manager, menus, dock, desktop, apps,
-                  and the Terminal with its copy of the console's font
+                    certificates read from /SHARE/TLS and /ETC/TLS
+  gui/            the desktop: window manager, menus, dock, desktop icons,
+                  starting the apps, and the Terminal with its copy of the
+                  console's font
   user.ld         the programs' linker script
 linker.ld       linker script, loads at 1 MiB
 mk/             make fragments, one per part of the system: its programs,
@@ -2203,7 +2280,8 @@ tools/          scripts the Makefile invokes that are too long to be recipes
 docs/           prose that does not belong in this file
 third_party/    code by others, unmodified: BearSSL; for newlib, which the
                 build downloads, only the notes on how it is configured
-sysroot/        static contents of the disk image, named as they appear on it
+sysroot/        static contents of the disk image, named as they appear on it:
+                /SHARE (fonts, pictures, texts, apps, TLS roots) and /ETC
 bin/            the original GRUB Legacy floppy image (template, never modified)
 legacy/         the 2011 Windows toolchain (DJGPP, VFD) and its batch files
 ```

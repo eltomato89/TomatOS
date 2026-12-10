@@ -29,17 +29,21 @@ the program goes on with a fallback.
 
 Compiled into libgfx (`user/lib/gfxassets.c`) are only the things a program
 must draw with no volume at all: the pointer, the window-chrome and menu-bar
-masks and the 16 px file icons. The dock icons and the two logos are still
-there as well, until the desktop's apps load the files; they are the same
-pixels (`gfxtest` compares them).
+masks and the 16 px file icons. Everything else — the dock icons and the
+logos included — exists only as a file. A dock icon that is missing is drawn
+as a tile with the app's first letter ([desktop.md](desktop.md)), a missing
+logo as a tomato drawn by hand (`tk_draw_tomato()`).
 
 The desktop asks for all eight faces when it starts and prints what came
 from files, before its first frame:
 
-    gui: 8 fonts, 2 pictures
+    gui: 8 fonts, 7 pictures
 
-Fewer than eight fonts or two pictures (wallpaper and volume) means the
-lines above it in the log name the file that was missing or refused.
+The pictures are the wallpaper, the volume and one icon per app in the
+`dock` line of `/ETC/DESKTOP.CFG` — seven with the dock the system ships.
+Fewer than eight fonts, or fewer pictures than two plus the dock's entries,
+means the lines above it in the log name the file that was missing or
+refused.
 
 ## The face file: .TFN
 
@@ -109,7 +113,7 @@ Refused: palettes, RLE, 16-bit pixels, 32 bits without the alpha mask,
 anything larger, and a file whose pixel rows end past its end. The alpha in
 the file is straight; the loader premultiplies each pixel as `gfx_image`
 requires, rounding `(c * a + 127) / 255`, which is what the generator used
-when the pictures were compiled. It reads a row at a time, so a picture
+when the pictures were still compiled in. It reads a row at a time, so a picture
 costs its `w * h * 4` bytes of memory and no more.
 
 The files the system ships, with names fixed because programs open them by
@@ -187,9 +191,10 @@ A new wallpaper needs none of this: any BMP of the subset above, copied to
 
 ## Testing
 
-`gfxtest` (`user/gfxtest/`) loads every face and picture, compares the
-pictures that are still compiled in with their files, makes a missing, a
-truncated and a corrupted face and checks that each falls back, makes a
-truncated BMP and checks that it is refused, and reads the `GFXTEST` texts
-in English and German. `tools/smoke_steps/assets.py` runs it in both boot
-modes and checks the desktop's start line.
+`gfxtest` (`user/gfxtest/`) loads every face, and every picture at the size
+the desktop and the apps draw it at, makes a missing, a truncated and a
+corrupted face and checks that each falls back, checks that a missing and a
+truncated BMP are refused, and reads the `GFXTEST` texts in English and
+German. `tools/smoke_steps/assets.py` runs it in both boot modes and checks
+the desktop's start line: all eight faces, and at least the wallpaper, the
+volume and one icon per dock entry.

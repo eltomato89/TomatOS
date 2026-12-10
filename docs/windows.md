@@ -185,7 +185,7 @@ its name:
 
 ```make
 # mk/paint.mk
-USER_DISK_PROGS += paint
+USER_PROGS += paint
 ```
 
 A program that draws with the shapes and text of `<tomatos/gfxlib.h>` adds
