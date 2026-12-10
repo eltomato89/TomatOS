@@ -240,6 +240,25 @@ static int kb_pause_left = 0;
 *  is a warning about a discarded qualifier rather than a real conversion. */
 #define KB_WAIT_CHANNEL ((const void *)&last_key)
 
+/* The channel of the console as a terminal: woken whenever a key may have
+*  become available to a console reader, WHICHEVER keyboard is the console's
+*  at the time -- the physical one, or the queue the desktop's Terminal
+*  fills -- and whenever the keyboard changes hands.
+*
+*  getch() does not need it: it knows which of the two it is reading and
+*  waits on that one, asking again at every turn. The console descriptor's
+*  line discipline (tty.c) and poll() cannot do that. poll() takes ONE
+*  channel from each descriptor and has to be told about a key whichever way
+*  it came, and a channel that changed with the screen's owner would be
+*  stale the moment the desktop starts or ends. So every place below that
+*  delivers a key wakes this as well as its own channel. A wake costs a walk
+*  over the task table; a key typed into the desktop wakes a console reader
+*  that then finds nothing for itself and blocks again, once per keystroke.
+*
+*  Only the address is used, never the value. */
+static char con_any;
+#define CON_ANY_CHANNEL ((const void *)&con_any)
+
 /* Upper bound on one wait inside getch(), in milliseconds.
 *
 *  getch() blocks until a key arrives however long that takes -- the loop
@@ -426,6 +445,7 @@ void keyboard_handler(struct regs *r)
 
     last_key = ch;
     task_wake(KB_WAIT_CHANNEL);
+    task_wake(CON_ANY_CHANNEL);
 }
 
 void keyboard_install()
@@ -443,6 +463,16 @@ static volatile unsigned char con_in[CON_IN_SIZE];
 static volatile unsigned int  con_in_head;     /* next to be taken  */
 static volatile unsigned int  con_in_tail;     /* next to be filled */
 static volatile int           con_intr;        /* Ctrl+C was seen   */
+
+/* Whether Ctrl+C is the console's request to stop the program (1), or a
+*  byte like any other that the program reading the console wants to see
+*  for itself (0) -- termios's ISIG, which tty.c owns and passes on through
+*  console_set_isig() whenever it changes. Every place in this file that
+*  treats Ctrl+C specially asks it: console_interrupted(), which the shell
+*  uses to stop a program, and console_input(), which throws away the
+*  Terminal's type-ahead in front of a Ctrl+C. An editor in raw mode gets
+*  its Ctrl+C, and the type-ahead before it, in the order they were typed. */
+static volatile int           con_isig = 1;
 
 /* Bound on waiting for the screen's previous owner to end, see below. */
 #define CON_AWAIT_MS     1000
@@ -610,6 +640,7 @@ void kb_inject(unsigned char ch)
 	kb_irq_restore(flags);
 
 	task_wake(KB_WAIT_CHANNEL);
+	task_wake(CON_ANY_CHANNEL);
 }
 
 /* The non-blocking read, with the same choice of keyboard as getch(). The
@@ -657,9 +688,11 @@ unsigned char getchn()
 *  nslookup -- and the shell's wait for a program look for it with
 *  console_interrupted(), on whichever keyboard is the console's at the
 *  time; a program that reads the key itself has it taken off it on the way
-*  (syscall.c, SYS_GETCH and SYS_PEEKCH) and noted here, so that a program
-*  waiting in getch() for a line is stopped by it rather than handed a
-*  character it has no use for.
+*  (syscall.c, SYS_GETCH and SYS_PEEKCH, and the console descriptor's line
+*  discipline in tty.c) and noted here, so that a program waiting for a
+*  line is stopped by it rather than handed a character it has no use for.
+*  Unless the program turned ISIG off: then Ctrl+C is a byte like the rest,
+*  and none of what this paragraph describes happens -- see con_isig.
 *
 *  A Ctrl+C typed into the Terminal also throws away the keys still in the
 *  queue in front of it, as a Unix terminal throws away its type-ahead on
@@ -717,14 +750,18 @@ int console_input(const unsigned char *keys, int n)
 	for(i = 0; i < n; i++)
 	{
 		if(keys[i] == EOS) continue;
-		if(keys[i] == CON_KEY_INTR) con_in_head = con_in_tail;
+		if(keys[i] == CON_KEY_INTR && con_isig) con_in_head = con_in_tail;
 		if(con_in_tail - con_in_head >= CON_IN_SIZE) break;
 		con_in[con_in_tail % CON_IN_SIZE] = keys[i];
 		con_in_tail++;
 	}
 	kb_irq_restore(flags);
 
-	if(i > 0) task_wake(CON_IN_CHANNEL);
+	if(i > 0)
+	{
+		task_wake(CON_IN_CHANNEL);
+		task_wake(CON_ANY_CHANNEL);
+	}
 	return i;
 }
 
@@ -744,6 +781,7 @@ void console_wake(void)
 	kb_irq_restore(flags);
 
 	task_wake(CON_IN_CHANNEL);
+	task_wake(CON_ANY_CHANNEL);
 }
 
 void console_interrupt_note(void)
@@ -763,7 +801,11 @@ void console_interrupt_clear(void)
 /* Takes a Ctrl+C that is waiting for the console, and says whether there
 *  was one. Only a Ctrl+C at the FRONT of the console's keyboard counts: a
 *  key typed before it is the running program's to read, and taking the
-*  Ctrl+C from behind it would reorder what the user typed. */
+*  Ctrl+C from behind it would reorder what the user typed.
+*
+*  With ISIG off the key on the keyboard is the program's, and only a note
+*  left by a reader counts -- which no reader leaves while ISIG is off, but
+*  one left just before the program switched it off still stops it. */
 int console_interrupted(void)
 {
 	unsigned long flags;
@@ -775,7 +817,7 @@ int console_interrupted(void)
 	hit = con_intr;
 	con_intr = 0;
 
-	if(!hit)
+	if(!hit && con_isig)
 	{
 		owner = syscall_fb_owner();
 		if(owner >= 0 && owner != taskmgr_get_currpid())
@@ -796,6 +838,22 @@ int console_interrupted(void)
 
 	kb_irq_restore(flags);
 	return hit;
+}
+
+/* For tty.c, see CON_ANY_CHANNEL and con_isig above. */
+const void *console_wait_channel(void)
+{
+	return CON_ANY_CHANNEL;
+}
+
+void console_set_isig(int on)
+{
+	con_isig = on ? 1 : 0;
+}
+
+int console_isig(void)
+{
+	return con_isig;
 }
 
 /* gets() has been removed: the function returned a pointer to a local array

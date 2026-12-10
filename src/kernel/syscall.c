@@ -37,6 +37,7 @@
 #include <proc.h>
 #include <sysimpl.h>
 #include <syswin.h>
+#include <tty.h>
 
 /* The stub in start.asm. It pushes a dummy error code and the interrupt
 *  number, saves the registers and calls syscall_handler(). */
@@ -1679,7 +1680,10 @@ static int sys_uptime(struct regs *r)
 *  happens to read the key would otherwise swallow it and could not be
 *  stopped while it waits for a line. So the key is noted for the shell and
 *  the read goes on as if it had not come. The Ctrl+R the console hands a
-*  reader when the screen comes back is the shell's business too. */
+*  reader when the screen comes back is the shell's business too.
+*
+*  Unless the program has turned ISIG off on the console descriptor (tty.c):
+*  then Ctrl+C is its own to read, through this call as through read(). */
 static int sys_getch(struct regs *r)
 {
 	unsigned char c;
@@ -1689,7 +1693,11 @@ static int sys_getch(struct regs *r)
 	for(;;)
 	{
 		c = getch();
-		if(c == CON_KEY_INTR) { console_interrupt_note(); continue; }
+		if(c == CON_KEY_INTR && console_isig())
+		{
+			console_interrupt_note();
+			continue;
+		}
 		if(c == CON_KEY_REDRAW) continue;
 		return (int)c;
 	}
@@ -1716,7 +1724,7 @@ static int sys_peekch(struct regs *r)
 
 	/* A Ctrl+C is the shell's, as in sys_getch() above. */
 	c = getchn();
-	if(c == CON_KEY_INTR) { console_interrupt_note(); return 0; }
+	if(c == CON_KEY_INTR && console_isig()) { console_interrupt_note(); return 0; }
 	return (int)c;
 }
 
