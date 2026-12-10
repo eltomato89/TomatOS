@@ -1139,16 +1139,13 @@ static int default_env_words(exec_word *env)
 
 /* --- Spawning ------------------------------------------------------------- */
 
-/* Everything both sources share once the image is ready: a suspended task
-*  with an address space of its own, the segments in it, argc and argv on its
-*  stack, the entry point set. Returns the pid, or -1 with last_error set.
+/* Everything both spawn paths share once the image is ready: a suspended
+*  task with an address space of its own, the segments in it, argc and argv
+*  on its stack, the entry point set. Returns the pid, or -1 with last_error
+*  set.
 *
-*  args is the command line behind the program name and may be 0, which is
-*  what "exec NAME" passes - its syntax has no room for arguments. A module
-*  started by typing its name gets the rest of the line exactly as a file
-*  does; where the bytes came from is not something a program should be able
-*  to tell from its own argv. The argument block is built
-*  either way - a program compiled as void _start(int argc, char **argv)
+*  The argument block is built
+*  always - a program compiled as void _start(int argc, char **argv)
 *  reads [esp+4] and [esp+8] whether it was given anything or not, so a path
 *  that skipped this would hand it two words of whatever the stack page ends
 *  in. There is no "no arguments" case, only argc == 1. */
@@ -1271,8 +1268,8 @@ static int spawn_image(const exec_image *img, const char *name,
 }
 
 /* Loads the ELF file at path as a new ring 3 task and returns its pid, or a
-*  negative value with exec_last_error() set. Like exec_spawn(), the task
-*  comes back suspended.
+*  negative value with exec_last_error() set. The task comes back
+*  suspended.
 *
 *  args is everything behind the program name on the command line, one
 *  string, or 0 when there is nothing. It is split into words here, not by

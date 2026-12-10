@@ -5,9 +5,9 @@
 #  Usage:  tools/docker/mtools.sh [RESERVED_SECTORS]
 #
 #  The boot image is one FAT16 volume whose reserved sectors hold the boot
-#  chain, the kernel and the boot modules, so the Makefile formats it with
-#  "mformat -R <RESERVED_SECTORS from boot/layout.inc>" -- a number in the
-#  thousands. mtools 4.0.43, which Ubuntu 24.04 ships, parses -R into an
+#  chain and the kernel, so the Makefile formats it with
+#  "mformat -R <RESERVED_SECTORS from boot/layout.inc>" -- a number above a
+#  thousand. mtools 4.0.43, which Ubuntu 24.04 ships, parses -R into an
 #  8-bit field and refuses anything above 255; 4.0.48 and later are fine.
 #
 #  With a sector count, the installed mformat is asked first -- a throwaway
