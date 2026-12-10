@@ -2247,22 +2247,33 @@ static void fat_tail_make(const uint8_t *b, uint32_t n, uint8_t *out)
 
 /* The n of an entry that looks like BASIS~n with the same extension as b,
 *  or 0. Only a candidate: the caller still compares the whole name, because
-*  "AB~1" and "ABC~1" both carry a 1. */
+*  "AB~1" and "ABC~1" both carry a 1.
+*
+*  The tail is read from the LAST '~' of the base, which is where
+*  fat_tail_make() puts it: digits follow it, then spaces. A basis can have
+*  a '~' of its own -- "~$Report.docx", the lock file Word leaves, has the
+*  basis "~$REPORT" -- and reading from the first one saw "$REPO~1" where
+*  digits should be, found no tail, and handed the next name with the same
+*  basis ~1 a second time: two entries with one 8.3 name. */
 static uint32_t fat_tail_of(const uint8_t *e, const uint8_t *b)
 {
     uint32_t i;
+    uint32_t t = 8;
     uint32_t n = 0;
     uint32_t digits = 0;
 
     if (!fat_bytes_eq(e + 8, b + 8, 3))
         return 0;
 
-    for (i = 0; i < 8 && e[i] != '~'; i++)
-        ;
-    if (i >= 7)
+    for (i = 0; i < 8; i++)
+    {
+        if (e[i] == '~')
+            t = i;
+    }
+    if (t >= 7)
         return 0;
 
-    for (i++; i < 8 && e[i] >= '0' && e[i] <= '9'; i++)
+    for (i = t + 1; i < 8 && e[i] >= '0' && e[i] <= '9'; i++)
     {
         n = n * 10 + (uint32_t)(e[i] - '0');
         digits++;

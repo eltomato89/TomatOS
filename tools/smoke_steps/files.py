@@ -2,7 +2,7 @@
 
 fstest runs from /BIN (it is not a boot module) and prints "fstest: OK" when
 every check held; any "fstest: FAIL" line names the one that did not. It
-leaves two files in /fstest on purpose:
+leaves four files in /fstest on purpose:
 
   Notizen.txt          the commands ls, cat, cp and rm work on it next, the
                        way a person would at the prompt: a long name in a
@@ -12,8 +12,12 @@ leaves two files in /fstest on purpose:
   Ein langer Name.txt  read back here on the host once QEMU has quit, with
                        mtools, which knows nothing of TomatOS: a long name the
                        kernel wrote has to be a long name to everybody else
+  ~$Report.docx        two names whose 8.3 basis has a '~' of its own; the
+  ~$Reports.docx       kernel once gave both the same 8.3 name, ~$REPO~1.DOC
 
-fsck.fat (zz_fsck.py) then checks the volume, long name entries included.
+Once QEMU has quit, mdir also lists the whole volume, and no directory may
+hold one 8.3 name twice. fsck.fat (zz_fsck.py) then checks the volume, long
+name entries included.
 """
 
 import os
@@ -23,6 +27,7 @@ import subprocess
 LONG_NAME = "Ein langer Name.txt"
 LONG_TEXT = "Ein langer Name, von fstest geschrieben.\n"
 NOTES_TEXT = "fstest was here"
+LOCK_NAMES = ("~$Report.docx", "~$Reports.docx")
 
 # Lower case only: the smoke test types with sendkey, which has no shift
 # for letters (KEYMAP in smoke-test.py). Too long for 8.3, so cp creates it
@@ -57,6 +62,33 @@ def _mtools(ctx, tool, *args):
     return result.returncode, result.stdout.decode("utf-8", "replace")
 
 
+def _duplicate_short_names(listing):
+    """The 8.3 names that a directory of an "mdir -/ -a" listing holds more
+    than once, as (directory, name) pairs.
+
+    An entry line starts with its 8.3 name in the first twelve columns,
+    "NAME     EXT". The volume header and the totals start with a blank;
+    "Directory for" and "Total files listed" are told by their words."""
+    seen = {}
+    dups = []
+    where = None
+    for line in listing.splitlines():
+        if line.startswith("Directory for "):
+            where = line[len("Directory for "):].strip()
+            seen = {}
+            continue
+        if where is None or not line or line[0] == " ":
+            continue
+        if line.startswith("Total files listed"):
+            where = None
+            continue
+        name = line[:12]
+        if name in seen:
+            dups.append((where, name))
+        seen[name] = True
+    return dups
+
+
 def after_exit(ctx):
     mdir = shutil.which("mdir")
     mtype = shutil.which("mtype")
@@ -81,3 +113,23 @@ def after_exit(ctx):
                           % (LONG_NAME, text, LONG_TEXT))
 
     ctx.report("long names", "mtools reads \"%s\"" % LONG_NAME)
+
+    for name in LOCK_NAMES:
+        if name not in listing:
+            print(listing)
+            raise ctx.failure("mdir does not list \"%s\" in /fstest -- its "
+                              "output is above" % name)
+
+    rc, everything = _mtools(ctx, mdir, "-/", "-a", "::/")
+    if rc != 0:
+        print(everything)
+        raise ctx.failure("mdir could not list the whole volume -- its "
+                          "output is above")
+    dups = _duplicate_short_names(everything)
+    if dups:
+        print(everything)
+        raise ctx.failure("the volume holds one 8.3 name twice: %s"
+                          % ", ".join("%s in %s" % (n.rstrip(), d)
+                                      for d, n in dups))
+
+    ctx.report("8.3 names", "no directory holds one twice")

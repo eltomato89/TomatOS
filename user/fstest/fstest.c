@@ -5,12 +5,13 @@
 *        time in proportion to its length.
 *
 *  Everything happens under /fstest, which is emptied first, so the test can
-*  run twice on one disk. Two files are LEFT there on purpose, for the steps
+*  run twice on one disk. Four files are LEFT there on purpose, for the steps
 *  that come after it (tools/smoke_steps/files.py): "Notizen.txt", which the
-*  commands ls, cat, cp and rm work on next, and "Ein langer Name.txt",
-*  which the smoke test reads back on the host with mtools once the guest is
-*  gone - the proof that a long name written here is a long name to every
-*  other system as well.
+*  commands ls, cat, cp and rm work on next, "Ein langer Name.txt", which
+*  the smoke test reads back on the host with mtools once the guest is gone
+*  - the proof that a long name written here is a long name to every other
+*  system as well - and the two Word lock file names, "~$Report.docx" and
+*  "~$Reports.docx", whose 8.3 names mtools then checks are not the same.
 *
 *  Uses newlib for printf and the string functions, and talks to the
 *  kernel through tomatos/sys.h directly rather than through the C
@@ -34,6 +35,12 @@
 #define LONG_TEXT    "Ein langer Name, von fstest geschrieben.\n"
 #define NOTES_NAME   "Notizen.txt"
 #define NOTES_TEXT   "fstest was here\n"
+
+/* Two names with one basis, "~$REPORT.DOC", that has a '~' of its own. */
+#define LOCK_NAME_1  "~$Report.docx"
+#define LOCK_NAME_2  "~$Reports.docx"
+#define LOCK_ALIAS_1 "~$REPO~1.DOC"
+#define LOCK_ALIAS_2 "~$REPO~2.DOC"
 
 /* The file the timing check reads: 512 KiB, in reads of 8 KiB. */
 #define BIG_SIZE     (512u * 1024u)
@@ -569,6 +576,22 @@ static void test_long_names(void)
 	      "a free ~1 is taken again", 0);
 	check(file_is("langer~2.txt", "2"), "~2 still reaches its file", 0);
 
+	/* A basis with a '~' in it, as Word's lock files have. The tail is
+	*  the last '~', not the first: read from the first, the existing ~1
+	*  went unseen and the second name got ~1 as well. */
+	rc = put_file(LOCK_NAME_1, "lock 1");
+	check(rc == 6, "create \"" LOCK_NAME_1 "\"", rc);
+	rc = put_file(LOCK_NAME_2, "lock 2");
+	check(rc == 6, "create \"" LOCK_NAME_2 "\"", rc);
+	check(file_is(LOCK_NAME_1, "lock 1") && file_is(LOCK_NAME_2, "lock 2"),
+	      "both lock file names reach their own file", 0);
+	ino1 = ino_of(LOCK_ALIAS_1);
+	check(ino1 != 0 && ino1 == ino_of(LOCK_NAME_1),
+	      "the first lock file is " LOCK_ALIAS_1, (int)ino1);
+	ino = ino_of(LOCK_ALIAS_2);
+	check(ino != 0 && ino == ino_of(LOCK_NAME_2),
+	      "the second lock file is " LOCK_ALIAS_2, (int)ino);
+
 	/* UTF-8, and case folding beyond ASCII. */
 	rc = put_file("Gr\xc3\xb6\xc3\x9f" "e.txt", "utf8");
 	check(rc == 4, "create a name with umlauts", rc);
@@ -779,6 +802,10 @@ int main(int argc, char **argv)
 	check(rc == (int)strlen(LONG_TEXT), "leave " LONG_NAME " behind", rc);
 	rc = put_file(DIR_TOP "/" NOTES_NAME, NOTES_TEXT);
 	check(rc == (int)strlen(NOTES_TEXT), "leave " NOTES_NAME " behind", rc);
+	rc = put_file(DIR_TOP "/" LOCK_NAME_1, "lock 1");
+	check(rc == 6, "leave " LOCK_NAME_1 " behind", rc);
+	rc = put_file(DIR_TOP "/" LOCK_NAME_2, "lock 2");
+	check(rc == 6, "leave " LOCK_NAME_2 " behind", rc);
 
 	if (failures != 0)
 	{
