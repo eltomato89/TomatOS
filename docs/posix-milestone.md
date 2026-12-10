@@ -134,6 +134,13 @@ Collected from the streams' reports, so that nothing gets lost:
   fallback once the console answers TCGETS (stream B).
 - **twin.c.** Move it from `user/lib/twin/` into `user/lib/tomatos/`; that
   directory's wildcard adds it to libtomatos.a.
+- **twin waits by polling.** Until `poll()` exists (stream B), twin's
+  event wait is a non-blocking read with 10 ms sleeps; its poll path is
+  written but untested. Switch it over and test it once B is in.
+- **Windows, not covered by the smoke test.** The smoke test can only send
+  keys, so mouse clicks into a client window, the close button and the
+  File menu's "New Demo Window" are untested there. Test them by hand in
+  QEMU, together with desktop + two wdemo + fetch at once (the 64 MB case).
 
 ## How a stream finishes
 
