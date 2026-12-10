@@ -138,10 +138,20 @@ DESKTOP_UP = "gui: desktop up"
 
 # 7. The prompt. The shell is at scan(), waiting for the keyboard, which means
 #    the keyboard IRQ arrived and the console task is not spinning somewhere.
-#    It is also what we have to see before it is any use pressing keys. With
-#    the desktop in the way it only comes after Escape has closed the desktop,
-#    so it also proves the way back to the console works.
+#    It is also what we have to see before it is any use pressing keys.
+#
+#    The shell runs BESIDE the desktop: it prints its prompt as soon as the
+#    desktop has the screen, and reads what is typed into the desktop's
+#    Terminal window. So the prompt that matters here is the one after
+#    Escape -- the shell prints it again on the console when the screen comes
+#    back (the Ctrl+R that getch() hands scan() in src/drivers/input/kb.c),
+#    which proves both the way back and that the shell noticed it.
 PROMPT = "@TomatOS>"
+
+# What the shell prints when a program it started has ended -- see
+# sys_exit() in src/kernel/syscall.c and the fault handler in isrs.c. Seen
+# before the desktop is up, it means the desktop ended without coming up.
+TASK_ENDED = re.compile(r"^Task \d+ (exited|aborted)", re.M)
 
 # And the two things that mean there is no point waiting any longer. Both come
 # from the fault handler in src/kernel/isrs.c: the first is the banner over its
@@ -212,6 +222,16 @@ COMMANDS = [
             "Goodbye - exiting with status 42.",
         ],
     ),
+]
+
+
+# And typed into the desktop's Terminal instead of at the console, after the
+# commands above have run: a program, to prove the keys reach the shell and
+# the program's output comes back, and "gfx", which must refuse while the
+# desktop has the screen rather than paint over it.
+TERMINAL_COMMANDS = [
+    ("hello", ["Goodbye - exiting with status 42."]),
+    ("gfx", ["the desktop has the screen"]),
 ]
 
 
@@ -297,15 +317,56 @@ class _PageHandler(http.server.BaseHTTPRequestHandler):
             self._plain(404, b"not here\n")
 
 
+class _SilentServer(object):
+    """Takes a connection and the request on it, and never answers -- the
+    program that waits for the answer is the one Ctrl+C has to stop. Each
+    connection is held until the test ends."""
+
+    def __init__(self):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(4)
+        self.port = self.sock.getsockname()[1]
+        self.held = []
+        self.closed = False
+
+    def serve_forever(self):
+        while not self.closed:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            self.held.append(conn)
+
+    def shutdown(self):
+        self.closed = True
+
+    def server_close(self):
+        for conn in self.held:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
 class TestServers(object):
     """The plain HTTP server and, if openssl can make a certificate, the TLS
-    one. Bound to loopback only: QEMU's user network delivers the guest's
-    10.0.2.2 there, and nothing else needs to reach them."""
+    one, and a server that never answers. Bound to loopback only: QEMU's user
+    network delivers the guest's 10.0.2.2 there, and nothing else needs to
+    reach them."""
 
     def __init__(self, workdir):
         self.servers = []
         self.note = None
         self.tls_port = None
+
+        silent = _SilentServer()
+        self._start(silent)
+        self.silent_port = silent.port
 
         handler = type("Handler", (_PageHandler,), {})
         plain = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -335,7 +396,7 @@ class TestServers(object):
         handler.tls_port = self.tls_port
 
     def _start(self, server):
-        server.daemon_threads = True
+        server.daemon_threads = True    # harmless on the silent one
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         self.servers.append(server)
@@ -720,7 +781,8 @@ def main():
     log_path = os.path.join(outdir, "boot.log")
     shot_path = os.path.join(outdir, "screen.ppm")
     desktop_path = os.path.join(outdir, "desktop.png")
-    for stale in (log_path, shot_path, desktop_path):
+    terminal_path = os.path.join(outdir, "terminal.png")
+    for stale in (log_path, shot_path, desktop_path, terminal_path):
         if os.path.exists(stale):
             os.unlink(stale)
 
@@ -853,18 +915,19 @@ def main():
 
         # --- the desktop -------------------------------------------------
         #
-        # The prompt turning up first means the shell decided against the
-        # desktop or the desktop died at once; either way there is no point
-        # in sitting out the timeout for a line that is not coming.
+        # The desktop ending first means it died before its first frame, or
+        # never got the screen; either way there is no point in sitting out
+        # the timeout for a line that is not coming. (The prompt is no sign
+        # of that any more: the shell prints it as soon as the desktop has
+        # the screen, which is before the desktop's first frame.)
         mark = len(text)
         while True:
             text = read_log(log_path)
             if DESKTOP_UP in text[mark:]:
                 break
-            if PROMPT in text[mark:]:
-                fail("the shell reached its prompt without the desktop "
-                     "having come up -- the line above the prompt says why",
-                     text)
+            if TASK_ENDED.search(text, mark):
+                fail("the desktop ended without having come up -- the lines "
+                     "above say why", text)
             outcome, text = wait_for(log_path, DESKTOP_UP, min(deadline,
                                      time.time() + 1.0), qemu, mark)
             if outcome == "ok":
@@ -962,10 +1025,70 @@ def main():
                   % ("ran \"%s\"" % command.split()[0], time.time() - started,
                      "  (%s)" % command if " " in command else ""))
 
+        # --- the Terminal ----------------------------------------------
+        #
+        # The desktop again, this time with its Terminal open in front
+        # ("gui -t"), and the same shell driven through it: every key below
+        # goes to the desktop, which hands it to the console with
+        # SYS_CONWRITE, and every line asserted on is the shell's own output
+        # on COM1 -- the same bytes the window reads with SYS_CONREAD. The
+        # screenshot is the evidence that the window shows them.
+        mark = len(text)
+        monitor.type_line("gui -t")
+        expect("the desktop to come up again for the Terminal", DESKTOP_UP,
+               since=mark)
+        text = expect("the shell's prompt beside the desktop -- run_wait() "
+                      "lets a program that has the screen run on its own",
+                      PROMPT, since=mark)
+        print("  ok      : %-14s %.1f s" % ("gui -t", time.time() - started))
+
+        # The window reads the console on the desktop's next turn; a moment
+        # for it, so that the first key is not typed at a window that is
+        # still being drawn.
+        time.sleep(1.0)
+
+        for command, expectations in TERMINAL_COMMANDS:
+            mark = len(text)
+            monitor.type_line(command)
+            for needle in expectations:
+                text = expect("the output of \"%s\" typed into the Terminal"
+                              % command, needle, since=mark)
+            text = expect("the prompt to come back in the Terminal after "
+                          "\"%s\"" % command, PROMPT, since=mark)
+            print("  ok      : %-14s %.1f s"
+                  % ("term \"%s\"" % command, time.time() - started))
+
+        # Ctrl+C: a fetch from a server that takes the request and never
+        # answers, which would hold the shell until fetch gave up on its own.
+        # The shell must abort it and come back at once.
+        mark = len(text)
+        monitor.type_line("fetch 10.0.2.2 / %d" % servers.silent_port)
+        text = expect("fetch to connect to the server that never answers",
+                      "fetch: connected", since=mark)
+        stopped = time.time()
+        monitor.command("sendkey ctrl-c", settle=0.1)
+        text = expect("^C from the shell after Ctrl+C in the Terminal", "^C",
+                      since=mark)
+        text = expect("the prompt after Ctrl+C stopped fetch", PROMPT,
+                      since=mark)
+        print("  ok      : %-14s %.1f s after the key"
+              % ("ctrl+c", time.time() - stopped))
+
+        terminal_path = os.path.join(outdir, "terminal.png")
+        if monitor.screenshot_png(terminal_path):
+            print("  ok      : %-14s %s" % ("screenshot", terminal_path))
+
+        mark = len(read_log(log_path))
+        monitor.command("sendkey esc", settle=0.1)
+        text = expect("the prompt on the console again after Escape closed "
+                      "the desktop with the Terminal open", PROMPT, since=mark)
+        print("  ok      : %-14s %.1f s" % ("console again", time.time() - started))
+
         print("")
         print("smoke test PASSED in %.1f s -- %s booted into the desktop, "
               "went back to the console, mounted its filesystem, ran %s, "
-              "fetched pages over HTTP%s and ran fputest."
+              "fetched pages over HTTP%s, ran fputest, and drove the shell "
+              "through the desktop's Terminal, Ctrl+C included."
               % (time.time() - started, os.path.basename(args.image),
                  " and ".join('"%s"' % name for name, _ in COMMANDS),
                  " and HTTPS" if servers.tls_port is not None else ""))
