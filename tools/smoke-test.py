@@ -55,13 +55,16 @@ a test that only exists inside a YAML file is one nobody runs before pushing.
 """
 
 import argparse
+import http.server
 import os
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 
@@ -212,6 +215,156 @@ COMMANDS = [
 ]
 
 
+# --- the network, HTTPS, and the floating point unit ------------------------
+#
+# Then the platform a browser will stand on, typed at the same prompt. All of
+# it stays inside the machine running the test: QEMU's user network answers
+# DHCP itself and turns 10.0.2.2 into this host's loopback address, so the
+# guest reaches two small servers this script starts -- plain HTTP and HTTPS,
+# on ports the kernel of this host picks -- and nothing on the internet is
+# involved. A test that needed example.com would fail whenever a runner's
+# network did, and say nothing about TomatOS when it did.
+#
+# What each step proves:
+#
+#   dhcp          the card, the driver and the stack: a lease, from QEMU.
+#   /chunked      fetch over plain HTTP/1.1, the body in chunks of growing
+#                 size, so the decoder in user/lib/http/http.c has to put
+#                 the page back together -- the LAST line is the needle.
+#   -k https      the TLS handshake through BearSSL: the program's heap
+#                 (the connection is malloc()ed), its 64 KiB stack, SSE2,
+#                 SYS_GETRANDOM, the non-waiting network calls. The
+#                 certificate is a throwaway one made with openssl below,
+#                 hence -k.
+#   https         the same without -k must be REFUSED, and for the right
+#                 reason: a self-made certificate is signed by nobody this
+#                 machine trusts. The proof that certificates are checked at
+#                 all -- a client that accepted everything would pass every
+#                 other step.
+#   /redir        a 302 from the plain server to the TLS one, followed.
+#   fputest       two copies of a program filling every XMM and x87 register
+#                 across task switches; both must report OK.
+#
+# Without openssl on the PATH the two https steps and the redirect cannot be
+# set up; the test then says so and checks the rest, rather than failing for
+# a missing tool or pretending to have checked TLS.
+PAGE_LINES = 120
+PAGE = "".join("line %d of the smoke test page\n" % n
+               for n in range(1, PAGE_LINES + 1)).encode("ascii")
+PAGE_LAST = "line %d of the smoke test page" % PAGE_LINES
+
+
+class _PageHandler(http.server.BaseHTTPRequestHandler):
+    """The test page, whole or chunked, and a redirect to the TLS server."""
+
+    protocol_version = "HTTP/1.1"
+    tls_port = None
+
+    def log_message(self, *args):
+        pass
+
+    def _plain(self, code, body, headers=()):
+        self.send_response(code)
+        for name, value in headers:
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == "/page":
+            self._plain(200, PAGE, [("Content-Type", "text/plain")])
+        elif self.path == "/chunked":
+            # Chunks of 1, 10, 37, 118 ... bytes, with an extension on each
+            # size line and a trailer at the end: everything the decoder has
+            # to step over, in one response.
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            at, size = 0, 1
+            while at < len(PAGE):
+                piece = PAGE[at:at + size]
+                self.wfile.write(b"%x;n=1\r\n" % len(piece) + piece + b"\r\n")
+                at += size
+                size = size * 3 + 7
+            self.wfile.write(b"0\r\nX-Done: yes\r\n\r\n")
+        elif self.path == "/redir" and self.tls_port is not None:
+            self._plain(302, b"moved\n", [("Location", "https://10.0.2.2:%d/page"
+                                                      % self.tls_port)])
+        else:
+            self._plain(404, b"not here\n")
+
+
+class TestServers(object):
+    """The plain HTTP server and, if openssl can make a certificate, the TLS
+    one. Bound to loopback only: QEMU's user network delivers the guest's
+    10.0.2.2 there, and nothing else needs to reach them."""
+
+    def __init__(self, workdir):
+        self.servers = []
+        self.note = None
+        self.tls_port = None
+
+        handler = type("Handler", (_PageHandler,), {})
+        plain = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self._start(plain)
+        self.http_port = plain.server_address[1]
+
+        cert = os.path.join(workdir, "cert.pem")
+        key = os.path.join(workdir, "key.pem")
+        try:
+            subprocess.run(
+                ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                 "-keyout", key, "-out", cert, "-days", "2",
+                 "-subj", "/CN=10.0.2.2",
+                 "-addext", "subjectAltName=DNS:10.0.2.2,IP:10.0.2.2"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True)
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(cert, key)
+        except (OSError, subprocess.CalledProcessError, ssl.SSLError) as why:
+            self.note = ("no certificate for the HTTPS server (%s), so the "
+                         "https steps are skipped" % why)
+            return
+
+        secure = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        secure.socket = context.wrap_socket(secure.socket, server_side=True)
+        self._start(secure)
+        self.tls_port = secure.server_address[1]
+        handler.tls_port = self.tls_port
+
+    def _start(self, server):
+        server.daemon_threads = True
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.servers.append(server)
+
+    def commands(self):
+        """The steps above, with the ports filled in."""
+        steps = [
+            ("dhcp", ["Bound in"]),
+            ("fetch http://10.0.2.2:%d/chunked" % self.http_port,
+             ["HTTP/1.1 200 OK", PAGE_LAST, "(chunked)"]),
+        ]
+        if self.tls_port is not None:
+            steps += [
+                ("fetch -k https://10.0.2.2:%d/page" % self.tls_port,
+                 ["TLS 1.2", "HTTP/1.1 200 OK", PAGE_LAST]),
+                ("fetch https://10.0.2.2:%d/page" % self.tls_port,
+                 ["not signed by any authority"]),
+                ("fetch -k http://10.0.2.2:%d/redir" % self.http_port,
+                 ["302 -- following it to https://", PAGE_LAST, "1 redirect"]),
+            ]
+        steps.append(("fputest", ["fputest: OK (", "fputest: OK child"]))
+        return steps
+
+    def close(self):
+        for server in self.servers:
+            server.shutdown()
+            server.server_close()
+
+
 # --- the keyboard ----------------------------------------------------------
 #
 # "sendkey" presses a key by its position on a US keyboard, and the kernel's
@@ -223,15 +376,17 @@ COMMANDS = [
 #        ("sendkey minus" lands on the German sharp s instead)
 #   "/"  is Shift+7 on a German board, so it is  sendkey shift-7
 #
+#   ":"  is Shift+. on a German board, so it is  sendkey shift-dot
+#
 # and because QWERTZ swaps two letters, "y" and "z" have to be swapped back.
 # There is no upper case: sendkey has no notion of a shifted letter, it would
 # have to be spelled "shift-a", so the commands above are lower case only.
 #
-# Neither command this file types needs any of that today. The table is here
-# because the next command somebody adds might, and finding this out from the
-# symptom -- a shell that answers "Unknown command: sllash" -- is a bad
-# afternoon.
-KEYMAP = {" ": "spc", ".": "dot", "-": "slash", "/": "shift-7", "y": "z", "z": "y"}
+# The URLs of the network steps need all three. Finding out about any of
+# them from the symptom -- a shell that answers "Unknown command: sllash", or
+# a fetch of "http.//10.0.2.2" -- is a bad afternoon.
+KEYMAP = {" ": "spc", ".": "dot", "-": "slash", "/": "shift-7", ":": "shift-dot",
+          "y": "z", "z": "y"}
 
 
 def key_for(char):
@@ -631,6 +786,15 @@ def main():
     print("  qemu    : %s" % " ".join(argv))
     print("  log     : %s" % log_path)
 
+    # The servers for the network steps, before QEMU: their ports have to
+    # be known before anything is typed, and a certificate that cannot be
+    # made is better reported before the boot than after it.
+    servers = TestServers(sockdir)
+    commands = COMMANDS + servers.commands()
+    print("  servers : http on %d, %s"
+          % (servers.http_port, "https on %d" % servers.tls_port
+             if servers.tls_port is not None else servers.note))
+
     started = time.time()
     deadline = started + args.timeout
 
@@ -771,7 +935,7 @@ def main():
               % ("filesystem", match.group(1), match.group(2)))
 
         # --- and now make it do something -------------------------------
-        for command, expectations in COMMANDS:
+        for command, expectations in commands:
             # Everything already in the log was printed before this command was
             # typed and must not be allowed to satisfy it, so each expectation
             # is matched only against what comes after this mark.
@@ -794,14 +958,19 @@ def main():
             # commit that turned it red.
             text = expect("the prompt to come back after \"%s\"" % command,
                           PROMPT, since=mark)
-            print("  ok      : %-14s %.1f s" % ("ran \"%s\"" % command,
-                                                time.time() - started))
+            print("  ok      : %-14s %.1f s%s"
+                  % ("ran \"%s\"" % command.split()[0], time.time() - started,
+                     "  (%s)" % command if " " in command else ""))
 
         print("")
         print("smoke test PASSED in %.1f s -- %s booted into the desktop, "
-              "went back to the console, mounted its filesystem and ran %s."
+              "went back to the console, mounted its filesystem, ran %s, "
+              "fetched pages over HTTP%s and ran fputest."
               % (time.time() - started, os.path.basename(args.image),
-                 " and ".join('"%s"' % name for name, _ in COMMANDS)))
+                 " and ".join('"%s"' % name for name, _ in COMMANDS),
+                 " and HTTPS" if servers.tls_port is not None else ""))
+        if servers.note:
+            print("  note    : %s" % servers.note)
         if args.keep:
             print("")
             print(read_log(log_path))
@@ -835,6 +1004,7 @@ def main():
                     qemu.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     pass
+        servers.close()
         shutil.rmtree(sockdir, ignore_errors=True)
 
 
