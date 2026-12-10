@@ -214,6 +214,9 @@ extern int vmm_map_in(addrspace_t space, uint32_t virt, uint32_t phys, uint32_t 
 extern int vmm_unmap_in(addrspace_t space, uint32_t virt);
 extern uint32_t vmm_get_phys_in(addrspace_t space, uint32_t virt);
 
+/* Frames below below_phys mapped in the private part of a space. */
+extern uint32_t vmm_space_frames(addrspace_t space, uint32_t below_phys);
+
 /* Non-zero if virt is mapped AND reachable from ring 3 in the active space,
 *  i.e. the PAGE_USER bit is set in both the directory and the table entry.
 *  This is the check a system call needs for a pointer it was handed: being

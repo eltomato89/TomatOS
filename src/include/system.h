@@ -104,12 +104,6 @@ typedef struct {
 extern const char *tomatos_version(void);
 extern const char *tomatos_build(void);
 
-/* Starts the task that obtains the address by DHCP and keeps the lease
-*  renewed. Called from kernel() after the network is up; does nothing on a
-*  machine without a card. In main.c because it shares the shell's notion of
-*  where the address came from -- see net_dhcp_task() there. */
-extern void net_dhcp_boot(void);
-
 extern void *memcpy(void *dest, const void *src, size_t count);
 extern void *memset(void *dest, char val, size_t count);
 extern unsigned short *memsetw(unsigned short *dest, unsigned short val, size_t count);
@@ -403,6 +397,13 @@ extern uint32_t task_wake_count(void);
 *  task, so (pid, generation) names one task forever while a pid alone is
 *  reused. */
 extern uint32_t taskmgr_task_gen(int pid);
+
+/* Milliseconds a task has spent on the CPU since it started; kinfo(TASK). */
+extern uint32_t taskmgr_task_cpu_ms(int pid);
+
+/* A task's name and its priority; "" and 0 for a pid that names no slot. */
+extern const char *taskmgr_task_name(int pid);
+extern int taskmgr_task_priority(int pid);
 
 /* Gives up the rest of the current time slice. For a task that has work left
 *  but nothing to wait for. */

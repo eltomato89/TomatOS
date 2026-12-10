@@ -52,6 +52,9 @@ extern int fat_mount(int drive);
 
 extern int fat_mounted(void);
 
+/* The block device number of the mounted volume, or -1. */
+extern int fat_device(void);
+
 /* "FAT12", "FAT16" or "FAT32", or "" when nothing is mounted. */
 extern const char *fat_type(void);
 

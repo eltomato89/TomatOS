@@ -1044,6 +1044,37 @@ uint32_t vmm_get_phys_in(addrspace_t space, uint32_t virt)
 	return phys_of(space, virt);
 }
 
+/* How many frames of RAM a space maps in its private three quarters, for
+*  kinfo(TASK). Only the tables that are there are walked -- a program has a
+*  handful -- so this is a few thousand reads, not a million. A page whose
+*  frame lies above below_phys is not counted: that is the framebuffer or a
+*  device the program was given a window onto, not memory it holds. */
+uint32_t vmm_space_frames(addrspace_t space, uint32_t below_phys)
+{
+	uint32_t *dir;
+	uint32_t *table;
+	uint32_t count;
+	uint32_t di;
+	uint32_t ti;
+
+	if (page_directory == 0 || space == 0 || space > DIRECT_MAP_LIMIT) return 0;
+
+	dir = dir_of(space);
+	count = 0;
+	for (di = 0; di < KERNEL_DIR_FIRST; di++)
+	{
+		if (!(dir[di] & PAGE_PRESENT)) continue;
+		table = table_of(dir[di]);
+		for (ti = 0; ti < 1024; ti++)
+		{
+			if ((table[ti] & PAGE_PRESENT)
+			    && (table[ti] & PAGE_ADDR_MASK) < below_phys)
+				count++;
+		}
+	}
+	return count;
+}
+
 int vmm_is_user_mapped(uint32_t virt)
 {
 	uint32_t pde;

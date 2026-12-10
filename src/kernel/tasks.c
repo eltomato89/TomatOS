@@ -261,6 +261,15 @@ static volatile uint32_t task_wakes;
 *  remembers the pair (pid, generation) and checks both. */
 static uint32_t task_gen[MAX_TASKS];
 
+/* Time on the CPU, in timer ticks -- milliseconds at the 1000 Hz the timer
+*  runs at -- since the slot got its task. schedule() runs once per tick and
+*  charges the tick to whoever it interrupted, which is sampling rather than
+*  measuring: a task that blocks a microsecond before every tick is charged
+*  nothing, one that wakes just before it is charged a whole millisecond.
+*  Over a second that evens out, and a second is the resolution anybody
+*  reads it at ("ps", the Activity window). Cleared by occupy_slot(). */
+static uint32_t task_cpu_ticks[MAX_TASKS];
+
 /* Kills held back -- see taskmgr_task_kill(). task_nokill counts how deep
 *  the task is in sections that must not be cut short; a kill that arrives
 *  while it is above 0 is parked in task_kill_pending (with its number in
@@ -1312,9 +1321,11 @@ struct regs* schedule(struct regs* cpu)
 		}
 	}
 
-	//If a task is running, save its state.
+	//If a task is running, save its state -- and charge it the tick, see
+	//task_cpu_ticks[].
     if (current_task >= 0) {
         task_states[current_task] = cpu;
+        task_cpu_ticks[current_task]++;
     }
 
 	//Deadlines first, so that a task whose timeout came due this tick is
@@ -1702,6 +1713,7 @@ static void occupy_slot(int slot, const char *name, int prio, addrspace_t space)
 	/* A new occupant, so a new generation -- see task_gen[]. Before the
 	*  state changes, so nobody can see the new task with the old number. */
 	task_gen[slot]++;
+	task_cpu_ticks[slot] = 0;
 
 	/* A killed task that died inside a stretch (a fault there) leaves its
 	*  count and perhaps a parked kill behind; the new one starts with
@@ -2450,6 +2462,31 @@ int taskmgr_task_state(int pid)
 	if(pid < 0 || pid > MAX_TASKS-1) return TASK_STATE_NULL;
 
 	return tasks[pid].state;
+}
+
+//The time a task has had on the CPU, in milliseconds -- see task_cpu_ticks[].
+//0 for a pid that names no slot.
+uint32_t taskmgr_task_cpu_ms(int pid)
+{
+	if(pid < 0 || pid > MAX_TASKS-1) return 0;
+
+	return task_cpu_ticks[pid];
+}
+
+//A task's name and priority, for kinfo(TASK). "" and 0 for a pid that names
+//no slot.
+const char *taskmgr_task_name(int pid)
+{
+	if(pid < 0 || pid > MAX_TASKS-1) return "";
+
+	return tasks[pid].name;
+}
+
+int taskmgr_task_priority(int pid)
+{
+	if(pid < 0 || pid > MAX_TASKS-1) return 0;
+
+	return tasks[pid].priority;
 }
 
 //Why an aborted task was aborted: the text taskmgr_task_abort() was given --

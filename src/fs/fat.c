@@ -3554,6 +3554,13 @@ static int fat_mount_unlocked(int drive)
 *  go to zero would be computing lbas from half a volume. fat_reset() clearing
 *  fat_is_mounted first is what makes the failure path safe rather than what
 *  makes the concurrency safe. */
+/* The block device the mounted volume is on, -1 when nothing is; for
+*  kinfo(BLOCK), which marks it. */
+int fat_device(void)
+{
+    return fat_mounted() ? fat_drive : -1;
+}
+
 int fat_mount(int drive)
 {
     uint32_t i;
