@@ -59,13 +59,15 @@ jobs:
     # "ubuntu-24.04" here is the one-line way back.
     runs-on: ubuntu-latest
 
-    # The build takes seconds and the boot takes seconds; anything that has not
-    # finished in a quarter of an hour is stuck, and GitHub's own default would
-    # let it sit there for six hours before saying so. The smoke test enforces
-    # its own timeout from the inside, which is the one that produces a usable
-    # error message -- this is only the outer guard for everything that is not
-    # the smoke test.
-    timeout-minutes: 15
+    # The build takes a minute or two and the boot well under one -- plus,
+    # when the newlib cache below misses, a download of newlib and a build of
+    # it that takes a few minutes on a runner. Anything that has not finished
+    # in half an hour is stuck, and GitHub's own default would let it sit
+    # there for six hours before saying so. The smoke test enforces its own
+    # timeout from the inside, which is the one that produces a usable error
+    # message -- this is only the outer guard for everything that is not the
+    # smoke test.
+    timeout-minutes: 30
 
     outputs:
       # Passed to the release job so that it can find the artefacts this job
@@ -89,9 +91,13 @@ jobs:
             >> "$GITHUB_OUTPUT"
 
       - name: Install the toolchain
-        # Worked out by running exactly this in a clean Ubuntu 24.04 root and
-        # then building, rather than by guessing at names. Three of these are
-        # not obvious and each cost a failed build to find:
+        # The package list is tools/docker/packages.txt, one package per line
+        # with the reason for each next to it, and the local build container
+        # (tools/docker/Dockerfile) installs the very same file -- so what
+        # builds in the container builds here, and a package added for one is
+        # there for the other. Worked out by running it in a clean Ubuntu
+        # 24.04 root and then building, rather than by guessing at names.
+        # Three of them are not obvious and each cost a failed build to find:
         #
         #   gcc-multilib  is what makes "gcc -m32" more than an error message.
         #                 It brings libc6-dev-i386 and lib32gcc-s1, and the
@@ -116,62 +122,39 @@ jobs:
         #                 rather than part of vim-common, and it is not in a
         #                 minimal root.
         #
-        # The rest are the obvious ones: nasm assembles the boot chain and the
-        # interrupt stubs, mtools writes the FAT16 volume without needing root
-        # or a loop device, grub-common provides grub-mkrescue and grub-pc-bin
-        # the i386-pc modules it puts on the ISO, xorriso is what actually
-        # writes the ISO, and qemu-system-x86 is what boots the result.
-        #
-        # python3 and openssl are already on the runner image; they are listed
-        # anyway so that this line is the whole truth about what the build and
-        # the test need, and can be pasted into a bare container unchanged.
-        # openssl makes the throwaway certificate of the smoke test's HTTPS
-        # server; without it those steps are skipped, not failed, and the
-        # release would go out with its TLS never having run.
+        # Several are on the runner image already (python3, openssl, curl);
+        # they are listed anyway so that the file is the whole truth about
+        # what the build and the test need, and works in a bare container.
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential \
-            gcc-multilib \
-            nasm \
-            mtools \
-            gawk \
-            xxd \
-            grub-common \
-            grub-pc-bin \
-            xorriso \
-            qemu-system-x86 \
-            openssl \
-            python3
+          sed 's/#.*//' tools/docker/packages.txt \
+            | xargs sudo apt-get install -y --no-install-recommends
 
       - name: Make sure mformat can reserve more than 255 sectors
-        # This is the one thing here that is not an apt line, and it is not
+        # This is the one tool here that is not an apt line, and it is not
         # optional on Ubuntu 24.04.
         #
         # The boot image is a single FAT16 volume whose reserved sectors hold
         # our own boot chain -- stage 1, stage 2, the flat kernel and the user
-        # programs -- so the Makefile formats it with "mformat -R 2576". In
+        # programs -- so the Makefile formats it with "mformat -R <count>". In
         # mtools 4.0.43, which is what noble ships, the argument to -R is
         # parsed into an 8-bit field: anything above 255 is rejected outright
-        # with "Bad number 2576 for -R (Numerical result out of range)", and
+        # with "Bad number ... for -R (Numerical result out of range)", and
         # "make bootdisk" cannot run at all. It was widened in a later release;
         # Ubuntu 25.10 and 26.04 have 4.0.48 and 4.0.49 and are fine.
         #
-        # So the tool is asked rather than the distribution: format a throwaway
-        # image with the very geometry the Makefile uses, and if that works,
-        # change nothing. When ubuntu-latest moves to a release with a new
-        # enough mtools this step turns into a no-op by itself, with no edit
-        # here and nothing left behind pinning an old version.
-        #
-        # The fallback builds mtools from the GNU release tarball. It is a
-        # small autoconf C program and takes well under a minute; curl and the
-        # CA certificates it needs are on the runner image already.
+        # So the tool is asked rather than the distribution: tools/docker/
+        # mtools.sh formats a throwaway image with the very geometry the
+        # Makefile uses, and if that works, changes nothing. When
+        # ubuntu-latest moves to a release with a new enough mtools this step
+        # turns into a no-op by itself. Otherwise it builds the release pinned
+        # in that script -- by version and SHA-256 -- into /usr/local; the
+        # Dockerfile runs the same script, so the two cannot disagree on the
+        # version.
         #
         # The count is read out of boot/layout.inc, which is where the Makefile
         # reads it too. A number copied in here is a number that stays behind
-        # the next time the boot chain grows: it was 1040 here for as long as
-        # the layout said 1040, and it would have kept probing 1040 after the
-        # layout moved on.
+        # the next time the boot chain grows.
         run: |
           set -euo pipefail
           reserved="$(awk '$1 == "RESERVED_SECTORS" && $2 == "equ" { print $3; exit }' \
@@ -180,40 +163,11 @@ jobs:
             echo "boot/layout.inc names no RESERVED_SECTORS."
             exit 1
           fi
-          probe="$(mktemp -d)/probe.img"
-          if MTOOLS_SKIP_CHECK=1 mformat -C -i "$probe" \
-               -t 65 -h 16 -s 63 -c 4 -H 0 -m 0xf8 -R "$reserved" -v TOMATOS :: \
-               2>/dev/null; then
-            echo "$(mformat --version | head -1) accepts -R $reserved, using it."
-            exit 0
-          fi
-          echo "$(mformat --version | head -1) cannot reserve $reserved sectors."
-          echo "Building mtools ${MTOOLS_VERSION} from source instead."
-          cd "$(mktemp -d)"
-          curl -sSLO "https://ftp.gnu.org/gnu/mtools/mtools-${MTOOLS_VERSION}.tar.gz"
-          tar xzf "mtools-${MTOOLS_VERSION}.tar.gz"
-          cd "mtools-${MTOOLS_VERSION}"
-          # Quiet unless it goes wrong, and then loud: mtools compiles with a
-          # dozen unused-result warnings that are none of this project's
-          # business, and burying a real error among them would be the only
-          # thing worse than the warnings themselves.
-          if ! { ./configure --prefix=/usr/local \
-                 && make -j"$(nproc)" \
-                 && sudo make install ; } > mtools-build.log 2>&1; then
-            echo "Building mtools failed. The last 60 lines:"
-            tail -60 mtools-build.log
-            exit 1
-          fi
+          sh tools/docker/mtools.sh "$reserved"
           # Explicit rather than relying on /usr/local/bin already being ahead
           # of /usr/bin: it is on this image, but a PATH order is a poor thing
           # to have a build silently depend on.
           echo /usr/local/bin >> "$GITHUB_PATH"
-        env:
-          # Pinned, so that a bad upstream release cannot walk into a build
-          # that was green yesterday. Raising it is a one-line, reviewable
-          # change; 4.0.49 is also what the maintainer's own Arch machine has,
-          # which is the version the image is known to come out right from.
-          MTOOLS_VERSION: 4.0.49
 
       - name: Report what we are building with
         # Cheap, and the first thing anybody wants when a build that has been
@@ -226,6 +180,33 @@ jobs:
           mformat --version | head -1
           qemu-system-x86_64 --version | head -1
           awk --version | head -1
+          dpkg-query -W -f='${Package} ${Version}\n' dosfstools
+
+      - name: Name the newlib build
+        id: newlib-key
+        # Part of the cache key below. newlib is compiled by the host gcc, so
+        # a runner whose gcc moved on must not be handed a library built by
+        # the old one -- the version goes into the key, and the full version
+        # (13.3.0, not 13), because tools/build-newlib.sh keys on that too.
+        run: |
+          echo "gcc=$(gcc -dumpfullversion)-$(gcc -dumpmachine)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore newlib
+        # newlib, the C library of the "newlib" flavoured programs, is not in
+        # the repository: tools/build-newlib.sh downloads the pinned release,
+        # checks its SHA-256 and builds it into build/newlib/install, which
+        # costs a few minutes per run. Cached here by everything that decides
+        # what comes out -- the pin and the build options (mk/newlib.mk, the
+        # script) and the compiler. A cache hit is not trusted blindly either:
+        # the script compares the key it wrote into the install
+        # (TOMATOS-KEY) with what it would build now, and rebuilds if they
+        # differ, so a stale cache costs time, never a wrong library.
+        uses: actions/cache@v4
+        with:
+          path: build/newlib/install
+          key: >-
+            newlib-${{ runner.os }}-${{ steps.newlib-key.outputs.gcc }}-${{
+            hashFiles('mk/newlib.mk', 'tools/build-newlib.sh') }}
 
       - name: Build the boot image
         id: bootimg

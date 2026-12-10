@@ -179,9 +179,11 @@ CONFIGURE_ARGS="--target=i686-elf
 #
 #   -Wno-error=...
 #       GCC 14 promoted three warnings to errors that code written before it
-#       may still trigger. newlib 4.6 builds without them on GCC 13 and 15,
-#       but they are not errors this project should be able to fail on: the
-#       code is not ours to fix.
+#       may still trigger. newlib 4.6.0.20260123 does not need them -- it was
+#       built without them on GCC 13.3 (Ubuntu 24.04) and GCC 16.2 (Arch) --
+#       so today they change nothing. They stay for the next release and the
+#       next compiler: these are not errors this project should be able to
+#       fail on, because the code is not ours to fix.
 GCC_INCLUDE=$($CC -m32 -print-file-name=include)
 [ -d "$GCC_INCLUDE" ] || die "\"$CC -m32 -print-file-name=include\" gave \"$GCC_INCLUDE\", which is not a directory. Is the 32-bit multilib installed (gcc-multilib on Ubuntu, lib32-gcc-libs on Arch)?"
 
