@@ -6,3 +6,4 @@
 # src/kernel/syskinfo.c). docs/commands.md says what moved where and what
 # was left behind.
 USER_PROGS += ifconfig dhcp arp netstat ping nslookup
+USER_PROGS += ps kill df mkdir rmdir mv uname

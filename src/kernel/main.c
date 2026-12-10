@@ -241,10 +241,6 @@ extern char usertext_end[];
 
 /* --- filesystem --------------------------------------------------------- */
 
-/* Width of the model column in "df". IDENTIFY hands out 40 characters, plus
-*  one space to the next column. */
-#define DF_MODEL_WIDTH   41
-
 /* --- programs on the disk ------------------------------------------------
 *
 *  Where a command that is not built in is looked for, and what its file is
@@ -653,8 +649,6 @@ void taskmanager(char *cmd);
 void memory(char *cmd);
 void paging(char *cmd);
 void usermode(char *cmd);
-void processes(char *cmd);
-void diskfree(char *cmd);
 void graphics(char *cmd);
 void listpci(char *cmd);
 void listusb(char *cmd);
@@ -685,7 +679,6 @@ static void ps_print_left(const char *text, int width);
 static void fs_print_right_text(const char *text, int width);
 static int  fs_drives_found(void);
 static void fs_explain_unmounted(void);
-static void fs_df(void);
 
 static int  run_name_char(char c);
 static char run_upper(char c);
@@ -870,8 +863,6 @@ void main()
 		else if(strcmp(word, "mem") == 0) memory(cmd);
 		else if(strcmp(word, "page") == 0) paging(cmd);
 		else if(strcmp(word, "user") == 0) usermode(cmd);
-		else if(strcmp(word, "ps") == 0) processes(cmd);
-		else if(strcmp(word, "df") == 0) diskfree(cmd);
 		else if(strcmp(word, "gfx") == 0)
 		{
 			if(!shell_screen_taken(word)) graphics(cmd);
@@ -2694,24 +2685,6 @@ static void ps_print_left(const char *text, int width)
 	}
 }
 
-/* "ps": the task table, printed by the task manager -- tasks.c owns the
-*  table and nothing exports it yet.
-*
-*  Until v0.9 this also listed the boot modules and what "exec" had started
-*  from them. The modules are gone (every program is a file in /BIN), and
-*  "exec" went with them: typing a program's name runs it. */
-void processes(char *cmd)
-{
-	if(prmc(cmd) != 0)
-	{
-		printf("Syntax: ps\n");
-		printf("\t          List the running tasks\n");
-		return;
-	}
-
-	taskmgr_list_tasks();
-}
-
 /* --- df ------------------------------------------------------------------
 *
 *  What is left of the filesystem in the kernel. Listing a directory and
@@ -2801,116 +2774,6 @@ static void fs_explain_unmounted(void)
 	}
 
 	printf("      \"df\" shows what the drivers did find.\n");
-}
-
-/* "df": the state of the mount and of the drives underneath it.
-*
-*  This is the command one runs when something does not work, so it prints
-*  both halves even when the upper one is missing: a filesystem that is not
-*  mounted still leaves the question of whether a disk was found at all, and
-*  that answer lives in the ATA driver. */
-static void fs_df(void)
-{
-	const char *label;
-	uint32_t total_kib;
-	uint32_t avail_kib;
-	uint32_t sectors;
-	int drives;
-	int drive;
-
-	printf("Filesystem:\n");
-
-	if(!fat_mounted())
-	{
-		printf("  Nothing is mounted -- no path can be read.\n");
-	} else {
-		/* Kibibytes from fat.h now, and the second column is MiB rather
-		*  than KiB: the byte figure the first column used to carry cannot
-		*  be formed at all once a volume passes 4 GiB, which is the case
-		*  FAT32 exists for. The columns and their widths are unchanged, so
-		*  the three rows still line up under each other. */
-		total_kib = fat_total_kib();
-		avail_kib = fat_free_kib();
-		label = fat_label();
-
-		printf("  Type:          %s\n", fat_type());
-		printf("  Label:         %s\n", label[0] == EOS ? "(none)" : label);
-
-		printf("  Total:   ");
-		mem_print_right(total_kib, 12);
-		printf(" KiB (");
-		mem_print_right(total_kib / 1024, 8);
-		printf(" MiB)\n");
-
-		printf("  Used:    ");
-		mem_print_right(total_kib - avail_kib, 12);
-		printf(" KiB (");
-		mem_print_right((total_kib - avail_kib) / 1024, 8);
-		printf(" MiB)\n");
-
-		printf("  Free:    ");
-		mem_print_right(avail_kib, 12);
-		printf(" KiB (");
-		mem_print_right(avail_kib / 1024, 8);
-		printf(" MiB)\n");
-
-		printf("  Cluster size:  %u bytes\n", (int)fat_cluster_bytes());
-	}
-
-	printf("\n");
-	printf("Drives the ATA driver found:\n");
-
-	drives = fs_drives_found();
-
-	if(drives == 0)
-	{
-		printf("  None. Either no controller answered or nothing is attached\n");
-		printf("  to it -- booting without a disk is a normal case here.\n");
-
-		/* The driver's own account of the last failure, if it had one. A
-		   probe that simply found nothing leaves this empty. */
-		if(ata_last_error()[0] != EOS)
-		{
-			printf("  Last error: %s\n", ata_last_error());
-		}
-		return;
-	}
-
-	printf("  Nr  ");
-	ps_print_left("Model", DF_MODEL_WIDTH);
-	fs_print_right_text("Sectors", 10);
-	fs_print_right_text("MiB", 11);
-	printf("\n");
-
-	for(drive = 0; drive < ATA_MAX_DRIVES; drive++)
-	{
-		if(!ata_present(drive)) continue;
-
-		sectors = ata_sectors(drive);
-
-		printf("  ");
-		mem_print_right((uint32_t)drive, 2);
-		printf("  ");
-		ps_print_left(ata_model(drive), DF_MODEL_WIDTH);
-		mem_print_right(sectors, 10);
-
-		/* Divided rather than multiplied: sectors * 512 overflows 32 bits
-		   at 8 GiB, and a drive that large is entirely plausible. */
-		mem_print_right(sectors / (1024 * 1024 / ATA_SECTOR_SIZE), 11);
-		printf("\n");
-	}
-}
-
-void diskfree(char *cmd)
-{
-	if(prmc(cmd) != 0)
-	{
-		printf("Syntax: df\n");
-		printf("\t          Show the mounted filesystem and the drives found\n");
-		return;
-	}
-
-	fs_df();
 }
 
 /* --- running a program off the disk ---------------------------------------
