@@ -23,7 +23,8 @@ extern int sys_netopt(struct regs *r);
 extern int sys_netstate(struct regs *r);
 
 /* Drops every legacy handle pid holds, and the resolver if it holds it.
-*  From sys_exit(), and from SYS_SPAWN on the pid it has just handed out. */
+*  From sys_exit(), and from SYS_SPAWN and spawnv() on the pid they have
+*  just handed out. */
 extern void sysnet_release_task(int pid);
 
 /* The same for every task that has ended; from the reaper. */
