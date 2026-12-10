@@ -3,10 +3,12 @@
 *        that starts copies of itself.
 *
 *  Run without arguments it is the parent: it spawns itself with a word in
-*  argv[1] that says what the child is to do -- exit with 7, sleep, fault --
-*  and checks what waitpid() reports about each. It also checks the errors
-*  spawnv() and waitpid() give when there is nothing to start or nothing to
-*  wait for, and that nanosleep() sleeps as long as it was asked to.
+*  argv[1] that says what the child is to do -- exit with 7, sleep, fault,
+*  write to a file it never closes -- and checks what waitpid() reports
+*  about each, and that a file the child left open is closed by the time
+*  waitpid() answers. It also checks the errors spawnv() and waitpid() give
+*  when there is nothing to start or nothing to wait for, and that
+*  nanosleep() sleeps as long as it was asked to.
 *
 *  Uses newlib for printf and the string functions, and talks to the
 *  kernel through tomatos/sys.h directly rather than through posix_spawn()
@@ -29,6 +31,17 @@
 /* What the exiting child returns, and the variable it is given. */
 #define CHILD_CODE   7
 #define CHILD_ENV    "PROCTEST=yes"
+
+/* The file the writing child gets as its stdout, what it writes there, the
+*  name the parent renames it to, and how many more descriptors on it the
+*  child holds -- each one more file to close after the parent could have
+*  been told too early, which makes the window an early report leaves
+*  wider. Not certain to be hit: a parent woken early runs only at the next
+*  tick, and the child may be done closing by then. */
+#define OUT_PATH     "/proctest.out"
+#define OUT_MOVED    "/proctest.mov"
+#define OUT_TEXT     "written by the child, never closed\n"
+#define OUT_HOLD     24
 
 /* nanosleep(): how long, how many tries, and how much late is still fine on
 *  an emulated machine that is busy with other things. Early is never fine. */
@@ -107,6 +120,21 @@ static int child(int argc, char **argv)
 	{
 		__asm__ __volatile__ ("ud2");
 		return 0;
+	}
+
+	if (strcmp(argv[1], "write") == 0 && argc == 3)
+	{
+		int i;
+
+		for (i = 0; i < OUT_HOLD; i++)
+		{
+			if (tos_open(argv[2], TOS_O_RDONLY, 0) < 0) break;
+		}
+		tos_write(1, OUT_TEXT, (uint32_t)strlen(OUT_TEXT));
+
+		/* Straight to the kernel: newlib's exit() would close stdout on
+		*  the way, and the point is a child that closes nothing. */
+		tos_exit(0);
 	}
 
 	return 2;
@@ -235,6 +263,61 @@ static void test_kill(void)
 	check(rc == -TOS_EINVAL, "kill() with a signal that does not exist", rc);
 }
 
+/* A child that writes to the file it was given as its stdout and exits
+*  without closing it, as most programs do. Once waitpid() has answered,
+*  the file is closed and can be renamed: the kernel tells the parent only
+*  after the child's descriptors are gone, not before (EBUSY). */
+static void test_closed_by_wait(void)
+{
+	tos_spawn_opts opts;
+	char *argv[4];
+	char buf[64];
+	int status;
+	int fd;
+	int pid;
+	int rc;
+
+	tos_unlink(OUT_PATH);
+	tos_unlink(OUT_MOVED);
+
+	fd = tos_open(OUT_PATH, TOS_O_WRONLY | TOS_O_CREAT | TOS_O_TRUNC, 0644);
+	check(fd >= 0, "create the child's stdout", fd);
+	if (fd < 0) return;
+
+	argv[0] = "proctest";
+	argv[1] = "write";
+	argv[2] = OUT_PATH;
+	argv[3] = 0;
+	opts.fd_in  = -1;
+	opts.fd_out = fd;
+	opts.fd_err = -1;
+	opts.flags  = 0;
+
+	pid = tos_spawnv(SELF, argv, 0, &opts);
+	tos_close(fd);                  /* the child's are the only ones now */
+	check(pid > 0, "spawnv() of a child with a file as stdout", pid);
+	if (pid <= 0) return;
+
+	status = -1;
+	rc = tos_waitpid(pid, &status, 0);
+	check(rc == pid && status == TOS_W_EXITCODE(0),
+	      "waitpid() for the writing child", status);
+
+	rc = tos_rename(OUT_PATH, OUT_MOVED);
+	check(rc == 0, "a file the child never closed is closed after waitpid()",
+	      rc);
+
+	fd = tos_open(rc == 0 ? OUT_MOVED : OUT_PATH, TOS_O_RDONLY, 0);
+	memset(buf, 0, sizeof(buf));
+	rc = (fd >= 0) ? tos_read(fd, buf, sizeof(buf) - 1) : fd;
+	if (fd >= 0) tos_close(fd);
+	check(rc == (int)strlen(OUT_TEXT) && strcmp(buf, OUT_TEXT) == 0,
+	      "the child's output is in the file", rc);
+
+	tos_unlink(OUT_MOVED);
+	tos_unlink(OUT_PATH);
+}
+
 static void test_spawn_errors(void)
 {
 	char *many[TOS_ARGV_MAX + 2];
@@ -327,6 +410,7 @@ int main(int argc, char **argv)
 	test_exit_code();
 	test_two_children();
 	test_kill();
+	test_closed_by_wait();
 	test_spawn_errors();
 	test_time();
 
