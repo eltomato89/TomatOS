@@ -201,7 +201,7 @@ TERM=tomatos
 program and the desktop's clock agree. Programs started from the Terminal
 get this environment. newlib's `crt0` (`user/lib/crt/crt0.c`) falls back
 to the same four when `envp` is empty, so `getenv("TZ")` answers the same
-in every newlib program, however it was started.
+in every program, however it was started.
 
 The kernel puts `argc`, `argv` and `envp` on the program's stack the way a
 C function receives them: a fake return address, `argc`, the `argv`

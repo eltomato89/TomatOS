@@ -10,7 +10,7 @@ This file describes the model, the calls for a program with a window, the
 calls only the desktop may make, and what happens when either side dies.
 The kernel side is `src/kernel/syswin.c`. The desktop's side is
 `user/gui/clients.c`. The small client library is `tomatos/twin.h` with
-`user/lib/twin/twin.c`, and `user/wdemo/wdemo.c` is the example program.
+`user/lib/tomatos/twin.c`, and `user/wdemo/wdemo.c` is the example program.
 The calls are numbers 96 to 101 in `abi/tomatos/abi.h`. Descriptors in
 general and `poll()` are in [processes.md](processes.md), files in
 [files.md](files.md), sockets in [sockets.md](sockets.md), and the C
@@ -166,21 +166,23 @@ what changed, wait for the next event. It is plain C with no heap and no
 | `twin_close(&win)` | Closes the window. Do not touch `pixels` afterwards. |
 | `twin_now_ms()` | Milliseconds since boot, from `CLOCK_MONOTONIC`. |
 
-`twin_next_event()` waits with `poll()` on the descriptor. If `poll()`
-answers `ENOSYS` (a kernel without it), it falls back to non-blocking
-reads with 10 ms naps.
+`twin_next_event()` waits with `poll()` on the descriptor, so the program
+sleeps in the kernel until an event is queued, the window closes or the
+time runs out.
 
-twin is built as one object, `$(TWIN_OBJ)` from `mk/win.mk`, not as part of
-libtomatos. A program links it by naming it in its own fragment. The
-fragments in `mk/` are read in sorted order, so use `=` rather than `:=`
-if the fragment sorts before `win.mk`:
+twin is part of libtomatos (`user/lib/tomatos/twin.c`), which every
+program links, so a program with a window needs nothing in the build but
+its name:
 
 ```make
 # mk/paint.mk
 USER_DISK_PROGS += paint
-USER_FLAVOR_paint := newlib
-USER_LIBS_paint = $(TWIN_OBJ)
 ```
+
+A program that draws with the shapes and text of `<tomatos/gfxlib.h>` adds
+`USER_LIBS_paint = $(LIBGFX_A)`, as `mk/win.mk` does for `wdemo`. The
+fragments in `mk/` are read in sorted order, so use `=` rather than `:=`
+if the fragment sorts before `gfx.mk`.
 
 A minimal program: a window that changes colour on a click and closes on
 `q` or on the close button.
@@ -293,9 +295,10 @@ exists, and Ctrl+C in the Terminal no longer reaches that program. Typing
 ## Limits
 
 - 16 windows in the system, and 16 MiB of pixel buffers together.
-- The desktop shows at most 8 program windows (`APP_CLIENTS` in
-  `user/gui/ui.h`). A further window is reported to the desktop and not
-  shown.
+- The desktop shows at most 8 program windows at a time (`APP_CLIENTS` in
+  `user/gui/ui.h`). A further window waits, and the oldest waiting window
+  appears as soon as a shown one closes (`user/gui/clients.c`). Until then
+  its program gets no `TOS_EV_FRAME`.
 - One pixel format, XRGB8888. No alpha, no transparency.
 - No zoom: the green button and Window > Zoom are disabled for program
   windows, and the desktop never asks a program to resize

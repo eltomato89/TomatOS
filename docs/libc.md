@@ -1,17 +1,15 @@
 # The C library: newlib on TomatOS
 
-A TomatOS program can be built against a real C library: newlib, with
-TomatOS's own system layer, `libtomatos`, underneath it. Such a program has
+Every TomatOS program is built against a real C library: newlib, with
+TomatOS's own system layer, `libtomatos`, underneath it. A program has
 `printf` with floating point, `malloc`, `<math.h>`, `strftime` with time
 zones, `qsort`, `FILE *`, and the POSIX calls for files, directories,
 `poll`, terminals, processes and TCP sockets. This file covers how the
 library is built and linked, what it supports and what it does not, and how
 to port a program to it.
 
-The older programs (`user/hello`, `ls`, `fetch`, the desktop ...) use the
-small library in `user/lib` and `user/include`. They are the **legacy**
-flavour and are built exactly as before. A program opts in to newlib with
-one line in the Makefile (see "Writing a program" below).
+There is one way to build a program, and adding one is adding its name to
+a list (see "Writing a program" below).
 
 ## The pieces
 
@@ -22,7 +20,7 @@ crt0                    user/lib/crt/crt0.c: _start, environ, constructors, exit
 newlib                  libc.a and libm.a, release 4.6.0.20260123, built from source
 libtomatos.a            user/lib/tomatos/: read(), open(), sbrk(), socket() ...
    |
-the kernel              system calls 40-101, abi/tomatos/abi.h
+the kernel              system calls 40-106, abi/tomatos/abi.h
 ```
 
 - **newlib** is the C library proper: stdio, stdlib, string, math, time,
@@ -82,7 +80,7 @@ changing the two lines in `mk/newlib.mk` and that file.
 
 There is no `i686-elf-gcc`. The host's gcc with `-m32` builds newlib and
 the programs, and that needs three corrections, all in the script and in
-`mk/newlib.mk`:
+`USER_CFLAGS` in the Makefile:
 
 - `-U__linux__ -U__linux -Ulinux -U__gnu_linux__ -U__unix__ -U__unix
   -Uunix`. The host gcc announces Linux, and newlib's headers believe it:
@@ -102,20 +100,25 @@ without a warning.
 
 ## Writing a program
 
-A newlib program lives in `user/<name>/` like any other, and is listed in
-a Makefile fragment with its flavour:
+A program lives in `user/<name>/` and is listed by name, either in a
+Makefile fragment of its own:
 
 ```make
 # mk/myprog.mk
-USER_DISK_PROGS += myprog          # or USER_PROGS for a boot module
-USER_FLAVOR_myprog := newlib
+USER_DISK_PROGS += myprog
 ```
+
+or in `USER_PROGS` in the Makefile, if it is to be a boot module as well
+as a file in `/BIN`. Nothing else is needed.
 
 Every `.c` file in `user/myprog/` is compiled, and the program is linked:
 
 ```
-crt0.o  your objects  --start-group libtomatos.a libc.a libm.a libgcc.a --end-group
+crt0.o  your objects  [USER_LIBS_myprog]  --start-group libtomatos.a libc.a libm.a libgcc.a --end-group
 ```
+
+`USER_LIBS_myprog` is empty unless the fragment sets it to one of the
+libraries `mk/gfx.mk` and `mk/net.mk` build, such as `$(LIBGFX_A)`.
 
 The link uses `user/user.ld` and `--gc-sections`, so only what is called
 ends up in the program. The program is then stripped like every other one.
@@ -127,22 +130,25 @@ handlers and flushes stdio.
 
 ### Compile flags
 
-`NEWLIB_USER_CFLAGS` in `mk/newlib.mk` holds the flags, and the comment
-above it gives the reason for each. In short: `-std=gnu11 -O1 -Wall`, SSE2
-for floating point, one section per function, no `-ffreestanding`. There
-is a hosted C library now, so the compiler may treat `printf` and `memcpy`
-as what the standard says they are. Headers are searched in this order:
+`USER_CFLAGS` in the Makefile holds the flags, and the comment above it
+gives the reason for each. In short: `-std=gnu11 -O1 -Wall`, SSE2
+for floating point, one section per function, no `-ffreestanding`. With a
+hosted C library, the compiler may treat `printf` and `memcpy` as what the
+standard says they are. Headers are searched in this order:
 
 1. `abi/`: the kernel's `<tomatos/abi.h>`.
-2. `user/libc-include/`: the additions listed above.
-3. newlib's headers.
-4. GCC's own headers (`stddef.h`, `stdarg.h`, intrinsics).
-5. `user/include/`, **last** (`-idirafter`). This directory has the legacy
-   programs' own `string.h`, `stdlib.h` and friends. Searched last, they
-   can never stand in for newlib's, because newlib or GCC has every one of
-   those names. From there a newlib program gets only `<tomatos/sys.h>`:
-   the raw kernel calls (`tos_open()` and so on), which return `-errno`
-   and set no `errno`, for code that wants them.
+2. `user/include/`: TomatOS's own headers, all under `tomatos/`.
+   `<tomatos/sys.h>` has the raw kernel calls (`tos_open()` and so on),
+   which return `-errno` and set no `errno`, for code that wants them;
+   `<tomatos/twin.h>` is the window library ([windows.md](windows.md)),
+   and `gfxlib.h`, `http.h` and `tls.h` go with the libraries in
+   `mk/gfx.mk` and `mk/net.mk`.
+3. `user/libc-include/`: the additions listed above.
+4. newlib's headers.
+5. GCC's own headers (`stddef.h`, `stdarg.h`, intrinsics).
+
+The first two hold nothing but a `tomatos/` directory, so no header of the
+C library's can be found there instead of the real one.
 
 ### Sizes
 
@@ -163,7 +169,7 @@ The formatter comes with any `printf` that GCC does not turn into `puts`,
 floating point can call newlib's integer-only `iprintf()`, `fiprintf()` and
 `sniprintf()` instead. They take every other conversion, `%lld` included,
 and leave about 22 KB out. The commands in the module area (`hello`, `ls`,
-`cat`, `rm`, `cp`; `mk/cli.mk`) do; `hello` is 25 KB that way.
+`cat`, `rm`, `cp`) do; `hello` is 25 KB that way.
 
 ## What is supported
 
@@ -224,10 +230,9 @@ side behaves is in [files.md](files.md), [processes.md](processes.md),
 
 ## Porting a program
 
-1. Add `mk/<name>.mk` with `USER_DISK_PROGS += <name>` and
-   `USER_FLAVOR_<name> := newlib`, and put the sources in `user/<name>/`.
-   If the program has its own `config.h`, start from the Linux one and
-   turn off what is listed above.
+1. Add `mk/<name>.mk` with `USER_DISK_PROGS += <name>`, and put the
+   sources in `user/<name>/`. If the program has its own `config.h`, start
+   from the Linux one and turn off what is listed above.
 2. Replace `fork()` followed by `exec*()` with `posix_spawnp()`, and
    `system()` with `posix_spawnp()` plus `waitpid()`.
 3. Remove signal handlers that are only there for `SIGPIPE`, `SIGCHLD` or

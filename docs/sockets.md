@@ -8,8 +8,7 @@ behaves, and what is reserved for later. Files are in [files.md](files.md)
 and windows in [windows.md](windows.md). Which C library functions exist is
 listed in [libc.md](libc.md).
 
-The kernel side is the second half of `src/kernel/syssock.c` (the first
-half is the older calls the legacy programs use), on the TCP stack in
+The kernel side is `src/kernel/syssock.c`, on the TCP stack in
 `src/net/tcp.c`. The calls are numbers 80 to 88 in `abi/tomatos/abi.h`.
 The constants are Linux's, and `tos_sockaddr_in` is `struct sockaddr_in`
 byte for byte (`user/lib/tomatos/abi_check.c` checks both at compile time),
@@ -36,8 +35,8 @@ other type `EINVAL`. A socket call on a descriptor that is not a socket is
 `ENOTSOCK`.
 
 There are at most eight TCP connections in the whole system
-(`TCP_MAX_CONNS` in `src/include/tcp.h`), shared with the legacy programs'
-network handles. A `connect()` that finds none free fails with `ENOBUFS`. A
+(`TCP_MAX_CONNS` in `src/include/tcp.h`), shared by every program. A
+`connect()` that finds none free fails with `ENOBUFS`. A
 connection that is closing (`TIME_WAIT`) does not block a new one: its slot
 is taken over when needed.
 
