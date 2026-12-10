@@ -376,6 +376,22 @@ USER_CFLAGS = \
 	-isystem $(GCC_INC) \
 	$(USER_HOST_UNDEFS)
 
+# The words of a program, generated from its English text file
+# (tomatos/strtab.h). A program that names its words by key includes
+# "strings_<DOMAIN>.h" and lists the header as a prerequisite of the object
+# that includes it, in its own mk/ fragment:
+#
+#     $(USER_OBJ_DIR)/calc/calc.o: $(STRINGS_DIR)/strings_CALC.h
+#
+# The English file is the source of the keys, so the header follows it.
+STRINGS_DIR := $(BUILD_DIR)/strings
+USER_CFLAGS += -I $(STRINGS_DIR)
+
+$(STRINGS_DIR)/strings_%.h: $(SYSROOT_DIR)/SHARE/LANG/EN/%.TXT tools/gen-strings.awk
+	@mkdir -p $(@D)
+	@echo "  STRINGS $@"
+	@awk -v domain=$* -f tools/gen-strings.awk $< > $@.tmp && mv $@.tmp $@
+
 # --gc-sections: see -ffunction-sections above.
 #
 # --no-warn-rwx-segments: user.ld puts text, rodata and bss into a single
@@ -1111,10 +1127,11 @@ run-floppy: $(FLOPPY)
 #
 # Contents are laid out to give the shell something to walk:
 #
-#     /README.TXT      /MOTD.TXT        two files in the root
-#     /BIN/*.ELF       the user programs, to be loaded from disk later
-#     /DOCS/DISK.TXT   a file one level down, so a directory has to be
-#                      traversed to reach it rather than just the root read
+#     /README.TXT            a file in the root
+#     /BIN/*.ELF             the user programs
+#     /SHARE/DOCS/DISK.TXT   two levels down, so directories have to be
+#                            traversed to reach it rather than just the root
+#     /SHARE/..., /ETC/      see SHARE_SUBDIRS below
 #
 # Names are written in upper case 8.3, the way the files have always been
 # named; a program name longer than eight characters gets a VFAT long name
@@ -1185,15 +1202,30 @@ endef
 #      and copying them here under their 8.3 names is the only place the
 #      lower case source name and the upper case disk name meet.
 #
-#  DOCS/DISK.TXT stays GENERATED, which is the one deliberate exception. It
+#  SHARE/DOCS/DISK.TXT stays GENERATED, which is the one deliberate exception. It
 #  quotes the geometry the image was actually built with, so it is checkable
 #  against the volume it sits on -- a static copy of those numbers would be a
 #  second place to change them and a first place for them to go stale.
 STAGING_DIR   := $(BUILD_DIR)/staging
+
+# The layout of the volume since v0.9, made in the staging tree even where
+# nothing lands in a directory yet, so that it is the same on every image:
+#
+#   /BIN/NAME.ELF            the programs
+#   /SHARE/...               what ships with them and an update replaces:
+#                            DOCS, FONTS (*.TFN), IMAGES (*.BMP),
+#                            LANG/<EN|DE>/<DOMAIN>.TXT, APPS (*.APP),
+#                            TLS (CACERTS.PEM)
+#   /ETC/...                 the user's: SYSTEM.CFG, DESKTOP.CFG, TLS/.
+#                            An update never touches it.
+#
+# Shipped names stay upper case 8.3, so that every tool and every older
+# reader sees the same name.
+SHARE_SUBDIRS := DOCS FONTS IMAGES LANG APPS TLS
 STAGING_STAMP := $(BUILD_DIR)/staging.stamp
 
 # Every file, at any depth. Listed rather than globbed one level deep so that
-# editing sysroot/DOCS/whatever rebuilds the image.
+# editing sysroot/SHARE/DOCS/whatever rebuilds the image.
 SYSROOT_FILES := $(shell find $(SYSROOT_DIR) -type f 2>/dev/null)
 
 # THE DIRECTORIES ARE PREREQUISITES TOO, and that is not redundant with the
@@ -1214,7 +1246,8 @@ SYSROOT_DIRS := $(shell find $(SYSROOT_DIR) -type d 2>/dev/null)
 $(STAGING_STAMP): $(USER_ELFS) $(SYSROOT_FILES) $(SYSROOT_DIRS) Makefile $(wildcard mk/*.mk) | $(BUILD_DIR)
 	@echo "  STAGE   $(STAGING_DIR)"
 	@rm -rf $(STAGING_DIR)
-	@mkdir -p $(STAGING_DIR)/BIN $(STAGING_DIR)/DOCS
+	@mkdir -p $(STAGING_DIR)/BIN $(STAGING_DIR)/ETC \
+	          $(addprefix $(STAGING_DIR)/SHARE/,$(SHARE_SUBDIRS))
 	@cp -R $(SYSROOT_DIR)/. $(STAGING_DIR)/
 	@for p in $(USER_ALL_PROGS); do \
 		u=`echo $$p | tr 'a-z' 'A-Z'`; \
@@ -1237,7 +1270,7 @@ $(STAGING_STAMP): $(USER_ELFS) $(SYSROOT_FILES) $(SYSROOT_DIRS) Makefile $(wildc
 		echo 'will not always offer a stick without one.'; \
 		echo ''; \
 		echo 'If you can read this, directory traversal works.'; \
-	} > $(STAGING_DIR)/DOCS/DISK.TXT
+	} > $(STAGING_DIR)/SHARE/DOCS/DISK.TXT
 	@sum=`cd $(STAGING_DIR) && find . -type f | LC_ALL=C sort | \
 	      while read f; do printf '%s\n' "$$f"; cat "$$f"; done | cksum | cut -d' ' -f1`; \
 	 printf '%08X\n' "$$sum" > $(VOLUME_SERIAL)
@@ -1834,9 +1867,10 @@ help:
 	@echo "  name to USER_PROGS in this Makefile - iso and run pick it up."
 	@echo ""
 	@echo "Contents of the disk image (make disk):"
-	@echo "  /README.TXT /MOTD.TXT     text, for the shell's cat"
-	@echo "  /BIN/*.ELF                the user programs, to load from disk"
-	@echo "  /DOCS/DISK.TXT            one level down, for directory traversal"
+	@echo "  /README.TXT               text, for cat"
+	@echo "  /BIN/*.ELF                the user programs"
+	@echo "  /SHARE/...                fonts, pictures, texts, docs; replaced by updates"
+	@echo "  /ETC/...                  the settings, the user's own"
 	@echo "  Inspect it without booting:"
 	@echo "      minfo -i $(DISK) ::      geometry and FAT type"
 	@echo "      mdir  -i $(DISK) -/ ::   the whole tree"

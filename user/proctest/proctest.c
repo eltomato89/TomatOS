@@ -329,7 +329,7 @@ static void test_spawn_errors(void)
 	rc = tos_spawnv("/BIN/NOSUCH.ELF", 0, 0, 0);
 	check(rc == -TOS_ENOENT, "spawnv() of a file that is not there", rc);
 
-	rc = tos_spawnv("/MOTD.TXT", 0, 0, 0);
+	rc = tos_spawnv("/SHARE/DOCS/MOTD.TXT", 0, 0, 0);
 	check(rc == -TOS_ENOEXEC, "spawnv() of a text file", rc);
 
 	opts.fd_in  = 20;
