@@ -386,5 +386,6 @@ mounted again.
   per program.
 - Timestamps follow the zone compiled into the kernel, not the program's
   `TZ`.
-- `access()` in libtomatos checks only that the file exists. Every program
-  runs as root, and FAT has no permissions to check.
+- FAT's read-only attribute is the only permission. Every program runs as
+  root, and `access()` answers from the owner's bits in `st_mode`: `W_OK`
+  fails with `EACCES` for a read-only file, as writing it would.

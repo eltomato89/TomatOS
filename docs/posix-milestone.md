@@ -152,8 +152,6 @@ Collected from the streams' reports, so that nothing gets lost:
   - A ninth client window is never shown: `user/gui/clients.c:224-229,325`
     only take a window from the NEW notice, and `src/kernel/syswin.c:1428`
     clears it once reported.
-  - `access(W_OK)` answers 0 for a read-only file
-    (`user/lib/tomatos/file.c:134`).
   - `sysconf(_SC_ARG_MAX)` says 16384, but the kernel limit is 2048
     (`user/lib/tomatos/proc.c:477`). exec.c also counts the pointer arrays
     against the 2048.

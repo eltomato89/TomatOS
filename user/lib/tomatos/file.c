@@ -131,16 +131,29 @@ int pipe2(int fds[2], int flags)
 	return __tomatos_fail(ENOSYS);
 }
 
-/* There are no permissions on FAT and every program runs as root, so a
-*  file that exists may be read, written and -- if it is a directory --
-*  searched. W_OK on a read-only file would be the one exception; FAT's
-*  read-only attribute does not reach st_mode yet. */
+/* FAT has one permission, the read-only attribute, and the kernel reports
+*  it in st_mode: every file and directory is rwxr-xr-x, a read-only one
+*  without the w bits (file_fill_stat() in src/kernel/sysfile.c). Every
+*  program runs as uid 0, which owns everything, so the owner's three bits
+*  are the whole answer.
+*
+*  W_OK on a read-only file is EACCES, which is what open() for writing
+*  answers for it too. Linux would let root pass here, but root on Linux
+*  can then also write the file; the FAT driver refuses everybody, and an
+*  access() that said yes to a write the kernel will refuse would be the
+*  one answer worse than none. */
 int access(const char *path, int mode)
 {
 	struct stat st;
 
 	if(mode & ~(R_OK | W_OK | X_OK)) return __tomatos_fail(EINVAL);
-	return stat(path, &st);
+	if(stat(path, &st) != 0) return -1;
+
+	if(((mode & R_OK) && !(st.st_mode & S_IRUSR)) ||
+	   ((mode & W_OK) && !(st.st_mode & S_IWUSR)) ||
+	   ((mode & X_OK) && !(st.st_mode & S_IXUSR)))
+		return __tomatos_fail(EACCES);
+	return 0;
 }
 
 /* ioctl's third argument is a pointer for every request the kernel knows
