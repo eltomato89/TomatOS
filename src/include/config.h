@@ -8,10 +8,8 @@
 *  file leaves every key at it: a bad line costs that line, never the boot.
 *
 *  /ETC belongs to the user. Updates replace /BIN and /SHARE and never touch
-*  it, which is why the defaults live here and not in a shipped file.
-*
-*  Until stream D of v0.9 lands, config.c is a stub that answers with the
-*  defaults and reads nothing. The interface is the one the callers keep.
+*  it, which is why the defaults live here and not only in a shipped file.
+*  docs/configuration.md lists every key.
 */
 #ifndef __CONFIG_H
 #define __CONFIG_H
@@ -43,8 +41,9 @@ extern void config_net_static(uint32_t *ip, uint32_t *mask, uint32_t *gateway,
                               uint32_t *dns);
 
 /* The environment a program gets when its parent passes none, as
-*  "NAME=value" strings: PATH, HOME, TZ, TERM, and LANG once there is a
-*  language setting. Fills at most max entries and returns how many. */
+*  "NAME=value" strings: PATH, HOME, TZ, TERM and LANG, the last two from
+*  the settings as they are now. Fills at most max entries and returns how
+*  many. The strings stay valid until the next change of a setting. */
 extern int config_default_env(const char **out, int max);
 
 /* kinfo(TOS_KI_SYSTEM): fills *out (zeroed by the caller), 0 or -TOS_E*.
