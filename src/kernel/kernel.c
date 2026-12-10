@@ -1057,7 +1057,8 @@ static void network_init(void)
 	*  and a lookup that has to bind first would discover that halfway into a
 	*  command. It asks nobody anything until dns_lookup() is called, and it
 	*  does not need the address yet -- the DNS server's address comes from
-	*  the DHCP lease, which is obtained later and from the shell. */
+	*  the DHCP lease, which is obtained later, by the task kernel() starts
+	*  at the end of the boot. */
 	dns_init();
 
 	/* TCP allocates nothing here either: a connection's buffers come from the
@@ -1417,6 +1418,16 @@ int kernel(uint32_t magic, multiboot_info *mbi_phys)
 	/* After the console, so the console keeps the slot it always had. The
 	*  reaper gives a program's memory back the moment it ends (tasks.c). */
 	taskmgr_start_reaper();
+
+	/* The address, asked for by a task of its own (main.c) so that neither
+	*  this boot nor the desktop waits on a network that may never answer.
+	*  Here because it needs both halves of what is above: a stack that is up
+	*  (network_init()) and a task manager that can take a task. Its start is
+	*  held until the handover below like every other, and the first DISCOVER
+	*  goes out the moment that happens. Behind the console and the reaper for
+	*  the same reason the reaper is behind the console -- their slots stay
+	*  where they were. */
+	net_dhcp_boot();
 
 	/* Nothing this function created has been runnable until now -- see the
 	*  block above boot_handed_over in tasks.c. This is the line that hands

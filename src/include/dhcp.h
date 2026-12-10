@@ -23,9 +23,16 @@
 *  receive path has to accept those, or the answers are dropped as "not for
 *  us" and the client waits forever for something that already arrived.
 *
-*  Not implemented, deliberately: renewing a lease before it expires, RELEASE
-*  on shutdown, and DECLINE when the offered address turns out to be in use.
-*  All three matter on a real network and none is needed to obtain an address.
+*  Renewing is done by starting over: main.c's background task runs the same
+*  four messages again at half the lease, and the address stays configured
+*  while it does. RFC 2131's RENEWING and REBINDING states -- a REQUEST sent
+*  straight to the server that granted the lease, then broadcast -- are not
+*  implemented; a server that is asked again from the start gives the same
+*  client the same address, which is the part that matters.
+*
+*  Not implemented, deliberately: RELEASE on shutdown, and DECLINE when the
+*  offered address turns out to be in use. Both matter on a real network and
+*  neither is needed to obtain an address.
 */
 #ifndef __DHCP_H
 #define __DHCP_H
@@ -68,7 +75,11 @@ extern const char *dhcp_state_name(void);
 *  does. Returns the current state, so a waiting loop needs only this call. */
 extern int dhcp_poll(void);
 
-/* What the lease said. Zero until DHCP_STATE_BOUND.
+/* What the lease said. Zero until the first DHCP_STATE_BOUND, and from then
+*  on what the LAST lease said: a later exchange leaves them alone -- its own
+*  address is not configured before its ACK either -- and its ACK replaces
+*  them as a set. A renewal in progress, or one that failed, therefore still
+*  reports the lease that is in use.
 *
 *  The address, netmask and gateway are handed to net_configure() as soon as
 *  the ACK arrives, so those are readable through net_ip() and friends like
@@ -78,9 +89,9 @@ extern uint32_t dhcp_server(void);
 extern uint32_t dhcp_dns(void);
 
 /* Lease duration in seconds as the server stated it, and when it runs out --
-*  milliseconds since boot, comparable against timer_get_ticks(). Nothing acts
-*  on the expiry yet; it is reported so that the shell can show an address
-*  that is about to become invalid rather than pretending it is permanent. */
+*  milliseconds since boot, comparable against timer_get_ticks(). The client
+*  itself does nothing about either; main.c's background task renews at half
+*  the duration, and the shell shows how much of it is left. */
 extern uint32_t dhcp_lease_seconds(void);
 extern uint32_t dhcp_lease_expires(void);
 

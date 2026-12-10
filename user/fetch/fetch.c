@@ -727,12 +727,11 @@ static void usage(void)
 *  that failed, so that every message reads the same however far the exchange
 *  had got.
 *
-*  SYS_ENETDOWN gets the most words because it is the one code that is nearly
-*  always the same mistake: the machine has no lease yet. Nothing on this
-*  system obtains one at boot -- "dhcp" is a command somebody types -- so a
-*  fresh boot answering ENETDOWN to a name lookup is the normal first
-*  experience of this program, and "network is down" would send the reader
-*  looking at the card. */
+*  SYS_ENETDOWN gets the most words because it is nearly always the same
+*  situation: the machine has no lease. One is asked for at boot and again in
+*  the background, so by the time this program runs it is either there or
+*  the network did not answer -- and "network is down" would send the reader
+*  looking at the card rather than at the network. */
 static void explain(const char *what, int rc)
 {
 	switch(rc)
@@ -741,7 +740,7 @@ static void explain(const char *what, int rc)
 			printf("fetch: %s: the network stack has nothing to work with.\n",
 			       what);
 			printf("       Either no card was found, or no address has been\n");
-			printf("       configured yet. Type \"dhcp\" and try again --\n");
+			printf("       obtained yet. \"dhcp\" asks for one now --\n");
 			printf("       \"ifconfig\" shows what the machine currently has.\n");
 			break;
 

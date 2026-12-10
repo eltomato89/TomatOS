@@ -1181,17 +1181,25 @@ fixed:
 | `10.0.2.3` | DNS forwarder |
 | `255.255.255.0` | netmask |
 
-There is a DHCP client, so the address does not have to be typed in:
+There is a DHCP client, and the address is not typed in at all: a kernel task
+asks for one the moment the boot hands over — without holding up the boot or
+the desktop — and says what it got in one line on the console:
 
 ```
-dhcp
-ping 10.0.2.2
+DHCP: 10.0.2.15 from 10.0.2.2, lease 86400 s (1 d)
 ```
 
-`dhcp` prints the exchange as it happens — DISCOVER, OFFER, REQUEST, ACK — and
-then what the lease says. `ifconfig 10.0.2.15 255.255.255.0 10.0.2.2` still
-works and still wins; `ifconfig` afterwards shows which of the two the address
-came from.
+So `ping 10.0.2.2` works straight after boot. The same task renews the lease
+at half its length, and on a network that does not answer it says why once and
+then asks again quietly — after 30 s, 1, 2 and 4 minutes, then every 5 — which
+is what makes a cable plugged in after boot work without a word typed.
+
+`dhcp` asks again, now, and prints the exchange as it happens — DISCOVER,
+OFFER, REQUEST, ACK — and then what the lease says.
+`ifconfig 10.0.2.15 255.255.255.0 10.0.2.2` still works and still wins: from
+then on the background task leaves the interface alone, `dhcp -f` is what
+replaces typed numbers with a lease again, and `ifconfig` without arguments
+shows which of the two the address came from.
 
 The lease also names a DNS server, so names work:
 
@@ -1369,6 +1377,28 @@ anywhere but loopback — a relay agent, or a switch running spanning tree on a
 port that just came up, takes longer — and a flat retry would put fifteen
 broadcasts on a segment that has already shown nobody is listening.
 
+**Two tasks share one client.** The address is obtained at boot by a task of
+its own (`net_dhcp_task()` in `main.c`), and `dhcp` in the shell drives the
+very same exchange in `dhcp.c` — one state, one transaction id, one mailbox.
+`net_lock()` makes each call whole, but that is not enough on its own: two
+pollers taking turns would each read the other's result as theirs. So the
+shell's exchange always wins. `dhcp` counts its run *before* `dhcp_start()`,
+and the task tests that count under the network lock in the same breath as
+each of its own starts and polls — so either the task sees the count and lets
+go, or the shell's start waits for the lock and replaces the task's exchange,
+never the other way round. Afterwards the task simply adopts what the shell
+got. `ifconfig` abandons any exchange in flight, writes its numbers and marks
+them as typed, all under the same lock, so a late ACK cannot put the leased
+address back over a typed one.
+
+Renewing is the whole exchange again, from DISCOVER, rather than RFC 2131's
+unicast REQUEST to the server that granted the lease. The address stays
+configured throughout — `net_configure()` only runs on an ACK — and so do the
+DNS server and the lease's numbers, which a new exchange used to zero the moment
+it started. A lease that runs out without being renewed is said once and the
+address is kept, as it always was; the same back-off as on a network with no
+server takes over from there.
+
 #### DNS
 
 The resolver is small except for one function, and that function is the reason
@@ -1473,7 +1503,8 @@ traffic now goes.
 Deliberately absent: passive open (this connects, it does not listen), out of
 order reassembly, Nagle, delayed acknowledgement, window scaling, selective
 acknowledgement, urgent data, congestion control beyond a retransmission timer,
-renewing a DHCP lease, RELEASE, DECLINE, AAAA and everything but A records,
+DHCP's RENEWING and REBINDING states (a lease is renewed by asking again from
+the start), RELEASE, DECLINE, AAAA and everything but A records,
 reverse lookups, and any form of fragment reassembly.
 
 #### Calls that do not wait

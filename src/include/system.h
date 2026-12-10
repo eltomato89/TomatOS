@@ -100,6 +100,12 @@ typedef struct {
 extern const char *tomatos_version(void);
 extern const char *tomatos_build(void);
 
+/* Starts the task that obtains the address by DHCP and keeps the lease
+*  renewed. Called from kernel() after the network is up; does nothing on a
+*  machine without a card. In main.c because it shares the shell's notion of
+*  where the address came from -- see net_dhcp_task() there. */
+extern void net_dhcp_boot(void);
+
 extern void *memcpy(void *dest, const void *src, size_t count);
 extern void *memset(void *dest, char val, size_t count);
 extern unsigned short *memsetw(unsigned short *dest, unsigned short val, size_t count);

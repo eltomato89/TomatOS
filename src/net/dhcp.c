@@ -422,10 +422,12 @@ static uint32_t dhcp_put_option_ip(uint8_t *opts, uint32_t at, uint8_t code,
 *  common lives here; only the options differ between DISCOVER and REQUEST.
 *
 *  ciaddr stays zero on purpose in both. It is the client's *current*
-*  address, and it is only filled in when renewing a lease already held --
-*  which this client does not do. A REQUEST during the initial exchange that
-*  puts the offered address in ciaddr instead of in option 50 is a different
-*  message to a server and gets refused. */
+*  address, and it is only filled in when renewing a lease in RFC 2131's
+*  RENEWING state, with a REQUEST sent straight to the server -- which this
+*  client does not do: it renews by running the whole exchange again, where
+*  ciaddr is zero as well. A REQUEST during that exchange that puts the
+*  offered address in ciaddr instead of in option 50 is a different message
+*  to a server and gets refused. */
 static uint32_t dhcp_build_common(void)
 {
     dhcp_header *h;
@@ -947,11 +949,11 @@ static void dhcp_handle_ack(const dhcp_reply *r)
     dhcp_current_state = DHCP_STATE_BOUND;
     dhcp_error = "";
 
-    /* The port stays bound. Nothing needs it once the lease is in hand and
-    *  renewal is not implemented, but unbinding here would mean a late
-    *  duplicate ACK -- servers do resend -- arriving at a port with no
-    *  handler, which the UDP layer counts as a drop. dhcp_stop() releases
-    *  it when the caller is done. */
+    /* The port stays bound. Nothing needs it once the lease is in hand (a
+    *  renewal is a new exchange, and dhcp_start() binds it again if it has
+    *  to), but unbinding here would mean a late duplicate ACK -- servers do
+    *  resend -- arriving at a port with no handler, which the UDP layer
+    *  counts as a drop. dhcp_stop() releases it when the caller is done. */
 
     /* Nothing is printed here, on success or on failure. The client has no
     *  idea what its caller is in the middle of saying, and a line appearing
@@ -1098,10 +1100,15 @@ static int dhcp_start_unlocked(void)
     dhcp_offered_server = 0;
     dhcp_offered_lease = 0;
 
-    dhcp_server_id = 0;
-    dhcp_dns_addr = 0;
-    dhcp_lease_secs = 0;
-    dhcp_lease_end = 0;
+    /* What the last lease said -- server, DNS server, length, expiry -- is
+    *  deliberately NOT cleared here. A new exchange is how a lease is
+    *  renewed (main.c starts one in the background at half its length), and
+    *  the address that lease configured stays in use all the way through
+    *  it: net_configure() is only called on an ACK. Zeroing the rest would
+    *  leave a machine with a working address and no DNS server for as long
+    *  as the exchange lasts, and for as long as the retries go on if it
+    *  fails. They are replaced as a set by the ACK that ends the exchange,
+    *  in dhcp_handle_ack(), and only then. */
 
     /* The state is set before the message goes out, not after: the reply can
     *  arrive from the card's interrupt while udp_send_from() is still
