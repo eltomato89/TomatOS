@@ -75,6 +75,11 @@ static uint16_t ip_next_id = 1;
 static uint8_t  ip_tx_packet[IP_HDR_LEN + IP_MAX_PAYLOAD];
 static volatile int ip_tx_busy = 0;
 
+void ip_tx_reset(void)
+{
+    ip_tx_busy = 0;
+}
+
 /* Takes the transmit buffer if it is free. Returns 1 on success, 0 if
 *  somebody else has it.
 *

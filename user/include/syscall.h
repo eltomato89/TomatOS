@@ -426,7 +426,12 @@ static __inline__ int sys_spawn(const char *path, const char *args, int prio)
 
 /* Turns a name into an address. Returns 0 and fills in *ip, or a negative
 *  error -- SYS_ENETDOWN when no DNS server is known, which means no lease has
-*  been obtained yet. Not waiting: SYS_EAGAIN until the answer is in. */
+*  been obtained yet. Not waiting: SYS_EAGAIN until the answer is in.
+*
+*  One lookup at a time, machine-wide, and per program one name at a time:
+*  asking for another name while a lookup is under way gives that lookup up
+*  and starts the new one. A program with several names asks for them one
+*  after the other -- alternating would restart both forever. */
 static __inline__ int sys_resolve(const char *name, unsigned long *ip)
 {
 	return syscall2(SYS_RESOLVE, (int)name, (int)ip);

@@ -191,7 +191,14 @@ extern int net_queue_drain(void);
 *  A holder that is aborted -- the shell's "taskmgr -k" on a task in the
 *  middle of a send -- never lets go, so a waiter that finds the owner ended
 *  takes the lock over. The stack may then hold a half-made change; that is
-*  the cost, and the alternative is a network that is gone until reboot.
+*  the cost, and the alternative is a network that is gone until reboot. The
+*  two transmit guards, ip_tx_busy and udp_tx_busy, are only ever set under
+*  this lock, and the takeover clears them: a dead sender's guard left set
+*  would refuse every send that followed. The drain's own flag is set
+*  before the lock and is taken over the same way, in net_queue_drain().
+*
+*  A SUSPENDED holder is not ended, and keeps the lock until it is resumed --
+*  "taskmgr -s" on a task inside the stack stops the network with it.
 *
 *  No task running (the boot path) takes nothing: there is nobody to exclude.
 *  Never from interrupt context. */
@@ -285,6 +292,11 @@ extern int udp_send(uint32_t dst, uint16_t src_port, uint16_t dst_port,
 extern int udp_send_from(uint32_t src, uint32_t dst,
                          uint16_t src_port, uint16_t dst_port,
                          const void *payload, uint32_t len);
+
+/* For net_lock() alone, when it takes the lock over from a task that ended
+*  inside the stack: the transmit buffer a dead sender held is free. */
+extern void ip_tx_reset(void);
+extern void udp_tx_reset(void);
 
 /* Called by the IP layer for protocol 17. Both addresses are needed because
 *  the checksum covers them. */

@@ -2043,6 +2043,9 @@ static int sys_resolve(struct regs *r)
 	ip = dns_lookup_cached(name);
 	if(ip != IP_ADDR_ANY)
 	{
+		/* Usually how a no-wait lookup ends: the drain task parsed the
+		*  answer into the cache, and the resolver is still ours. */
+		dns_lookup_collected(name);
 		copy_to_user(out, &ip, (uint32_t)sizeof(ip));
 		return 0;
 	}

@@ -55,7 +55,8 @@
 *  program switches its network calls to NOT WAITING with SYS_NETOPT, and then
 *  asks again on every turn of its loop:
 *    - resolve answers from the cache, or starts or continues a lookup and
-*      answers SYS_EAGAIN until there is an address;
+*      answers SYS_EAGAIN until there is an address -- one name at a time,
+*      as asking for another gives the first up;
 *    - connect sends the SYN and hands back the handle at once; SYS_NETSTATE
 *      says when it is open, or that it was refused;
 *    - send and recv move what they can and answer SYS_EAGAIN instead of

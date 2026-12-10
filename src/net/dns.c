@@ -1816,6 +1816,23 @@ void dns_release_task(int pid)
     net_unlock();
 }
 
+void dns_lookup_collected(const char *name)
+{
+    int me;
+
+    if(name == 0)
+        return;
+
+    me = taskmgr_get_currpid();
+
+    net_lock();
+
+    if(dns_owned && dns_owner == me && dns_name_equal(name, dns_query_name))
+        dns_disown();
+
+    net_unlock();
+}
+
 int dns_state(void)
 {
     return dns_current_state;

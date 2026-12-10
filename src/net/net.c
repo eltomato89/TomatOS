@@ -504,8 +504,10 @@ static volatile uint32_t rxq_in   = 0;   /* irq writes,  task reads         */
 static volatile uint32_t rxq_out  = 0;   /* task writes, irq never reads    */
 static volatile uint32_t rxq_peak = 0;   /* irq writes                      */
 
-/* Held while a task is inside net_queue_drain(). See the note there. */
+/* Held while a task is inside net_queue_drain(), with the pid of that task
+*  so a drainer that ended inside can be recognised. See the note there. */
 static int rxq_draining = 0;
+static int rxq_drainer  = -1;
 
 /* The network lock -- net.h has what it is for. The owner is a pid, -1 when
 *  free; depth counts how many entries the owner is inside. Both are written
@@ -696,8 +698,10 @@ uint32_t net_rx_overrun(void)
 *  finds the work done or the flag free. */
 static void net_rx_task(void)
 {
+    uint32_t deadline;
     uint32_t flags;
     uint32_t wait;
+    int32_t left;
 
     for(;;)
     {
@@ -713,6 +717,13 @@ static void net_rx_task(void)
         if(tcp_busy() || dns_state() == DNS_STATE_QUERY)
             wait = NET_TIMER_MS;
 
+        /* The wait has an END, not just a length. A wake whose frames a
+        *  program's system call drained first finds the queue empty and
+        *  waits again -- with a fresh full length, the timers would never
+        *  run while frames kept arriving faster than that, which is just
+        *  when a no-wait program polls hardest. */
+        deadline = net_now() + wait;
+
         flags = irq_save();
 
         if(rxq_head != rxq_tail)
@@ -724,10 +735,14 @@ static void net_rx_task(void)
 
         while(rxq_head == rxq_tail)
         {
+            left = (int32_t)(deadline - net_now());
+            if(left <= 0)
+                break;
+
             /* 0 is the timeout, and it is not an error here: the loop simply
             *  looks at the queue again, which is the polling this degrades to
             *  if a wake is ever lost. */
-            if(task_wait(NET_RXQ_WORK, wait) == 0)
+            if(task_wait(NET_RXQ_WORK, (int)left) == 0)
                 break;
         }
 
@@ -753,12 +768,14 @@ static int net_lock_owner_gone(int pid)
 void net_lock(void)
 {
     uint32_t flags;
+    int taken_over;
     int me;
 
     me = taskmgr_get_currpid();
     if(me < 0)
         return;
 
+    taken_over = 0;
     flags = irq_save();
 
     for(;;)
@@ -771,6 +788,7 @@ void net_lock(void)
 
         if(net_lock_owner < 0 || net_lock_owner_gone(net_lock_owner))
         {
+            taken_over = (net_lock_owner >= 0);
             net_lock_owner = me;
             net_lock_depth = 1;
             break;
@@ -780,6 +798,14 @@ void net_lock(void)
     }
 
     irq_restore(flags);
+
+    /* Under the lock now, so nobody else is in ip.c or udp.c to race with:
+    *  a guard the dead owner left set is cleared, not inherited. */
+    if(taken_over)
+    {
+        ip_tx_reset();
+        udp_tx_reset();
+    }
 }
 
 /* The wake goes out after interrupts are back, as fat.c's does: it only marks
@@ -1643,7 +1669,13 @@ static uint32_t rxq_take(void)
 *  set returns 0 at once, which is what sysnet_pump() wants -- somebody is
 *  already parsing what it is waiting for. A task that has the flag and
 *  waits for the lock waits only for a holder that never waits on anybody
-*  (net.h has that rule), so the order cannot deadlock. */
+*  (net.h has that rule), so the order cannot deadlock.
+*
+*  The flag carries the drainer's pid for the same reason the lock does: a
+*  program can be aborted while it holds it -- waiting for the lock, or in
+*  the middle of a batch -- and a flag nobody clears would turn every later
+*  drain away, the drain task's included, and no frame would ever be parsed
+*  again. A drainer that has ended is taken over. */
 int net_queue_drain(void)
 {
     const eth_header *eth;
@@ -1651,17 +1683,22 @@ int net_queue_drain(void)
     uint32_t len;
     uint16_t type;
     int handled;
+    int me;
 
     if(rxq_buf == 0)
         return 0;
 
+    me = taskmgr_get_currpid();
+
     flags = irq_save();
-    if(rxq_draining)
+    if(rxq_draining &&
+       (rxq_drainer < 0 || rxq_drainer == me || !net_lock_owner_gone(rxq_drainer)))
     {
         irq_restore(flags);
         return 0;
     }
     rxq_draining = 1;
+    rxq_drainer  = me;
     irq_restore(flags);
 
     net_lock();
@@ -1690,6 +1727,7 @@ int net_queue_drain(void)
 
     net_unlock();
 
+    rxq_drainer  = -1;
     rxq_draining = 0;
 
     /* The batch is parsed and everything it changed -- an ARP entry, an ICMP
