@@ -113,14 +113,14 @@ jobs:
         #                 simply comes back empty, the Makefile falls back to
         #                 its built-in default for the constant, and the build
         #                 stops much later complaining that the kernel and the
-        #                 modules overlap -- at a number that appears nowhere
+        #                 RAM disk overlap -- at a number that appears nowhere
         #                 in the source. Installing gawk switches the "awk"
         #                 alternative over, so nothing else has to change.
         #
-        #   xxd           used by the bootdisk recipe to write the module table
-        #                 into stage2. It is its own package on Ubuntu now
-        #                 rather than part of vim-common, and it is not in a
-        #                 minimal root.
+        #   xxd           used by the bootdisk recipe to write the partition
+        #                 entry and the stage 2 header. It is its own package
+        #                 on Ubuntu now rather than part of vim-common, and it
+        #                 is not in a minimal root.
         #
         # Several are on the runner image already (python3, openssl, curl);
         # they are listed anyway so that the file is the whole truth about
@@ -214,8 +214,8 @@ jobs:
         # programs, both boot stages, formats the FAT16 volume and writes the
         # boot chain into its reserved sectors -- and verifies as it goes that
         # the BPB survived stage 1 being written over it, that the boot
-        # signature is there, and that every module on the image matches the
-        # ELF it came from byte for byte.
+        # signature is there, and that the boot RAM disk stage 2 will load
+        # from it stays inside its budget.
         run: make bootdisk
 
       - name: Build the ISO
@@ -239,7 +239,7 @@ jobs:
         # block of shell that only exists in this file: the test lives in
         # tools/smoke-test.py, which reads the boot through COM1, asserts on
         # the banner, a 1920x1080 framebuffer, the desktop coming up (and
-        # photographs it), Escape giving the console back, the module table,
+        # photographs it), Escape giving the console back, the boot RAM disk,
         # the mounted filesystem and the prompt, then types "ls" and "hello"
         # at that prompt and asserts on their output. What it prints on failure is the entire boot log, because a
         # red X with nothing under it tells the person reading it nothing.
@@ -247,6 +247,19 @@ jobs:
         # The timeout is its own, generous and enforced from inside: a hung
         # guest must not sit here until the job's own limit six hours later.
         run: python3 tools/smoke-test.py --timeout 300
+
+      - name: Boot it from a USB stick
+        id: smoke-usb
+        # The same image and the same test, booted the way a real machine
+        # boots it off a stick: from a usb-storage device on an xHCI
+        # controller, with no IDE disk at all. The kernel cannot reach the
+        # stick there -- just like on the T430 -- so everything runs off the
+        # boot RAM disk stage 2 loaded, and the test asserts that it mounted
+        # ram0 and that the stick came back unchanged. Runs even when the IDE
+        # boot failed: two answers say more than one. Its log goes into a
+        # directory of its own, so neither overwrites the other.
+        if: always() && steps.bootimg.outcome == 'success'
+        run: python3 tools/smoke-test.py --timeout 300 --boot usb --outdir build/smoke-test-usb
 
       - name: Upload the boot image
         # THE artefact. 32 MB of image, almost all of it zeros -- the FAT16
@@ -289,10 +302,12 @@ jobs:
           # idiom work.
           name: >-
             tomatos-boot-img-${{ steps.stamp.outputs.stamp
-            }}${{ steps.smoke.outcome != 'success' && '-DID-NOT-BOOT' || '' }}
+            }}${{ (steps.smoke.outcome != 'success' || steps.smoke-usb.outcome
+            != 'success') && '-DID-NOT-BOOT' || '' }}
           path: |
             build/tomatos_boot.img
             build/smoke-test/
+            build/smoke-test-usb/
           retention-days: 90
 
       - name: Upload the kernel with its symbols
@@ -393,7 +408,7 @@ jobs:
           cd release
           # The smoke test's log rides along in the boot image artefact; it is
           # evidence about a build, not something to attach to a release.
-          rm -rf smoke-test
+          rm -rf smoke-test smoke-test-usb
           sha256sum tomatos_boot.img kernel.elf tomatos.iso > SHA256SUMS
           cat SHA256SUMS
 
