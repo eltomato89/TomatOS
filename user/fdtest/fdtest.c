@@ -9,17 +9,24 @@
 *  share and close() can drop, that a bad pointer is TOS_EFAULT and not a
 *  crash, and that a number without a handler is TOS_ENOSYS.
 *
-*  Built with the legacy library (lib.h) for printf and talking to the
-*  kernel through tomatos/sys.h directly, so every result is the raw
-*  -TOS_Exxx and can be compared exactly. Prints "fdtest: OK" at the end,
-*  which is what the smoke test looks for, or "fdtest: FAIL ..." and exits
-*  with 1 at the first check that does not hold.
+*  Built against newlib (USER_FLAVOR_fdtest in mk/core.mk) for printf and
+*  the string functions, and talking to the kernel through tomatos/sys.h
+*  directly rather than through the C library's open() and write(), so
+*  every result is the raw -TOS_Exxx, with no errno in between, and can be
+*  compared exactly. Prints "fdtest: OK" at the end, which is what the
+*  smoke test looks for, or "fdtest: FAIL ..." and exits with 1 at the first
+*  check that does not hold.
+*
+*  printf goes to the same console as the raw writes below, through stdout,
+*  which is line buffered there: every line printed here ends in a newline,
+*  so each is out before the next raw write and the two never interleave.
 *
 *  Lives on the disk only (USER_DISK_PROGS in mk/core.mk), never in the
 *  boot modules.
 */
-#include "syscall.h"
-#include "lib.h"
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 #include <tomatos/sys.h>
 
 /* An address in the kernel's half: never a user address, on any machine. */

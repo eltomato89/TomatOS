@@ -8,17 +8,20 @@
 *  spawnv() and waitpid() give when there is nothing to start or nothing to
 *  wait for, and that nanosleep() sleeps as long as it was asked to.
 *
-*  Built with the legacy library (lib.h) for printf and talking to the
-*  kernel through tomatos/sys.h directly, so every result is the raw
-*  -TOS_Exxx and can be compared exactly. Prints "proctest: OK" at the end,
-*  or "proctest: FAIL ..." for every check that does not hold.
+*  Built against newlib (USER_FLAVOR_proctest in mk/proc.mk) for printf and
+*  the string functions, and talking to the kernel through tomatos/sys.h
+*  directly rather than through posix_spawn() and waitpid(), so every result
+*  is the raw -TOS_Exxx, with no errno in between, and can be compared
+*  exactly. Prints "proctest: OK" at the end, or "proctest: FAIL ..." for
+*  every check that does not hold.
 *
 *  The children that fault make the kernel print "Task N aborted: ..." on
 *  the console. That is expected: it is the fault handler saying what it
 *  did, and the point of the test is what the parent hears about it.
 */
-#include "syscall.h"
-#include "lib.h"
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 #include <tomatos/sys.h>
 
 /* Where the build puts this program (USER_DISK_PROGS, mk/proc.mk). */
@@ -91,7 +94,13 @@ static int child(int argc, char **argv)
 
 	if (strcmp(argv[1], "fault") == 0)
 	{
-		*(volatile int *)0 = 1;
+		/* Through a pointer the compiler cannot see is null. A store to a
+		*  literal 0 is undefined behaviour it may turn into a trap
+		*  instruction of its own (GCC does from -O2), and the child would
+		*  then die of SIGILL, not of the page fault being tested. */
+		volatile int *volatile nowhere = 0;
+
+		*nowhere = 1;
 		return 0;
 	}
 

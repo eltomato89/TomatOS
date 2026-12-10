@@ -17,12 +17,17 @@
 *    - the errors for descriptors that are not sockets, families and types
 *      there are none of, and options nobody knows
 *
-*  Built with the legacy library (lib.h) for printf and talking to the
-*  kernel through tomatos/sys.h directly, so every result is the raw
-*  -TOS_Exxx. Prints "socktest: OK" at the end, or "socktest: FAIL ...".
+*  Built against newlib (USER_FLAVOR_socktest in mk/proc.mk) for printf and
+*  the string functions, and talking to the kernel through tomatos/sys.h
+*  directly rather than through the C library's socket calls, so every
+*  result is the raw -TOS_Exxx, with no errno in between. Prints
+*  "socktest: OK" at the end, or "socktest: FAIL ...".
 */
-#include "syscall.h"
-#include "lib.h"
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <tomatos/sys.h>
 
 /* 10.0.2.2 and 10.0.2.15, QEMU's user network: the host and this guest. */
@@ -318,13 +323,28 @@ static void test_errors(void)
 	check(rc == -TOS_EINVAL, "resolve4() of nothing", rc);
 }
 
+/* A TCP port, the whole string and nothing else: strtol() alone would take
+*  "80x" as 80 and "" as 0. */
+static int parse_port(const char *s, int *out)
+{
+	char *end;
+	long v;
+
+	errno = 0;
+	v = strtol(s, &end, 10);
+	if (end == s || *end != '\0' || errno != 0 || v < 1 || v > 65535)
+		return 0;
+	*out = (int)v;
+	return 1;
+}
+
 int main(int argc, char **argv)
 {
 	int http_port;
 	int closed_port;
 
-	if (argc != 3 || !parse_int(argv[1], &http_port) ||
-	    !parse_int(argv[2], &closed_port))
+	if (argc != 3 || !parse_port(argv[1], &http_port) ||
+	    !parse_port(argv[2], &closed_port))
 	{
 		printf("usage: socktest <http port> <closed port>\n");
 		return 2;

@@ -7,21 +7,25 @@
 *  Everything happens under /fstest, which is emptied first, so the test can
 *  run twice on one disk. Two files are LEFT there on purpose, for the steps
 *  that come after it (tools/smoke_steps/files.py): "Notizen.txt", which the
-*  legacy programs ls, cat, cp and rm work on next, and "Ein langer Name.txt",
+*  commands ls, cat, cp and rm work on next, and "Ein langer Name.txt",
 *  which the smoke test reads back on the host with mtools once the guest is
 *  gone - the proof that a long name written here is a long name to every
 *  other system as well.
 *
-*  Built with the legacy library (lib.h) for printf and talking to the
-*  kernel through tomatos/sys.h directly, so every result is the raw
-*  -TOS_Exxx and can be compared exactly. Prints "fstest: OK" at the end,
+*  Built against newlib (USER_FLAVOR_fstest in mk/files.mk) for printf and
+*  the string functions, and talking to the kernel through tomatos/sys.h
+*  directly rather than through the C library's open() and read(), so every
+*  result is the raw -TOS_Exxx, with no errno and no stdio buffer in
+*  between, and can be compared exactly -- and so the timing check below
+*  times the kernel and the driver, not a library's buffering. Prints "fstest: OK" at the end,
 *  which is what the smoke test looks for, or "fstest: FAIL ..." for every
 *  check that does not hold.
 *
 *  Lives on the disk only (USER_DISK_PROGS in mk/files.mk).
 */
-#include "syscall.h"
-#include "lib.h"
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 #include <tomatos/sys.h>
 
 #define DIR_TOP      "/fstest"
@@ -40,7 +44,7 @@ static int failures;
 
 static char     io[BIG_CHUNK];
 static char     name[320];
-static uint8_t  dents[1024];
+static uint8_t  dents[1024] __attribute__((aligned(4)));
 
 static void check(int ok, const char *what, int got)
 {
@@ -105,7 +109,7 @@ static uint32_t ino_of(const char *p)
 *  directory that is being emptied has nothing to keep a place in. */
 static void clear_dir(const char *p)
 {
-	char child[400];
+	char child[TOS_PATH_MAX];
 	tos_dirent *d;
 	int fd;
 	int n;
@@ -120,7 +124,12 @@ static void clear_dir(const char *p)
 		if (n <= 0) return;
 
 		d = (tos_dirent *)dents;
-		snprintf(child, sizeof(child), "%s/%s", p, d->name);
+		if (snprintf(child, sizeof(child), "%s/%s", p, d->name) >=
+		    (int)sizeof(child))
+		{
+			printf("fstest: a name under %s is too long to remove\n", p);
+			return;
+		}
 		if (d->type == TOS_DT_DIR)
 		{
 			clear_dir(child);
@@ -607,6 +616,15 @@ static void test_long_names(void)
 
 /* --- the fixed root directory ----------------------------------------- */
 
+/* The i-th of the long names below, in name: "/RRR...RR07.tmp". */
+static void root_name(int i)
+{
+	memset(name, 0, sizeof(name));
+	name[0] = '/';
+	memset(name + 1, 'R', 200);
+	snprintf(name + 201, 10, "%02u.tmp", (unsigned)i % 100u);
+}
+
 /* The root of a FAT16 volume is a fixed 512 entries, and a name of 200
 *  characters takes 17 of them, so it runs out after a few dozen. Every one
 *  is removed again; the root is the one directory the other steps need. */
@@ -618,10 +636,7 @@ static void test_root_full(void)
 
 	for (i = 0; i < 64; i++)
 	{
-		memset(name, 0, sizeof(name));
-		name[0] = '/';
-		memset(name + 1, 'R', 200);
-		snprintf(name + 201, 10, "%02d.tmp", i);
+		root_name(i);
 		rc = put_file(name, "");
 		if (rc < 0) break;
 		made++;
@@ -631,10 +646,7 @@ static void test_root_full(void)
 
 	for (i = 0; i < made; i++)
 	{
-		memset(name, 0, sizeof(name));
-		name[0] = '/';
-		memset(name + 1, 'R', 200);
-		snprintf(name + 201, 10, "%02d.tmp", i);
+		root_name(i);
 		rc = tos_unlink(name);
 		check(rc == 0, "remove a long name from the root", rc);
 	}
