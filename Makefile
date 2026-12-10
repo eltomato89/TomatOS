@@ -322,8 +322,14 @@ USER_DEPS  := $(USER_OBJS:.o=.d) $(USER_LIB_OBJ:.o=.d) $(USER_MK_OBJS:.o=.d) \
 # header from an -isystem directory: when newlib is rebuilt, nothing else
 # would tell make that every one of these was compiled against headers that
 # have changed.
+#
+# A library that newlib programs link -- libgfx, http and tls, BearSSL --
+# is compiled against newlib's headers too, or its idea of size_t, FILE
+# and errno would not be the program's. Such a library says so from its
+# own mk/ fragment with "USER_NEWLIB_LIB_OBJS += <its objects>", which
+# keeps the list here from being a line every library edits.
 USER_NEWLIB_OBJS := $(foreach p,$(USER_NEWLIB_PROGS),$(call user_objs,$(p))) \
-                    $(NEWLIB_CRT0) $(LIBTOMATOS_OBJS)
+                    $(NEWLIB_CRT0) $(LIBTOMATOS_OBJS) $(USER_NEWLIB_LIB_OBJS)
 
 $(USER_NEWLIB_OBJS): USER_CFLAGS = $(NEWLIB_USER_CFLAGS)
 $(USER_NEWLIB_OBJS): $(NEWLIB_STAMP)
