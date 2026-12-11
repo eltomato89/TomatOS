@@ -1634,6 +1634,7 @@ int sys_sock_accept(struct regs *r)
 	uint32_t flags;
 	uint32_t peer;
 	uint16_t peer_port;
+	uint16_t local_port;
 	kfile *f;
 	kfile *nf;
 	ksock *s;
@@ -1664,21 +1665,30 @@ int sys_sock_accept(struct regs *r)
 	p = proc_self();
 	if(p == 0) return -TOS_ENOMEM;
 
-	/* The new socket's memory before the connection is taken off the
-	*  listener, so that running out of it leaves the connection waiting
-	*  rather than accepted and then thrown away. */
-	ns = (ksock *)malloc(sizeof(ksock));
-	if(ns == 0) return -TOS_ENOMEM;
-	memset(ns, 0, sizeof(ksock));
-
+	/* From the moment tcp_accept() takes a connection off the listener to
+	*  the moment its descriptor is in the table, the connection -- a
+	*  ROLE_CONN slot and its 36 KiB of buffers -- is known to nobody but
+	*  this function's locals. A kill in that stretch (Ctrl+C, or sshd
+	*  ended while a client connects) would leave it allocated for good, so
+	*  the stretch waits for a kill (task_nokill_begin(), as pipe() and
+	*  openpty() do). It is opened for each look at the listener and closed
+	*  again before the wait: a server waiting in accept() must stay
+	*  killable, and holds nothing then.
+	*
+	*  The new socket's memory is only asked for once there is a
+	*  connection for it. Allocated up front, it was lost whenever a kill
+	*  ended the wait -- once per stopped server. Running out of it now
+	*  costs the connection, which is reset (tcp_abort()): the peer learns
+	*  at once, rather than waiting on a connection nobody will serve. */
 	for(;;)
 	{
+		task_nokill_begin();
 		net_lock();
 
 		if(s->state != SOCK_LISTENING)
 		{
 			net_unlock();
-			free(ns);
+			task_nokill_end();
 			return -TOS_EINVAL;
 		}
 
@@ -1688,27 +1698,29 @@ int sys_sock_accept(struct regs *r)
 		if(handle > 0) break;
 
 		net_unlock();
+		task_nokill_end();
 
-		if(handle != TCP_EWOULDBLOCK)
-		{
-			free(ns);
-			return -TOS_EINVAL;
-		}
-		if(f->flags & TOS_O_NONBLOCK)
-		{
-			free(ns);
-			return -TOS_EAGAIN;
-		}
+		if(handle != TCP_EWOULDBLOCK) return -TOS_EINVAL;
+		if(f->flags & TOS_O_NONBLOCK) return -TOS_EAGAIN;
 		sysnet_pump();
 	}
 
+	local_port = s->local_port;
+	net_unlock();
+
+	ns = (ksock *)malloc(sizeof(ksock));
+	if(ns == 0)
+	{
+		tcp_abort(handle);
+		task_nokill_end();
+		return -TOS_ENOMEM;
+	}
+	memset(ns, 0, sizeof(ksock));
 	ns->state      = SOCK_OPEN;
 	ns->khandle    = handle;
 	ns->peer       = peer;
 	ns->peer_port  = peer_port;
-	ns->local_port = s->local_port;
-
-	net_unlock();
+	ns->local_port = local_port;
 
 	nf = kfile_new(KF_SOCKET, &sock_ops, ns,
 	               TOS_O_RDWR | (flags & TOS_O_NONBLOCK));
@@ -1716,6 +1728,7 @@ int sys_sock_accept(struct regs *r)
 	{
 		tcp_abort(handle);
 		free(ns);
+		task_nokill_end();
 		return -TOS_ENOMEM;
 	}
 
@@ -1724,8 +1737,10 @@ int sys_sock_accept(struct regs *r)
 	if(fd < 0)
 	{
 		kfile_put(nf);          /* sock_release() lets the connection go */
+		task_nokill_end();
 		return fd;
 	}
+	task_nokill_end();
 
 	if(uaddr != 0)
 	{
