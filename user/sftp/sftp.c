@@ -280,20 +280,31 @@ static int simple(uint32_t id, const char *what)
 /* ------------------------------------------------------------------ */
 
 /* A remote path from what was typed: as it is when absolute, else under
-*  the remote working directory. */
+*  the remote working directory.
+*
+*  rcwd is what the server said REALPATH was, and realpath_of() takes only
+*  answers that leave room for the '/' put behind them -- but this is the
+*  place that writes into out, so it does its own sums too, in signed
+*  arithmetic: with size_t, a working directory one byte longer than
+*  planned made "room" wrap round to four billion and the memcpy() below
+*  run off the end of the caller's stack buffer, which is a server writing
+*  into this program's stack. */
 static void remote_path(const char *typed, char *out)
 {
-	size_t c = 0, t = strlen(typed);
+	long c = 0, t = (long)strlen(typed), room;
 
 	if(typed[0] != '/')
 	{
-		c = strlen(rcwd);
-		memcpy(out, rcwd, c);
-		if(out[c - 1] != '/') out[c++] = '/';
+		c = (long)strlen(rcwd);
+		if(c > TOS_PATH_MAX - 2) c = TOS_PATH_MAX - 2;
+		memcpy(out, rcwd, (size_t)c);
+		if(c == 0 || out[c - 1] != '/') out[c++] = '/';
 	}
 	/* A path longer than a path can be is cut; the server refuses it. */
-	if(t > TOS_PATH_MAX - 1 - c) t = TOS_PATH_MAX - 1 - c;
-	memcpy(out + c, typed, t);
+	room = TOS_PATH_MAX - 1 - c;
+	if(t > room) t = room;
+	if(t < 0) t = 0;
+	memcpy(out + c, typed, (size_t)t);
 	out[c + t] = 0;
 }
 
@@ -322,10 +333,21 @@ static int do_stat(const char *path, attrs *a, const char *what)
 	return -1;
 }
 
-/* REALPATH, the server's idea of the path. */
+/* REALPATH, the server's idea of the path.
+*
+*  What comes back becomes the working directory, and every relative path
+*  is built on it (remote_path()), so it is checked as the thing it is
+*  about to become: absolute, not empty, short enough that a '/' and a
+*  name still fit in TOS_PATH_MAX, and nothing in it that is not a
+*  printable character -- it is shown by pwd and in every message, and a
+*  server has no business putting escape sequences on this terminal. A
+*  real path on a real server passes all four; an answer that does not is
+*  refused rather than cut, since a cut path is a different directory. */
 static int realpath_of(const char *path, char *out)
 {
 	uint32_t id = begin(SSH_FXP_REALPATH);
+	const unsigned char *p;
+	size_t n, i;
 	rd r;
 	int type;
 
@@ -334,8 +356,23 @@ static int realpath_of(const char *path, char *out)
 	type = answer(id, &r);
 	if(type == SSH_FXP_NAME && rd_u32(&r) >= 1)
 	{
-		rd_text(&r, out, TOS_PATH_MAX);
-		return r.err ? -1 : 0;
+		p = rd_string(&r, &n);
+		if(r.err) return -1;
+		if(n == 0 || n > TOS_PATH_MAX - 2 || p[0] != '/')
+		{
+			fprintf(stderr, "%s: the server answered with an unusable path\n", path);
+			return -1;
+		}
+		for(i = 0; i < n; i++)
+			if(p[i] < 32 || p[i] == 127)
+			{
+				fprintf(stderr, "%s: the server answered with a path that "
+				        "cannot be shown\n", path);
+				return -1;
+			}
+		memcpy(out, p, n);
+		out[n] = 0;
+		return 0;
 	}
 	if(type == SSH_FXP_STATUS) status_of(&r, path);
 	return -1;
