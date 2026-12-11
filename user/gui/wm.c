@@ -658,9 +658,18 @@ int wm_key(int key)
 	int a = wm_focused();
 
 	if(IS_CLIENT(a))
-		return clients_key(a, key);
+		return clients_key(a, key, 0);
 	if(a >= 0 && app_get(a)->key)
 		return app_get(a)->key(key);
+	return 0;
+}
+
+int wm_key_ext(int key, int mods)
+{
+	int a = wm_focused();
+
+	if(IS_CLIENT(a))
+		return clients_key(a, key, mods);
 	return 0;
 }
 

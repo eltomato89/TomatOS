@@ -50,6 +50,7 @@
 #include <system.h>
 #include <string.h>
 #include <keymap.h>
+#include <tomatos/abi.h>
 
 #define KEYMAP_CODES 128
 
@@ -95,7 +96,9 @@ static const unsigned char keymap_de_plain[KEYMAP_CODES] =
 static const unsigned char keymap_de_shift[KEYMAP_CODES] =
 {
 	/* 0x00 */ 0,    27,   '!',  '"',  0x15 /* section sign */, '$', '%', '&',
-	/* 0x08 */ '/',  '(',  ')',  '=',  0xE1 /* sharp s, as it always was */, '`',
+	/* 0x08 */ '/',  '(',  ')',  '=',  '?' /* Shift+sharp s; until v0.10 a
+	                                         second sharp s, which left a
+	                                         shell's $? untypable */, '`',
 	           '\b', '\t',
 	/* 0x10 */ 'Q',  'W',  'E',  'R',  'T',  'Z',  'U',  'I',
 	/* 0x18 */ 'O',  'P',  0x9A /* U umlaut */, '*', '\n', 0, 'A', 'S',
@@ -237,6 +240,40 @@ unsigned char keymap_char(int flags, unsigned int code)
 		return shifted;
 
 	return plain;
+}
+
+/* --- Keys without a character ------------------------------------------------
+*
+*  The arrow block is six E0 keys and the arrows four more; on a keyboard
+*  without the block, the keypad makes the same codes without the prefix
+*  when Num Lock is off -- which keymap_char() takes for the digits, as
+*  this console always has, so only the prefixed ones are arrows here. The
+*  function keys have no prefix: F1-F10 are 3B-44, F11 and F12 came later
+*  and sit at 57 and 58. */
+unsigned int keymap_special(unsigned int code)
+{
+	if(code & KEYMAP_E0)
+	{
+		switch(code & 0xFF)
+		{
+			case 0x48: return TOS_KEY_UP;
+			case 0x50: return TOS_KEY_DOWN;
+			case 0x4B: return TOS_KEY_LEFT;
+			case 0x4D: return TOS_KEY_RIGHT;
+			case 0x47: return TOS_KEY_HOME;
+			case 0x4F: return TOS_KEY_END;
+			case 0x49: return TOS_KEY_PGUP;
+			case 0x51: return TOS_KEY_PGDN;
+			case 0x52: return TOS_KEY_INS;
+			case 0x53: return TOS_KEY_DEL;
+			default:   return 0;
+		}
+	}
+
+	if(code >= 0x3B && code <= 0x44) return TOS_KEY_F1 + (code - 0x3B);
+	if(code == 0x57) return TOS_KEY_F1 + 10;
+	if(code == 0x58) return TOS_KEY_F1 + 11;
+	return 0;
 }
 
 /* --- USB ---------------------------------------------------------------------

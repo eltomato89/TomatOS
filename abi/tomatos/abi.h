@@ -550,7 +550,10 @@ typedef struct
                                      follow a resize to any size            */
 #define TOS_WIN_F_NO_TITLE   0x04  /* no title text in the bar, the buttons
                                      only                                    */
-#define TOS_WIN_F_ALL        0x07
+#define TOS_WIN_F_KEYS       0x08  /* (v0.10) Tab is the window's, not the
+                                     desktop's way to the next window: a
+                                     terminal, where Tab completes         */
+#define TOS_WIN_F_ALL        0x0F
 
 /* Where the buffer is, in the caller's own address space. */
 typedef struct
@@ -708,7 +711,8 @@ typedef struct
 	int32_t  dy;
 	uint32_t buttons;      /* mouse: which are down now                   */
 	uint32_t changed;      /* mouse: which changed, 0 for a move          */
-	uint32_t key;          /* key: the character                          */
+	uint32_t key;          /* key: the character; or (v0.10) a TOS_KEY_*
+	                          with the TOS_KMOD_* held in bits 16-23     */
 } tos_input_event;
 
 /* The mounted volume. Sizes in KIBIBYTES: a byte count in 32 bits stops at

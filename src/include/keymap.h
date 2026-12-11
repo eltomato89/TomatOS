@@ -29,6 +29,12 @@ extern const char *keymap_name(void);
 *  is a set 1 make code, with KEYMAP_E0 for a prefixed one. */
 extern unsigned char keymap_char(int flags, unsigned int code);
 
+/* The TOS_KEY_* (abi.h) of a key that makes no character -- the arrows,
+*  Home, End, Page Up and Down, Insert and Delete, all of them E0 keys, and
+*  F1 to F12 -- or 0 for any other. code as for keymap_char(). For a window
+*  only: the console's line discipline is never given these (kb.c). */
+extern unsigned int keymap_special(unsigned int code);
+
 /* The scancode of the key a HID usage ID (keyboard page) names, with
 *  KEYMAP_E0 where the key's scancode has the prefix, or 0 for a usage that
 *  is no key a layout knows. */

@@ -227,7 +227,9 @@ extern void clients_paint(int app, gfx_surface *c, const gfx_rect *body,
                           int active);
 extern void clients_mouse(int app, int type, int x, int y, int buttons);
 extern void clients_hover(int x, int y, int buttons);
-extern int  clients_key(int app, int key);
+extern int  clients_key(int app, int key, int mods);
+/* Whether the client window takes Tab itself (TOS_WIN_F_KEYS). */
+extern int  clients_wants_tab(int app);
 extern void clients_close_req(int app);
 extern void clients_focus(int before, int after);
 extern void clients_shown(int app, int shown);
@@ -262,6 +264,9 @@ extern void wm_damage(int app);
 extern void wm_damage_body(int app);
 extern void wm_damage_bar(int app);
 extern int  wm_key(int key);
+/* A key without a character (TOS_KEY_*) with its TOS_KMOD_*: for a
+*  program's window only; the Console view has no use for one. */
+extern int  wm_key_ext(int key, int mods);
 extern void wm_set_body(int app, int w, int h);
 
 
