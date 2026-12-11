@@ -12,7 +12,8 @@
 *  a stranger has to guess. Two methods:
 *
 *    publickey  a key listed in /ETC/SSH/AUTHKEYS (OpenSSH's authorized_keys
-*               format: one key per line, options in front are skipped),
+*               format: one key per line; a line with options in front is
+*               not used at all, see key_authorized()),
 *               with a valid signature over this session. A client asking
 *               whether a key would do, without signing, is told so
 *               (PK_OK) -- OpenSSH asks before it signs.
@@ -169,23 +170,46 @@ static void sess_free(sess *s)
 /* ------------------------------------------------------------------ */
 
 /* 1 when key is one of the lines of /ETC/SSH/AUTHKEYS. Read afresh for
-*  every attempt, so that a key added meanwhile counts at once. */
+*  every attempt, so that a key added meanwhile counts at once.
+*
+*  A LINE WITH OPTIONS IS NOT USED. OpenSSH's authorized_keys lets a line
+*  start with options -- from="10.0.0.0/8", command="backup", restrict,
+*  no-pty, cert-authority, expiry-time= -- and every one of them narrows
+*  what the key may do. sshd implements none of them. Taking such a line
+*  as a plain key would give the key everything the options were written
+*  to deny: a key meant for one backup command from one address would get
+*  a shell from anywhere. So a line whose key does not stand at its start
+*  is skipped, and when it holds the key being offered the log says why
+*  the login was refused -- failing closed, and saying so. */
 static int key_authorized(const ssh_pubkey *key)
 {
 	char line[2048];
 	ssh_pubkey k;
 	FILE *f = fopen(SSHD_AUTHKEYS, "r");
-	int found = 0;
+	int found = 0, no = 0;
 
 	if(f == 0) return 0;
 	while(!found && fgets(line, sizeof(line), f))
 	{
 		char *p = line;
+		const char *type;
+		size_t tlen;
 
+		no++;
 		while(*p == ' ' || *p == '\t') p++;
 		if(*p == '#' || *p == '\n' || *p == '\r' || *p == 0) continue;
-		if(ssh_pubkey_parse(p, &k, 0) == 0 && ssh_pubkey_equal(&k, key))
-			found = 1;
+		if(ssh_pubkey_parse(p, &k, 0) != 0 || !ssh_pubkey_equal(&k, key))
+			continue;
+		type = ssh_pubkey_type_name(&k);
+		tlen = strlen(type);
+		if(strncmp(p, type, tlen) != 0 || (p[tlen] != ' ' && p[tlen] != '\t'))
+		{
+			sshd_log("%s: the key is on line %d of %s, which has options; "
+			         "sshd obeys none, so that line is not used", who, no,
+			         SSHD_AUTHKEYS);
+			continue;
+		}
+		found = 1;
 	}
 	fclose(f);
 	return found;
@@ -228,7 +252,10 @@ static void on_auth(ssh_request *r)
 	if(strcmp(r->name, "publickey") == 0)
 	{
 		rc = ssh_request_publickey(conn, r, &key, &has_sig);
-		ok = rc == 0 && user_ok && key_authorized(&key);
+		/* The file is read whether the user is right or not, so that the
+		*  answer takes as long for a wrong name as for a wrong key. */
+		ok = rc == 0 && key_authorized(&key);
+		ok = ok && user_ok;
 		if(ok && !has_sig)
 		{
 			ssh_auth_reply(conn, SSH_AUTH_PK_OK, 0);
