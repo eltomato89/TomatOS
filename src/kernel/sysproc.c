@@ -834,7 +834,22 @@ int sysproc_session_alive(int sid)
 	return 0;
 }
 
-int sysproc_signal_group(int pgid, int sig, int self_later)
+int sysproc_id_in_use(int id)
+{
+	proc *p;
+	int i;
+
+	if (id <= 0) return 0;
+	for (i = 0; i < MAX_TASKS; i++)
+	{
+		p = proc_of(i);
+		if (p == 0 || !sysproc_alive(p)) continue;
+		if (p->pgid == id || p->sid == id) return 1;
+	}
+	return 0;
+}
+
+int sysproc_signal_group(int pgid, int sid, int sig, int self_later)
 {
 	char why[32];
 	proc *p;
@@ -851,6 +866,7 @@ int sysproc_signal_group(int pgid, int sig, int self_later)
 	{
 		p = proc_of(i);
 		if (p == 0 || p->pgid != pgid || !sysproc_alive(p)) continue;
+		if (sid >= 0 && p->sid != sid) continue;
 		n++;
 		if (i != self)
 			sysproc_signal_one(p, sig, why);
@@ -955,7 +971,7 @@ int sys_kill(struct regs *r)
 		grp = (pid == 0) ? self->pgid : -pid;
 
 		irq = sysproc_irq_save();
-		n = sysproc_signal_group(grp, sig, 0);
+		n = sysproc_signal_group(grp, -1, sig, 0);
 		sysproc_irq_restore(irq);
 
 		if (n == 0) return -TOS_ESRCH;
@@ -1027,6 +1043,14 @@ int sys_setpgid(struct regs *r)
 	else if (p->sid != self->sid || p->pid == p->sid)
 		rc = -TOS_EPERM;
 	else if (pgid != p->pid && !sysproc_pgrp_alive(pgid, self->sid))
+		rc = -TOS_EPERM;
+	else if (pgid == p->pid && sysproc_pgrp_alive(pgid, -1) &&
+	         !sysproc_pgrp_alive(pgid, self->sid))
+		/* The program's own number as a group that is already there --
+		*  and in another session. Not possible while a group's id is never
+		*  handed out as a pid again (sysproc_id_in_use()), and refused
+		*  here as well, so that the rule "a group of the caller's session"
+		*  does not hang on that alone. */
 		rc = -TOS_EPERM;
 	else
 	{

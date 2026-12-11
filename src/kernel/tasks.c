@@ -1622,6 +1622,18 @@ static int find_free_slot_locked()
 	//aborted, and refusing to recycle it would make a machine run out of slots
 	//after 64 successful programs.
 	//
+	//But not a slot whose number is still in use as a NAME: the id of a
+	//process group or a session that has live members (sysproc_id_in_use()).
+	//A group's id is its first leader's pid and outlives that leader -- a
+	//pipeline whose first program exited is still the group the terminal
+	//sends Ctrl+C to -- so a new program in the slot would be taken for the
+	//group: Ctrl+C in one terminal ending a job in another, setpgid() of the
+	//new program joining a group of a session it is not in. POSIX forbids
+	//reusing such a pid for that reason. The slot waits until the group and
+	//the session are empty; with every other dead slot passed over first,
+	//only a table whose dead slots are ALL such names runs out, and then the
+	//spawn fails with EAGAIN as for a full table.
+	//
 	//TASK_STATE_BLOCKED is deliberately not in this list and must never be. A
 	//blocked task is alive - it is sitting inside task_wait() waiting for a key
 	//or a packet - and recycling its slot would hand its kernel stack, its
@@ -1631,8 +1643,10 @@ static int find_free_slot_locked()
 	for(i=0; i <= MAX_TASKS-1; i++)
 	{
 		if(task_reserved[i]) continue;
-		if(tasks[i].state == TASK_STATE_ABORTED) return i;
-		if(tasks[i].state == TASK_STATE_EXITED) return i;
+		if(tasks[i].state != TASK_STATE_ABORTED &&
+		   tasks[i].state != TASK_STATE_EXITED) continue;
+		if(sysproc_id_in_use(i)) continue;
+		return i;
 	}
 
 	return -1;
