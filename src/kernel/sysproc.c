@@ -117,7 +117,8 @@ static void sysproc_irq_restore(unsigned long flags)
 *  (sysproc_task_gone() makes it ready). Interrupts off. exits[] is kept in
 *  order of arrival with the used entries first, so that waitpid(-1) hands
 *  out the oldest. */
-static void exitrec_push(proc *parent, int pid, uint32_t gen, int status)
+static void exitrec_push(proc *parent, int pid, uint32_t gen, int status,
+                         int pgid)
 {
 	int n;
 	int i;
@@ -135,6 +136,7 @@ static void exitrec_push(proc *parent, int pid, uint32_t gen, int status)
 	parent->exits[n].pid    = pid;
 	parent->exits[n].gen    = gen;
 	parent->exits[n].status = status;
+	parent->exits[n].pgid   = pgid;
 	parent->exits[n].used   = 1;
 	parent->exits[n].ready  = 0;
 }
@@ -517,7 +519,7 @@ void sysproc_task_ending(proc *p)
 	if (slots[p->pid].kill_gen == p->gen) slots[p->pid].kill_sig = 0;
 
 	parent = sysproc_parent_of(p);
-	if (parent != 0) exitrec_push(parent, p->pid, p->gen, status);
+	if (parent != 0) exitrec_push(parent, p->pid, p->gen, status, p->pgid);
 
 	sysproc_irq_restore(irq);
 }
@@ -666,25 +668,144 @@ static void sysproc_kill_words(char *out, int sig)
 	*out = '\0';
 }
 
+/* Whether the program behind p still runs: it may have ended and not
+*  been released yet. Interrupts off. */
+static int sysproc_alive(const proc *p)
+{
+	int state;
+
+	state = taskmgr_task_state(p->pid);
+	return state != TASK_STATE_EXITED && state != TASK_STATE_ABORTED &&
+	       state != TASK_STATE_NULL;
+}
+
+/* Signals whose default action is to do nothing: accepted, and ignored. */
+static int sysproc_sig_ignored(int sig)
+{
+	return sig == 0 || sig == SYSPROC_SIGCHLD || sig == SYSPROC_SIGURG ||
+	       sig == SYSPROC_SIGWINCH || sig == SYSPROC_SIGCONT;
+}
+
+/* Ends the program behind p with sig, unless the signal is one that does
+*  nothing. Interrupts off, and they stay off from the caller's look at p
+*  to here, so that the task looked at is the one aborted -- the slot
+*  cannot change hands in between. The abort only changes states, which is
+*  why the exception handler may call it from an interrupt. Not for the
+*  calling task: see sysproc_signal_group() in proc.h. */
+static void sysproc_signal_one(proc *p, int sig, const char *why)
+{
+	if (sysproc_sig_ignored(sig)) return;
+
+	slots[p->pid].kill_sig = sig;
+	slots[p->pid].kill_gen = p->gen;
+	taskmgr_task_kill(p->pid, sig, why);
+}
+
+int sysproc_pgrp_alive(int pgid, int sid)
+{
+	proc *p;
+	int i;
+
+	if (pgid <= 0) return 0;
+	for (i = 0; i < MAX_TASKS; i++)
+	{
+		p = proc_of(i);
+		if (p == 0 || p->pgid != pgid || !sysproc_alive(p)) continue;
+		if (sid >= 0 && p->sid != sid) continue;
+		return 1;
+	}
+	return 0;
+}
+
+int sysproc_session_alive(int sid)
+{
+	proc *p;
+	int i;
+
+	if (sid <= 0) return 0;
+	for (i = 0; i < MAX_TASKS; i++)
+	{
+		p = proc_of(i);
+		if (p != 0 && p->sid == sid && sysproc_alive(p)) return 1;
+	}
+	return 0;
+}
+
+int sysproc_signal_group(int pgid, int sig)
+{
+	char why[32];
+	proc *p;
+	int self;
+	int n;
+	int i;
+
+	if (pgid <= 0) return 0;
+	sysproc_kill_words(why, sig);
+	self = taskmgr_get_currpid();
+
+	n = 0;
+	for (i = 0; i < MAX_TASKS; i++)
+	{
+		p = proc_of(i);
+		if (p == 0 || p->pgid != pgid || !sysproc_alive(p)) continue;
+		n++;
+		if (i != self) sysproc_signal_one(p, sig, why);
+	}
+	return n;
+}
+
+int sysproc_signal_leader(int sid, int sig)
+{
+	char why[32];
+	proc *p;
+
+	p = proc_of(sid);
+	if (p == 0 || p->sid != sid || !sysproc_alive(p)) return 0;
+	if (sid == taskmgr_get_currpid()) return 1;
+
+	sysproc_kill_words(why, sig);
+	sysproc_signal_one(p, sig, why);
+	return 1;
+}
+
+/* A program that signalled itself has nothing to return to. Its time is
+*  already taken (taskmgr_task_abort()), so the next tick switches away for
+*  good. */
+static void sysproc_end_self(proc *self, int sig, const char *why)
+{
+	unsigned long irq;
+
+	irq = sysproc_irq_save();
+	sysproc_signal_one(self, sig, why);
+	sysproc_irq_restore(irq);
+
+	for (;;)
+		__asm__ __volatile__ ("sti; hlt");
+}
+
 /* kill(pid, sig). Ends a program with a signal -- any program with a proc,
 *  which is every ring 3 program; the shell and the kernel's own tasks have
 *  none and cannot be named. sig 0 only asks whether pid is there. pid 0
-*  and below would name process groups, which do not exist. */
+*  is the caller's process group, below -1 the group -pid; -1 is refused
+*  (see the head of this file). A group that takes the caller with it ends
+*  the others first. */
 int sys_kill(struct regs *r)
 {
 	unsigned long irq;
 	char why[32];
+	proc *self;
 	proc *p;
-	int state;
 	int pid;
 	int sig;
+	int grp;
+	int n;
 
 	pid = (int)r->ebx;
 	sig = (int)r->ecx;
 
 	if (sig < 0 || sig >= SYSPROC_NSIG) return -TOS_EINVAL;
-	if (pid <= 0) return -TOS_EINVAL;
-	if (pid >= MAX_TASKS) return -TOS_ESRCH;
+	if (pid == -1) return -TOS_EINVAL;
+	if (pid >= MAX_TASKS || pid <= -MAX_TASKS) return -TOS_ESRCH;
 
 	/* Nothing is ever stopped, so nothing can be continued -- see the head
 	*  of this file. */
@@ -692,7 +813,24 @@ int sys_kill(struct regs *r)
 	    sig == SYSPROC_SIGTTIN || sig == SYSPROC_SIGTTOU)
 		return -TOS_EINVAL;
 
+	self = proc_self();
+	if (self == 0) return -TOS_ESRCH;
+
 	sysproc_kill_words(why, sig);
+
+	if (pid <= 0)
+	{
+		grp = (pid == 0) ? self->pgid : -pid;
+
+		irq = sysproc_irq_save();
+		n = sysproc_signal_group(grp, sig);
+		sysproc_irq_restore(irq);
+
+		if (n == 0) return -TOS_ESRCH;
+		if (self->pgid == grp && !sysproc_sig_ignored(sig))
+			sysproc_end_self(self, sig, why);
+		return 0;
+	}
 
 	irq = sysproc_irq_save();
 
@@ -703,39 +841,121 @@ int sys_kill(struct regs *r)
 		return -TOS_ESRCH;
 	}
 
-	/* Ignored by default; and a program that has ended but not been
-	*  released yet is there to be asked about, but has nothing left to
-	*  end. */
-	state = taskmgr_task_state(pid);
-	if (sig == 0 || sig == SYSPROC_SIGCHLD || sig == SYSPROC_SIGURG ||
-	    sig == SYSPROC_SIGWINCH || sig == SYSPROC_SIGCONT ||
-	    state == TASK_STATE_EXITED || state == TASK_STATE_ABORTED ||
-	    state == TASK_STATE_NULL)
+	/* A program that has ended but not been released yet is there to be
+	*  asked about, but has nothing left to end. */
+	if (sysproc_sig_ignored(sig) || !sysproc_alive(p))
 	{
 		sysproc_irq_restore(irq);
 		return 0;
 	}
 
-	/* With interrupts still off, so that the task looked at above is the
-	*  one aborted -- the slot cannot change hands in between. The abort
-	*  only changes states, which is why the exception handler may call it
-	*  from an interrupt. */
-	slots[pid].kill_sig = sig;
-	slots[pid].kill_gen = p->gen;
-	taskmgr_task_kill(pid, sig, why);
-
-	sysproc_irq_restore(irq);
-
-	/* A program that killed itself has nothing to return to. Its time is
-	*  already taken (taskmgr_task_abort()), so the next tick switches away
-	*  for good. */
-	if (pid == taskmgr_get_currpid())
+	if (p == self)
 	{
-		for (;;)
-			__asm__ __volatile__ ("sti; hlt");
+		sysproc_irq_restore(irq);
+		sysproc_end_self(self, sig, why);
 	}
 
+	sysproc_signal_one(p, sig, why);
+	sysproc_irq_restore(irq);
 	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Process groups and sessions                                         */
+/* ------------------------------------------------------------------ */
+
+/* setpgid(pid or 0, pgid or 0): the caller, or a child of it, into group
+*  pgid of the caller's session -- a new one when pgid is the program's own
+*  pid. A session leader stays where it is. */
+int sys_setpgid(struct regs *r)
+{
+	unsigned long irq;
+	proc *self;
+	proc *p;
+	int pid;
+	int pgid;
+	int rc;
+
+	self = proc_self();
+	if (self == 0) return -TOS_ESRCH;
+
+	pid  = (int)r->ebx;
+	pgid = (int)r->ecx;
+	if (pid < 0 || pgid < 0) return -TOS_EINVAL;
+	if (pid >= MAX_TASKS || pgid >= MAX_TASKS) return -TOS_ESRCH;
+	if (pid == 0) pid = self->pid;
+	if (pgid == 0) pgid = pid;
+
+	irq = sysproc_irq_save();
+
+	p = proc_of(pid);
+	if (p == 0 || (p != self && !(p->parent == self->pid &&
+	                              p->parent_gen == self->gen)))
+		rc = -TOS_ESRCH;
+	else if (p->sid != self->sid || p->pid == p->sid)
+		rc = -TOS_EPERM;
+	else if (pgid != p->pid && !sysproc_pgrp_alive(pgid, self->sid))
+		rc = -TOS_EPERM;
+	else
+	{
+		p->pgid = pgid;
+		rc = 0;
+	}
+
+	sysproc_irq_restore(irq);
+	return rc;
+}
+
+/* setsid() -> the new session's id, the caller's pid. Refused to a group
+*  leader, whose group would otherwise be left in a session it no longer
+*  leads -- which is why a program the kernel starts, leader of everything
+*  it has, cannot, and why a server starts its logins with
+*  TOS_SPAWN_SETSID instead. */
+int sys_setsid(struct regs *r)
+{
+	unsigned long irq;
+	proc *self;
+	int rc;
+
+	(void)r;
+	self = proc_self();
+	if (self == 0) return -TOS_ESRCH;
+
+	irq = sysproc_irq_save();
+	if (self->pgid == self->pid || sysproc_pgrp_alive(self->pid, -1))
+		rc = -TOS_EPERM;
+	else
+	{
+		self->sid  = self->pid;
+		self->pgid = self->pid;
+		rc = self->pid;
+	}
+	sysproc_irq_restore(irq);
+	return rc;
+}
+
+/* getpgid(pid or 0) -> its process group. */
+int sys_getpgid(struct regs *r)
+{
+	unsigned long irq;
+	proc *self;
+	proc *p;
+	int pid;
+	int rc;
+
+	self = proc_self();
+	if (self == 0) return -TOS_ESRCH;
+
+	pid = (int)r->ebx;
+	if (pid == 0) return self->pgid;
+	if (pid < 0) return -TOS_EINVAL;
+	if (pid >= MAX_TASKS) return -TOS_ESRCH;
+
+	irq = sysproc_irq_save();
+	p = proc_of(pid);
+	rc = (p != 0) ? p->pgid : -TOS_ESRCH;
+	sysproc_irq_restore(irq);
+	return rc;
 }
 
 /* ------------------------------------------------------------------ */

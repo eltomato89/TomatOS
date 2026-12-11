@@ -243,7 +243,22 @@ static int proc_build(int pid, proc *parent, const tos_spawn_opts *opts)
 	{
 		p->parent     = parent->pid;
 		p->parent_gen = parent->gen;
+		p->pgid       = parent->pgid;
+		p->sid        = parent->sid;
 		strcpy(p->cwd, parent->cwd);
+
+		/* A new session or another group, before the program runs a
+		*  single instruction -- sys_spawnv() has checked that the group
+		*  is one the parent may name. */
+		if (opts != 0 && (opts->flags & TOS_SPAWN_SETSID))
+		{
+			p->sid  = pid;
+			p->pgid = pid;
+		}
+		else if (opts != 0 && (opts->flags & TOS_SPAWN_PGROUP))
+		{
+			p->pgid = opts->pgid > 0 ? opts->pgid : pid;
+		}
 
 		for (i = 0; i < TOS_OPEN_MAX; i++)
 		{
@@ -277,7 +292,11 @@ static int proc_build(int pid, proc *parent, const tos_spawn_opts *opts)
 	}
 	else
 	{
+		/* Started by the kernel: a group and a session of its own, which
+		*  is what every program was before there were any. */
 		p->parent = -1;
+		p->pgid   = pid;
+		p->sid    = pid;
 		strcpy(p->cwd, "/");
 
 		con = fdcon_open();
