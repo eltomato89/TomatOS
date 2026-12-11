@@ -123,8 +123,21 @@ extern int  tty_poll(tty *t, kfile *f, int events, const void **chan);
 
 /* Takes every byte in() has for t through the line discipline, now. A pty
 *  calls it when its master writes, so that the echo appears whether or not
-*  anybody reads the slave yet. */
+*  anybody reads the slave yet. Interrupts on, outside any
+*  task_nokill_begin() stretch: a signal that hit the caller's own group
+*  ends the caller here (sysproc_signal_deliver()). */
 extern void tty_pump(tty *t);
+
+/* Interrupts off. Whether byte c, written into t's master, is VINTR or
+*  VQUIT under t's settings now -- the signal, or 0 -- and, the second,
+*  acting on it: echo, the line thrown away unless NOFLSH, the signal to
+*  the foreground group. A pty asks before it queues a byte, so that Ctrl+C
+*  reaches a program that is not reading: behind a finished line nobody
+*  has read, or a full raw buffer, the queue does not move, and a ^C
+*  waiting in it would wait as long as the program it was meant to stop.
+*  The terminal sees the key when it arrives, as on Linux. */
+extern int  tty_sigchar(tty *t, unsigned char c);
+extern void tty_sigchar_take(tty *t, unsigned char c);
 
 /* The master is gone: every reader ends with the end of input. */
 extern void tty_hangup(tty *t);

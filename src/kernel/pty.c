@@ -25,7 +25,9 @@
 *            gets EAGAIN. A terminal emulator writes with O_NONBLOCK and
 *            keeps the rest, so that it can go on reading the output in the
 *            meantime: two programs each waiting for the other to read is a
-*            deadlock no kernel can untie.
+*            deadlock no kernel can untie. Ctrl+C and Ctrl+\ never wait
+*            here: they are acted on as the master writes them (see
+*            master_write()).
 *    out[]   PTY_OUT_SIZE bytes for the master: what the slave wrote, after
 *            OPOST and ONLCR ('\n' becomes "\r\n", as a terminal needs), and
 *            the echo. A slave writer waits for room; echo that finds no
@@ -156,7 +158,7 @@ static void pty_out(tty *t, unsigned char c)
 /* Ctrl+C or Ctrl+\ typed into the terminal: the group in front ends. */
 static void pty_sig(tty *t, int sig)
 {
-	if (t->pgrp > 0) sysproc_signal_group(t->pgrp, sig);
+	if (t->pgrp > 0) sysproc_signal_group(t->pgrp, sig, 1);
 }
 
 static void pty_isig(tty *t, int on)
@@ -355,8 +357,21 @@ static int master_read(kfile *f, void *ubuf, uint32_t len)
 }
 
 /* The keys. Each piece goes into in[] and straight on through the line
-*  discipline, so that echo and Ctrl+C happen now; only what the line
-*  discipline cannot take yet stays queued. */
+*  discipline, so that echo happens now; only what the line discipline
+*  cannot take yet stays queued.
+*
+*  Except Ctrl+C and Ctrl+\ (VINTR, VQUIT with ISIG): those are acted on
+*  as they arrive and never queued. The queue stops moving behind a
+*  finished line nobody has read, or a full raw buffer -- and that is
+*  exactly the program that needs a Ctrl+C: one that took Enter and then
+*  went off computing, or never reads at all. Queued, the ^C would wait
+*  for that program to read, which it never does. So a piece ends before a
+*  signal character; the character goes to tty_sigchar_take(), which
+*  echoes it and ends the group, and what was still queued is thrown away
+*  with the line unless NOFLSH says to keep it, as POSIX has it for the
+*  input queue. The settings asked about are the ones at the moment of the
+*  write: a key belongs to the terminal as it is when the key is typed,
+*  which is also when Linux looks at it. */
 static int master_write(kfile *f, const void *ubuf, uint32_t len)
 {
 	unsigned char chunk[PTY_CHUNK];
@@ -390,9 +405,27 @@ static int master_write(kfile *f, const void *ubuf, uint32_t len)
 				return done > 0 ? (int)done : -TOS_EIO;
 			}
 
+			if (tty_sigchar(&p->t, chunk[off]))
+			{
+				if (!(p->t.mode.lflag & TOS_NOFLSH))
+					p->in_head = p->in_tail;
+				tty_sigchar_take(&p->t, chunk[off]);
+				off++;
+				pty_irq_restore(irq);
+
+				/* For whatever NOFLSH kept, and for a ^C that hit the
+				*  writer's own group (tty_pump() ends it then). */
+				tty_pump(&p->t);
+				task_wake(p);
+				continue;
+			}
+
+			/* Up to the next signal character, as much as fits. */
 			room = PTY_IN_SIZE - (p->in_tail - p->in_head);
-			n = k - off;
-			if (n > room) n = room;
+			n = 0;
+			while (off + n < k && n < room &&
+			       !tty_sigchar(&p->t, chunk[off + n]))
+				n++;
 			if (n > 0)
 			{
 				for (i = 0; i < n; i++)
@@ -493,7 +526,7 @@ static void master_release(kfile *f)
 	irq = pty_irq_save();
 	p->master_open = 0;
 	p->t.hungup    = 1;
-	if (p->t.pgrp > 0) sysproc_signal_group(p->t.pgrp, TOS_SIGHUP);
+	if (p->t.pgrp > 0) sysproc_signal_group(p->t.pgrp, TOS_SIGHUP, 0);
 	if (p->t.sid > 0) sysproc_signal_leader(p->t.sid, TOS_SIGHUP);
 	gone = pty_both_gone(p);
 	pty_irq_restore(irq);
