@@ -109,7 +109,7 @@
 #define TOS_SYS_KINFO         76   /* kinfo(kind, index, void *buf, len) -> bytes */
 #define TOS_SYS_KCTL          77   /* kctl(op, const void *arg, len)            */
 #define TOS_SYS_ICMP_ECHO     78   /* icmp_echo(tos_icmp_echo *) -- one ping    */
-#define TOS_SYS_GETPGID       79   /* getpgid(pid or 0) -> pgid; getsid via kinfo */
+#define TOS_SYS_GETPGID       79   /* getpgid(pid or 0) -> pgid; no getsid()     */
 
 /* Sockets */
 #define TOS_SYS_SOCKET        80   /* socket(domain, type, protocol) -> fd      */
