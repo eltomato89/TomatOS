@@ -299,10 +299,21 @@ extern int  sysproc_session_alive(int sid);
 *  them from inside its line discipline: interrupts off, and nothing waits.
 *  The calling task is never one of them: it is in the middle of a system
 *  call that may yet block, and a wait would make an aborted task runnable
-*  again. kill() ends its caller itself, last. Answers how many there were,
-*  the caller included when it is one. */
-extern int  sysproc_signal_group(int pgid, int sig);
+*  again. kill() ends its caller itself, last. A terminal asks with
+*  self_later 1 instead: the signal is kept for the caller, and
+*  sysproc_signal_deliver() ends it once it is back where nothing is held
+*  and nothing waits -- tty_pump() calls it. Without that a program that
+*  read its own ^C, or wrote one into the master of the terminal it is in
+*  front of, outlived its own Ctrl+C. Answers how many there were, the
+*  caller included when it is one. */
+extern int  sysproc_signal_group(int pgid, int sig, int self_later);
 extern int  sysproc_signal_leader(int sid, int sig);
+
+/* Ends the caller with a signal sysproc_signal_group() kept for it, if
+*  there is one; returns otherwise. Interrupts on, and not inside a
+*  task_nokill_begin() stretch, whose kill would wait for an end that never
+*  comes. */
+extern void sysproc_signal_deliver(void);
 
 /* --- pseudo-terminals ------------------------------------------------------ */
 

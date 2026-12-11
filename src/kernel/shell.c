@@ -464,7 +464,7 @@ static void run_wait(int pid, const char *name)
 			fg = tty_console_fg();
 			if(fg > 0 && fg != pid)
 			{
-				sysproc_signal_group(fg, TOS_SIGINT);
+				sysproc_signal_group(fg, TOS_SIGINT, 0);
 				shell_irq_restore(flags);
 				continue;
 			}

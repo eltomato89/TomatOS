@@ -15,7 +15,8 @@
 *    Ctrl+C    a child started as a session on the pty (TOS_SPAWN_SETSID) is
 *              the terminal's foreground group; VINTR written to the master
 *              ends it with SIGINT, and the terminal echoes ^C; with VINTR
-*              0 (disabled) a NUL byte ends nobody
+*              0 (disabled) a NUL byte ends nobody; Ctrl+C after Enter
+*              ends a program that never reads
 *    hang-up   closing the master ends the session's leader with SIGHUP; the
 *              slave reads the end of input and fails writes with EIO
 *
@@ -31,6 +32,7 @@
 #define SELF  "/BIN/PTYTEST.ELF"
 
 static int failures;
+static volatile unsigned spins;
 
 static void check(int ok, const char *what, int got)
 {
@@ -378,6 +380,35 @@ static void test_session(void)
 	if (got == pid && signal_of(status) == TOS_SIGINT)
 		printf("ptytest: ctrl+c ok\n");
 
+	/* Ctrl+C for a program that does not read: Enter, and then it computes
+	*  for ever. The finished line nobody reads used to hold the ^C behind
+	*  it in the pty's queue. Waited for with a limit, so that a kernel
+	*  that loses the key fails the check instead of hanging the test. */
+	pid = spawn("spin", fds[1], TOS_SPAWN_SETSID);
+	check(pid > 0, "a session that never reads", pid);
+	if (pid > 0)
+	{
+		nap(100);
+		tos_write(fds[0], "line\r", 5);
+		tos_write(fds[0], "\x03", 1);
+		got = 0;
+		for (n = 0; n < 30 && got == 0; n++)
+		{
+			got = tos_waitpid(pid, &status, TOS_WNOHANG);
+			if (got == 0) nap(100);
+		}
+		check(got == pid && signal_of(status) == TOS_SIGINT,
+		      "Ctrl+C ends a program that does not read", got);
+		if (got == 0)
+		{
+			tos_kill(pid, TOS_SIGKILL);
+			tos_waitpid(pid, &status, 0);
+		}
+		else if (got == pid && signal_of(status) == TOS_SIGINT)
+			printf("ptytest: busy ctrl+c ok\n");
+		drain(fds[0], buf, sizeof(buf), 200);
+	}
+
 	/* The hang-up. */
 	pid = spawn("child", fds[1], TOS_SPAWN_SETSID);
 	check(pid > 0, "a second session on the pty", pid);
@@ -404,6 +435,12 @@ int main(int argc, char **argv)
 		/* Read the terminal until something ends this program. */
 		for (;;)
 			if (tos_read(0, buf, sizeof(buf)) <= 0) nap(50);
+	}
+	if (argc > 1 && strcmp(argv[1], "spin") == 0)
+	{
+		/* Never reads: only a signal ends this. */
+		for (;;)
+			spins++;
 	}
 	if (argc > 1 && strcmp(argv[1], "echo") == 0)
 	{

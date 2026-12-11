@@ -107,9 +107,14 @@ extern char *exception_messages[];
 *  section too (sysproc_task_ending()), so a child is always in at least
 *  one of the places sysproc_has_child() looks.
 *
-*  The last two are kill()'s: which signal ended the task, for the status
-*  its parent is given. Keyed by the generation, like everything that
-*  outlives the task it describes. */
+*  kill_sig and kill_gen are kill()'s: which signal ended the task, for the
+*  status its parent is given. Keyed by the generation, like everything that
+*  outlives the task it describes.
+*
+*  later_sig and later_gen are a signal a terminal sent the task's own
+*  group from inside the task's own system call -- see
+*  sysproc_signal_group() -- kept until sysproc_signal_deliver() ends the
+*  task with it. */
 typedef struct
 {
 	int      parent;
@@ -119,6 +124,9 @@ typedef struct
 
 	int      kill_sig;
 	uint32_t kill_gen;
+
+	int      later_sig;
+	uint32_t later_gen;
 } sysproc_slot;
 
 /* Read and written with interrupts off: the releasing task and the parent
@@ -826,7 +834,7 @@ int sysproc_session_alive(int sid)
 	return 0;
 }
 
-int sysproc_signal_group(int pgid, int sig)
+int sysproc_signal_group(int pgid, int sig, int self_later)
 {
 	char why[32];
 	proc *p;
@@ -844,7 +852,13 @@ int sysproc_signal_group(int pgid, int sig)
 		p = proc_of(i);
 		if (p == 0 || p->pgid != pgid || !sysproc_alive(p)) continue;
 		n++;
-		if (i != self) sysproc_signal_one(p, sig, why);
+		if (i != self)
+			sysproc_signal_one(p, sig, why);
+		else if (self_later && !sysproc_sig_ignored(sig))
+		{
+			slots[i].later_sig = sig;
+			slots[i].later_gen = p->gen;
+		}
 	}
 	return n;
 }
@@ -876,6 +890,29 @@ static void sysproc_end_self(proc *self, int sig, const char *why)
 
 	for (;;)
 		__asm__ __volatile__ ("sti; hlt");
+}
+
+void sysproc_signal_deliver(void)
+{
+	unsigned long irq;
+	char why[32];
+	proc *self;
+	int sig;
+
+	self = proc_self();
+	if (self == 0) return;
+
+	irq = sysproc_irq_save();
+	sig = 0;
+	if (slots[self->pid].later_sig > 0 &&
+	    slots[self->pid].later_gen == self->gen)
+		sig = slots[self->pid].later_sig;
+	slots[self->pid].later_sig = 0;
+	sysproc_irq_restore(irq);
+
+	if (sig == 0) return;
+	sysproc_kill_words(why, sig);
+	sysproc_end_self(self, sig, why);
 }
 
 /* kill(pid, sig). Ends a program with a signal -- any program with a proc,
@@ -918,7 +955,7 @@ int sys_kill(struct regs *r)
 		grp = (pid == 0) ? self->pgid : -pid;
 
 		irq = sysproc_irq_save();
-		n = sysproc_signal_group(grp, sig);
+		n = sysproc_signal_group(grp, sig, 0);
 		sysproc_irq_restore(irq);
 
 		if (n == 0) return -TOS_ESRCH;

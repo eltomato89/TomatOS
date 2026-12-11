@@ -45,7 +45,9 @@
 *  the shell (console_interrupt_note()), throws away the line being edited
 *  and goes on reading, and the shell aborts the program. On a pty it ends
 *  the terminal's foreground process group, with SIGINT or SIGQUIT, and is
-*  echoed as ^C first (ECHOCTL) so that the user sees where it struck. With
+*  echoed as ^C first (ECHOCTL) so that the user sees where it struck; it
+*  is looked at when the master writes it, not when the queue behind an
+*  unread line gets to it (tty_sigchar(), pty.c's master_write()). With
 *  ISIG off it is byte 3, and on the console kb.c is told so
 *  (console_set_isig()) that neither the shell nor the Terminal's queue
 *  takes it away first.
@@ -376,49 +378,92 @@ static void tty_raw(tty *t, unsigned char c)
 	if (t->mode.lflag & TOS_ECHO) tty_echo(t, c);
 }
 
-/* One key, as the input flags and the local modes say. */
-static void tty_input(tty *t, unsigned char c)
+/* What the input flags make of a key before anything looks at it: Enter
+*  on the console, ISTRIP, IGNCR and ICRNL. 0 when the key is to be thrown
+*  away (IGNCR), 1 and *c the key as the rest of the line discipline sees
+*  it otherwise. */
+static int tty_translate(tty *t, unsigned char *c)
 {
 	const tos_termios *m;
-	int sig;
 
 	m = &t->mode;
 
 	/* Enter: see the head of this file. */
-	if (t->console && c == '\n') c = '\r';
+	if (t->console && *c == '\n') *c = '\r';
 
-	if (m->iflag & TOS_ISTRIP) c &= 0x7F;
+	if (m->iflag & TOS_ISTRIP) *c &= 0x7F;
 
-	if (c == '\r')
+	if (*c == '\r')
 	{
-		if (m->iflag & TOS_IGNCR) return;
-		if (m->iflag & TOS_ICRNL) c = '\n';
+		if (m->iflag & TOS_IGNCR) return 0;
+		if (m->iflag & TOS_ICRNL) *c = '\n';
 	}
+	return 1;
+}
 
-	if ((m->lflag & TOS_ISIG) &&
-	    (tty_cc(m, TOS_VINTR, c) || tty_cc(m, TOS_VQUIT, c)))
+/* The signal a translated key stands for with ISIG on, 0 for none. */
+static int tty_sig_of(const tos_termios *m, unsigned char c)
+{
+	if (!(m->lflag & TOS_ISIG)) return 0;
+	if (tty_cc(m, TOS_VINTR, c)) return TOS_SIGINT;
+	if (tty_cc(m, TOS_VQUIT, c)) return TOS_SIGQUIT;
+	return 0;
+}
+
+/* VINTR or VQUIT, typed: echoed, the line thrown away, the signal sent. */
+static void tty_signal(tty *t, unsigned char c, int sig)
+{
+	const tos_termios *m;
+
+	m = &t->mode;
+
+	/* On the console not echoed: the shell prints ^C when it stops the
+	*  program. A pty says so itself, as Linux does. */
+	if ((m->lflag & (TOS_ECHO | TOS_ECHOCTL)) == (TOS_ECHO | TOS_ECHOCTL))
+		tty_echo(t, c);
+
+	if (!(m->lflag & TOS_NOFLSH))
 	{
-		sig = tty_cc(m, TOS_VINTR, c) ? TOS_SIGINT : TOS_SIGQUIT;
+		t->len     = 0;
+		t->done    = 0;
+		t->rubouts = 0;
+	}
+	t->ops->sig(t, sig);
+}
 
-		/* On the console not echoed: the shell prints ^C when it stops
-		*  the program. A pty says so itself, as Linux does. */
-		if ((m->lflag & (TOS_ECHO | TOS_ECHOCTL)) == (TOS_ECHO | TOS_ECHOCTL))
-			tty_echo(t, c);
+/* One key, as the input flags and the local modes say. */
+static void tty_input(tty *t, unsigned char c)
+{
+	int sig;
 
-		if (!(m->lflag & TOS_NOFLSH))
-		{
-			t->len     = 0;
-			t->done    = 0;
-			t->rubouts = 0;
-		}
-		t->ops->sig(t, sig);
+	if (!tty_translate(t, &c)) return;
+
+	sig = tty_sig_of(&t->mode, c);
+	if (sig != 0)
+	{
+		tty_signal(t, c, sig);
 		return;
 	}
 
-	if (m->lflag & TOS_ICANON)
+	if (t->mode.lflag & TOS_ICANON)
 		tty_canonical(t, c);
 	else
 		tty_raw(t, c);
+}
+
+int tty_sigchar(tty *t, unsigned char c)
+{
+	if (!tty_translate(t, &c)) return 0;
+	return tty_sig_of(&t->mode, c);
+}
+
+void tty_sigchar_take(tty *t, unsigned char c)
+{
+	int sig;
+
+	if (!tty_translate(t, &c)) return;
+	sig = tty_sig_of(&t->mode, c);
+	if (sig != 0) tty_signal(t, c, sig);
 }
 
 /* One step, interrupts off: one character of an erase still under way, or
@@ -469,6 +514,13 @@ void tty_pump(tty *t)
 		tty_irq_restore(irq);
 	}
 	while (did);
+
+	/* A VINTR among the keys may have hit the caller's own group -- a
+	*  program that writes Ctrl+C into the master of the terminal it is in
+	*  front of, or reads a ^C that was queued while ISIG was off. The
+	*  others in the group are ended already; the caller could not be from
+	*  inside the step (proc.h), and is here, where it waits for nothing. */
+	sysproc_signal_deliver();
 }
 
 /* Bytes a read can have now, interrupts off; -1 when there is nothing to
