@@ -304,6 +304,7 @@ static int plan_build(struct spawn_plan *pl, const posix_spawn_file_actions_t *f
 }
 
 static int spawn_path(pid_t *pid, const char *path, const struct spawn_plan *pl,
+                      const posix_spawnattr_t *at,
                       char *const argv[], char *const envp[])
 {
 	tos_spawn_opts opts;
@@ -316,22 +317,32 @@ static int spawn_path(pid_t *pid, const char *path, const struct spawn_plan *pl,
 	opts.pgid   = 0;
 	opts.reserved = 0;
 
+	/* The group is set by the kernel before the child runs (spawnv()'s
+	*  TOS_SPAWN_PGROUP), which is what POSIX asks of POSIX_SPAWN_SETPGROUP
+	*  and what a setpgid() after the call could not promise. */
+	if(at != 0 && *at != 0 && ((*at)->flags & POSIX_SPAWN_SETPGROUP))
+	{
+		opts.flags = TOS_SPAWN_PGROUP;
+		opts.pgid  = (int32_t)(*at)->pgroup;
+	}
+
 	r = tos_spawnv(path, argv, envp, &opts);
 	if(r < 0) return -r;
 	if(pid != 0) *pid = (pid_t)r;
 	return 0;
 }
 
-/* The attributes there is something to do about: none. Without signals,
-*  a signal mask or default set is already what was asked for; with one
-*  user, resetting the ids changes nothing. A process group or a scheduler
-*  would be promises not kept, so those are refused. */
+/* The attributes there is something to do about: the process group
+*  (spawn_path()). Without signals, a signal mask or default set is already
+*  what was asked for; with one user, resetting the ids changes nothing. A
+*  scheduler would be a promise not kept, so that is refused. */
 static int attr_check(const posix_spawnattr_t *at)
 {
 	if(at == 0 || *at == 0) return 0;
-	if((*at)->flags & (POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSCHEDPARAM |
-	                   POSIX_SPAWN_SETSCHEDULER))
+	if((*at)->flags & (POSIX_SPAWN_SETSCHEDPARAM | POSIX_SPAWN_SETSCHEDULER))
 		return ENOTSUP;
+	if(((*at)->flags & POSIX_SPAWN_SETPGROUP) && (*at)->pgroup < 0)
+		return EINVAL;
 	return 0;
 }
 
@@ -345,7 +356,7 @@ int posix_spawn(pid_t *restrict pid, const char *restrict path,
 
 	if(r != 0) return r;
 	r = plan_build(&pl, fa);
-	if(r == 0) r = spawn_path(pid, path, &pl, argv, envp);
+	if(r == 0) r = spawn_path(pid, path, &pl, at, argv, envp);
 	plan_undo(&pl);
 	return r;
 }
@@ -420,7 +431,7 @@ int posix_spawnp(pid_t *restrict pid, const char *restrict file,
 			}
 			path[n] = '\0';
 
-			r = spawn_path(pid, path, &pl, argv, envp);
+			r = spawn_path(pid, path, &pl, at, argv, envp);
 			if(r == 0) goto done;
 			if(r == EACCES) seen_eacces = 1;
 			if(r != ENOENT && r != ENOTDIR && r != EACCES &&

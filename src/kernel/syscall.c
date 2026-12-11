@@ -2110,6 +2110,7 @@ static syscall_fn syscall_table[SYSCALL_MAX] =
 	[TOS_SYS_KINFO]         = sys_kinfo,
 	[TOS_SYS_KCTL]          = sys_kctl,
 	[TOS_SYS_ICMP_ECHO]     = sys_icmp_echo,
+	[TOS_SYS_GETPGID]       = sys_getpgid,     /* sysproc.c */
 
 	/* sockets: syssock.c */
 	[TOS_SYS_SOCKET]        = sys_socket,

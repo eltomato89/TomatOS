@@ -57,6 +57,7 @@
 #include <ramdisk.h>
 #include <fat.h>
 #include <syscall.h>
+#include <syswin.h>
 #include <multiboot.h>
 #include <tomatos/abi.h>
 
@@ -175,6 +176,8 @@ static int ki_task(uint32_t index, tos_ki_task *t)
 	*  RAM and is not memory it holds. A kernel task has no space and
 	*  lives on the kernel heap, which kinfo(MEM) reports as a whole. */
 	if (taskmgr_task_is_user(slot)) t->flags |= TOS_KI_TASK_USER;
+	if (syswin_has_window(slot) || syscall_fb_owner() == slot)
+		t->flags |= TOS_KI_TASK_WINDOW;
 	t->mem_kib = taskmgr_task_space_frames(slot, DIRECT_MAP_LIMIT) * 4;
 	ki_text(t->name, (int)sizeof(t->name), taskmgr_task_name(slot));
 	return (int)sizeof(*t);
