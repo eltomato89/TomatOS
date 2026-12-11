@@ -11,6 +11,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <keymap.h>
+#include <tomatos/abi.h>
 
 /* Which character a key makes -- the layouts, and the order in which
 *  AltGr, Ctrl and Shift are decided -- is keymap.c's, for this keyboard and
@@ -36,7 +37,13 @@ volatile unsigned char special_key = EOS;
 #define KB_HELD_LCTRL  0x04
 #define KB_HELD_RCTRL  0x08
 #define KB_HELD_ALTGR  0x10
+#define KB_HELD_LALT   0x20
 static unsigned char kb_held = 0;
+
+/* A key without a character, for the screen's owner: a TOS_KEY_* with the
+*  TOS_KMOD_* held in bits 16 to 23, as input() hands it out (abi.h), or 0.
+*  See kb_inject_key(). */
+static volatile unsigned int kb_ext;
 
 /* The prefix state of the scancode stream; see keyboard_handler(). */
 static int kb_e0 = 0;
@@ -131,8 +138,15 @@ static void kb_irq_restore(unsigned long flags)
 *      A USB keyboard's keypad Enter and '/' become the same two E0 codes
 *      (keymap_usage()), so they type the same.
 *
-*  Everything else after an E0 delivers nothing, as the arrows, Home, Insert,
-*  the Windows keys and the rest always did. That includes E0 2A and E0 AA
+*    - The arrows, Home, End, Page Up and Down, Insert and Delete, and the
+*      function keys without a prefix, make no character but a TOS_KEY_*
+*      (keymap_special()) -- for the screen's owner only, the desktop,
+*      which hands it to the window in front (kb_inject_key()). The
+*      console never sees them: its line discipline, and every program
+*      reading the console, get characters and nothing else, as before.
+*
+*  Everything else after an E0 delivers nothing, as the Windows keys and
+*  the rest always did. That includes E0 2A and E0 AA
 *  (and E0 36 / E0 B6 for the right shift), which are not keys at all: some
 *  keyboards wrap an arrow key in a fake shift press or release, so that the
 *  arrow means the same whatever Num Lock and the real shift are doing. Read
@@ -156,6 +170,8 @@ void keyboard_handler(struct regs *r)
     unsigned char code;
     unsigned char bit;
     unsigned char ch;
+    unsigned int special;
+    unsigned int mods;
     int extended;
     int flags;
 
@@ -193,6 +209,8 @@ void keyboard_handler(struct regs *r)
         bit = extended ? KB_HELD_RCTRL : KB_HELD_LCTRL;
     else if(code == 0x38 && extended)
         bit = KB_HELD_ALTGR;
+    else if(code == 0x38)
+        bit = KB_HELD_LALT;
     else if(code == 0x2A && !extended)
         bit = KB_HELD_LSHIFT;
     else if(code == 0x36 && !extended)
@@ -222,6 +240,22 @@ void keyboard_handler(struct regs *r)
         flags |= KB_ALTGR;
 
     ch = keymap_char(flags, extended ? (KEYMAP_E0 | code) : code);
+
+    if(ch == EOS)
+    {
+        special = keymap_special(extended ? (KEYMAP_E0 | code) : code);
+        if(special != 0)
+        {
+            mods = 0;
+            if(kb_held & (KB_HELD_LSHIFT | KB_HELD_RSHIFT))
+                mods |= TOS_KMOD_SHIFT;
+            if(kb_held & (KB_HELD_LCTRL | KB_HELD_RCTRL))
+                mods |= TOS_KMOD_CTRL;
+            if(kb_held & KB_HELD_LALT)
+                mods |= TOS_KMOD_ALT;
+            kb_inject_key(special | (mods << 16));
+        }
+    }
 
     /* Only a real character goes into the slot. A key with none -- a
     *  function key, an arrow, Ctrl+1 -- used to be stored as well, as the 0
@@ -438,6 +472,37 @@ void kb_inject(unsigned char ch)
 
 	task_wake(KB_WAIT_CHANNEL);
 	task_wake(CON_ANY_CHANNEL);
+}
+
+/* A key without a character (keymap_special()), from either keyboard,
+*  with its modifiers: key is a TOS_KEY_* and TOS_KMOD_* << 16.
+*
+*  Kept apart from last_key on purpose. Everything that reads the console
+*  -- getch(), the line discipline, the shell -- takes unsigned chars and
+*  has always been given characters only; an arrow arriving there would be
+*  a byte nobody typed. Only the screen's owner can use these, the desktop,
+*  which hands them to the window in front, so they are kept only while
+*  somebody owns the screen, and taken only by input() (syscall.c). One
+*  slot, like last_key: a second arrow before the desktop looked -- 20 ms
+*  at most -- replaces the first.
+*
+*  Safe from interrupt context: one store. */
+void kb_inject_key(unsigned int key)
+{
+	if(key == 0 || syscall_fb_owner() < 0) return;
+	kb_ext = key;
+}
+
+unsigned int kb_take_key(void)
+{
+	unsigned long flags;
+	unsigned int k;
+
+	flags = kb_irq_save();
+	k = kb_ext;
+	kb_ext = 0;
+	kb_irq_restore(flags);
+	return k;
 }
 
 /* The non-blocking read, with the same choice of keyboard as getch(). The

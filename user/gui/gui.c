@@ -374,7 +374,9 @@ static void on_key(int key)
 	}
 	if(menu_is_open())
 		return;
-	if(key == '\t')
+	/* Tab is the way to the next window -- unless the window in front
+	*  takes it itself, as a terminal does (TOS_WIN_F_KEYS). */
+	if(key == '\t' && !clients_wants_tab(wm_focused()))
 	{
 		wm_cycle();
 		return;
@@ -384,9 +386,17 @@ static void on_key(int key)
 
 static void on_event(const tos_input_event *ev)
 {
+	int key;
+
 	if(ev->type == TOS_INPUT_KEY)
 	{
-		on_key((int)(ev->key & 0xFF));
+		/* A character, or since v0.10 a key without one -- an arrow, F5
+		*  -- as a TOS_KEY_* with its modifiers above it (abi.h). */
+		key = (int)(ev->key & 0xFFFF);
+		if(key < 0x100)
+			on_key(key);
+		else if(!menu_is_open())
+			wm_key_ext(key, (int)((ev->key >> 16) & 0xFF));
 	}
 	else if(ev->type == TOS_INPUT_MOUSE)
 	{

@@ -121,6 +121,7 @@ typedef struct
 	int         hover_x;            /* the last move sent, to send each  */
 	int         hover_y;            /* position once                     */
 	int         app;                /* apps.c's index, -1 for none       */
+	uint32_t    flags;              /* TOS_WIN_F_*, as it was created    */
 	app_desc    desc;
 } client;
 
@@ -314,7 +315,9 @@ static int open_client(const tos_wm_notice *n)
 	c->desc.body_w = (int)c->map.w;
 	c->desc.body_h = (int)c->map.h;
 	c->desc.bar_h  = TITLE_H;
-	c->desc.flags  = (int)(n->flags & TOS_WIN_F_ALL);
+	c->desc.flags  = (int)(n->flags & (TOS_WIN_F_DARK | TOS_WIN_F_ZOOM |
+	                                   TOS_WIN_F_NO_TITLE));
+	c->flags       = n->flags;
 	apps_home(c->app, &c->desc.home_x, &c->desc.home_y);
 
 	wm_open(a);
@@ -673,10 +676,32 @@ void clients_hover(int x, int y, int buttons)
 	clients_mouse(a, TOS_EV_MOUSE_MOVE, x - body.x, y - body.y, 0);
 }
 
-int clients_key(int a, int key)
+int clients_key(int a, int key, int mods)
 {
-	post(slot(a), TOS_EV_KEY, 0, 0, 0, key);
+	tos_win_event ev;
+	client *c = slot(a);
+
+	if(c == 0 || !c->used)
+		return 0;
+
+	/* post() with the modifiers in a, which only a key has. */
+	memset(&ev, 0, sizeof ev);
+	ev.type    = TOS_EV_KEY;
+	ev.time_ms = (uint32_t)now_ms();
+	ev.key     = (uint32_t)key;
+	ev.a       = (uint32_t)mods;
+	tos_wm_post(c->id, &ev);
 	return 1;
+}
+
+int clients_wants_tab(int a)
+{
+	client *c;
+
+	if(!IS_CLIENT(a))
+		return 0;
+	c = slot(a);
+	return c != 0 && c->used && (c->flags & TOS_WIN_F_KEYS) != 0;
 }
 
 void clients_close_req(int a)

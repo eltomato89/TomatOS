@@ -52,6 +52,7 @@
 #include <usb.h>
 #include <mouse.h>
 #include <keymap.h>
+#include <tomatos/abi.h>
 
 /* --- The class protocol -------------------------------------------------- */
 
@@ -374,6 +375,29 @@ static unsigned char usbhid_char(uint8_t usage, uint8_t modifiers)
     return keymap_char(flags, code);
 }
 
+/* A key with no character that a window can still use -- an arrow, Home,
+*  F5 -- as kb.c delivers it for a PS/2 keyboard: keymap_special() of the
+*  same scancode, with the modifiers. Left Alt is Alt; the right one is
+*  AltGr and says nothing here, as on the PS/2 side. */
+static void usbhid_special(uint8_t usage, uint8_t modifiers)
+{
+    unsigned int key;
+    unsigned int mods;
+
+    key = keymap_special(keymap_usage(usage));
+    if(key == 0)
+        return;
+
+    mods = 0;
+    if((modifiers & HID_MOD_SHIFT) != 0)
+        mods |= TOS_KMOD_SHIFT;
+    if((modifiers & HID_MOD_CTRL) != 0)
+        mods |= TOS_KMOD_CTRL;
+    if((modifiers & HID_MOD_LALT) != 0)
+        mods |= TOS_KMOD_ALT;
+    kb_inject_key(key | (mods << 16));
+}
+
 /* Whether a usage ID appears in the six key slots of a report. This is the
 *  whole of "was it already down": a slot is a set member and the order the
 *  device puts them in is not defined, so a key that moves from slot 3 to slot
@@ -461,6 +485,8 @@ static void usbhid_keyboard_report(usbhid_iface *hid, const uint8_t *report)
             kb_inject(ch);
             usbhid_stat_keys++;
         }
+        else
+            usbhid_special(usage, report[0]);
     }
 
     /* The repeating key came up: stop. Checked against the NEW report, so a
@@ -503,6 +529,8 @@ static void usbhid_repeat_tick(usbhid_iface *hid)
         kb_inject(ch);
         usbhid_stat_keys++;
     }
+    else
+        usbhid_special(hid->repeat_usage, hid->prev[0]);
 }
 
 /* --- The mouse ----------------------------------------------------------- */

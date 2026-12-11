@@ -224,6 +224,13 @@ extern void keyboard_install();
 *  wake every waiter for nothing. */
 extern void kb_inject(unsigned char ch);
 
+/* A key that makes no character -- an arrow, Home, F5 -- as a TOS_KEY_*
+*  with the TOS_KMOD_* held in bits 16 to 23 (abi.h), for the program that
+*  has the screen; kb_take_key() is input()'s, 0 when there is none. The
+*  console never sees these. See kb.c. */
+extern void kb_inject_key(unsigned int key);
+extern unsigned int kb_take_key(void);
+
 /* The modifiers keymap_char() (keymap.h) is told about. */
 #define KB_SHIFT  0x01
 #define KB_CTRL   0x02

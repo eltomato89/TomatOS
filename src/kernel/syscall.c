@@ -1432,9 +1432,11 @@ static int sysinput_take_mouse(sys_input_event *ev)
 /* The same for the keyboard. 1 if a key was waiting.
 *
 *  getchn() is kb.c's non-blocking read, and 0 is the driver's own
-*  "nothing", which is also what every key that has no character maps to --
-*  a modifier or a function key is indistinguishable from no key at all
-*  through this interface, exactly as it is through getch().
+*  "nothing", which is also what every key that has no character maps to.
+*  Since v0.10 the arrows, the block above them and the function keys come
+*  through kb_take_key() instead, as a TOS_KEY_* with its modifiers -- for
+*  the desktop, which hands them to the window in front; a modifier on its
+*  own is still nothing.
 *
 *  Only type, time and key are filled in. The other fields belong to the mouse
 *  by the header's own comments, and a key event that carried a pointer
@@ -1444,9 +1446,12 @@ static int sysinput_take_mouse(sys_input_event *ev)
 *  on a 20 ms sample is within a sample of when it was pressed. */
 static int sysinput_take_key(sys_input_event *ev)
 {
-	unsigned char key;
+	unsigned int key;
 
-	key = getchn();
+	/* A key without a character first (kb_take_key(), v0.10): only the
+	*  screen's owner gets here, and it is the one these are for. */
+	key = kb_take_key();
+	if(key == 0) key = getchn();
 	if(key == 0) return 0;
 
 	memset(ev, 0, sizeof(*ev));
