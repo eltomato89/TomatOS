@@ -46,7 +46,8 @@
 *      otherwise: TOS_SPAWN_PGROUP puts it into another group of the same
 *      session (pgid 0: a new one, led by itself), TOS_SPAWN_SETSID makes it
 *      the leader of a new session, with the pty on its fd 0 as that
-*      session's terminal (pty_make_ctty()). Both before it runs -- a
+*      session's terminal (pty_make_ctty()) -- if no other live session
+*      has that terminal already, which TIOCSCTTY asks too. Both before it runs -- a
 *      setpgid() after spawnv() would race the child, since spawnv()
 *      returns with it running.
 *    - setpgid(), setsid() and getpgid() as POSIX has them; getsid() is not

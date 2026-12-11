@@ -327,7 +327,9 @@ extern void sysproc_signal_deliver(void);
 /* --- pseudo-terminals ------------------------------------------------------ */
 
 /* pty.c: if f is a pty's slave, it becomes session sid's controlling
-*  terminal with pgrp in front -- spawnv()'s TOS_SPAWN_SETSID. */
+*  terminal with pgrp in front -- spawnv()'s TOS_SPAWN_SETSID -- unless
+*  another session that still has a member controls it, as for TIOCSCTTY;
+*  the new session then has no controlling terminal. */
 extern void pty_make_ctty(kfile *f, int sid, int pgrp);
 
 /* syswin.c: anything window related the program held that is not a

@@ -477,8 +477,11 @@ Unix, so that Ctrl+C ends a whole pipeline and nothing else:
 - `spawnv` with `TOS_SPAWN_PGROUP` puts the child into group `opts.pgid`
   of the caller's session (0: a new group the child leads), and
   `TOS_SPAWN_SETSID` makes the child the leader of a new session whose
-  controlling terminal is the pty it gets as descriptor 0. Both happen
-  before the child runs its first instruction.
+  controlling terminal is the pty it gets as descriptor 0 -- unless that
+  pty is already the terminal of another session with a running member,
+  which keeps it; the new session then has no controlling terminal, as
+  with `TIOCSCTTY`'s `EPERM`. Both happen before the child runs its first
+  instruction.
 - `setpgid()`, `getpgid()` and `setsid()` work as in POSIX. `setsid()` is
   refused to a group leader -- which every program the kernel starts is,
   so a server starts its logins with `TOS_SPAWN_SETSID` instead.
