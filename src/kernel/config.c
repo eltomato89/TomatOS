@@ -82,6 +82,7 @@ static char     cfg_hostname[CONFIG_HOSTNAME_MAX];
 static char     cfg_language[CONFIG_LANGUAGE_MAX];
 static char     cfg_autostart[CONFIG_AUTOSTART_MAX];
 static int      cfg_net;
+static int      cfg_sshd;
 static uint32_t cfg_ip, cfg_mask, cfg_gateway, cfg_dns;
 static char     cfg_source[32];      /* tos_ki_system.config */
 static int      cfg_ready;           /* the defaults are in place */
@@ -289,6 +290,14 @@ static int config_set_network(const char *v)
 	return 0;
 }
 
+static int config_set_sshd(const char *v)
+{
+	if(config_same(v, "on"))       cfg_sshd = 1;
+	else if(config_same(v, "off")) cfg_sshd = 0;
+	else return -1;
+	return 0;
+}
+
 static int config_set_ip(const char *v, uint32_t *out)
 {
 	return config_parse_ip(v, out) ? 0 : -1;
@@ -303,6 +312,7 @@ static void config_defaults(void)
 	config_store(cfg_language, CONFIG_DEFAULT_LANGUAGE, sizeof(cfg_language));
 	config_set_autostart(CONFIG_DEFAULT_AUTOSTART);
 	cfg_net = CONFIG_NET_DHCP;
+	cfg_sshd = 0;
 	cfg_ip = cfg_mask = cfg_gateway = cfg_dns = 0;
 	cfg_source[0] = '\0';
 	config_env_update();
@@ -318,6 +328,7 @@ static int config_apply(const char *key, const char *value)
 	if(config_same(key, "keyboard"))  return config_set_keyboard(value);
 	if(config_same(key, "language"))  return config_set_language(value);
 	if(config_same(key, "autostart")) return config_set_autostart(value);
+	if(config_same(key, "sshd"))      return config_set_sshd(value);
 	if(config_same(key, "network"))   return config_set_network(value);
 	if(config_same(key, "address"))   return config_set_ip(value, &cfg_ip);
 	if(config_same(key, "netmask"))   return config_set_ip(value, &cfg_mask);
@@ -471,6 +482,11 @@ void config_load(void)
 const char *config_autostart(void)
 {
 	return cfg_ready ? cfg_autostart : CONFIG_DEFAULT_AUTOSTART;
+}
+
+int config_sshd(void)
+{
+	return cfg_ready ? cfg_sshd : 0;
 }
 
 int config_net_mode(void)

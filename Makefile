@@ -504,8 +504,8 @@ QEMUFLAGS := -m $(QEMU_MEM) -k $(QEMU_KEYMAP) $(QEMU_VGAFLAGS) $(USBFLAGS)
 #  Network
 #
 #  QEMU's user mode network needs neither root nor a TAP device: it emulates a
-#  small network in userspace behind a NAT. The addresses in it are fixed and
-#  the kernel has to be told them, since there is no DHCP client:
+#  small network in userspace behind a NAT. Its DHCP server hands the kernel
+#  the same addresses every time:
 #
 #      10.0.2.15   the guest
 #      10.0.2.2    gateway, answers ARP and ICMP echo -- the ping target
@@ -515,16 +515,26 @@ QEMUFLAGS := -m $(QEMU_MEM) -k $(QEMU_KEYMAP) $(QEMU_VGAFLAGS) $(USBFLAGS)
 #  The card is an RTL8139 because that is the one src/drivers/net/rtl8139.c drives.
 #
 #  Turn it off with:   make run NET=0
+#  Reach the guest's SSH server from this machine (v0.10):
+#                      make run HOSTFWD=2222
+#                      ssh -p 2222 tomatos@127.0.0.1
+#  -- QEMU forwards the host's loopback port to the guest's port 22. Only
+#  loopback: nothing else on your network can reach the guest this way.
 #  Record traffic with: make run NETDUMP=1   -> build/net.pcap, readable by
 #  wireshark or "tcpdump -r". That capture is the arbiter when a packet
 #  leaves the kernel but nothing answers: it shows whether the frame reached
 #  the wire at all and whether its byte order is what we think it is.
 NET     ?= 1
 NETDUMP ?= 0
+HOSTFWD ?=
 
 
 ifeq ($(NET),1)
+ifneq ($(HOSTFWD),)
+NETDEV := -netdev user,id=n0,hostfwd=tcp:127.0.0.1:$(HOSTFWD)-:22
+else
 NETDEV := -netdev user,id=n0
+endif
 ifeq ($(NETDUMP),1)
 NETDEV += -object filter-dump,id=dump0,netdev=n0,file=$(abspath $(BUILD_DIR))/net.pcap
 endif
@@ -1216,12 +1226,14 @@ STAGING_DIR   := $(BUILD_DIR)/staging
 #                            DOCS, FONTS (*.TFN), IMAGES (*.BMP),
 #                            LANG/<EN|DE>/<DOMAIN>.TXT, APPS (*.APP),
 #                            TLS (CACERTS.PEM)
-#   /ETC/...                 the user's: SYSTEM.CFG, DESKTOP.CFG, TLS/.
+#   /ETC/...                 the user's: SYSTEM.CFG, DESKTOP.CFG, TLS/,
+#                            SSH/ (keys, who may log in; docs/ssh.md).
 #                            An update never touches it.
 #
 # Shipped names stay upper case 8.3, so that every tool and every older
 # reader sees the same name.
 SHARE_SUBDIRS := DOCS FONTS IMAGES LANG APPS TLS
+ETC_SUBDIRS   := SSH
 STAGING_STAMP := $(BUILD_DIR)/staging.stamp
 
 # Every file, at any depth. Listed rather than globbed one level deep so that
@@ -1247,6 +1259,7 @@ $(STAGING_STAMP): $(USER_ELFS) $(SYSROOT_FILES) $(SYSROOT_DIRS) Makefile $(wildc
 	@echo "  STAGE   $(STAGING_DIR)"
 	@rm -rf $(STAGING_DIR)
 	@mkdir -p $(STAGING_DIR)/BIN $(STAGING_DIR)/ETC \
+	          $(addprefix $(STAGING_DIR)/ETC/,$(ETC_SUBDIRS)) \
 	          $(addprefix $(STAGING_DIR)/SHARE/,$(SHARE_SUBDIRS))
 	@cp -R $(SYSROOT_DIR)/. $(STAGING_DIR)/
 	@for p in $(USER_ALL_PROGS); do \

@@ -34,6 +34,11 @@ extern void config_load(void);
 *  for it ("autostart"), "" for none. Default "gui". */
 extern const char *config_autostart(void);
 
+/* "sshd = on" in the file: start /BIN/SSHD.ELF once the network is up
+*  (v0.10). Off unless the file says on -- a server that lets anyone in
+*  from the network is the user's decision, never the default. */
+extern int config_sshd(void);
+
 /* CONFIG_NET_*, default CONFIG_NET_DHCP. With CONFIG_NET_STATIC the four
 *  addresses (host byte order) say what to set; any may be 0. */
 extern int config_net_mode(void);
