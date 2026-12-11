@@ -328,7 +328,11 @@ static int login(sshcli *o, ssh_conn *c)
 			snprintf(prompt, sizeof(prompt), "%s@%s's password: ", o->user, o->host);
 			if(sshcli_ask(prompt, password, sizeof(password), 1) < 0) break;
 			WAIT(c, ssh_auth_password(c, o->user, password), "while logging in");
-			memset(password, 0, sizeof(password));
+			/* ssh_wipe(), not memset(): after the last attempt nothing
+			*  reads the buffer again, and a compiler may drop a memset()
+			*  of memory nobody reads -- leaving the password on the
+			*  stack for whatever runs next. */
+			ssh_wipe(password, sizeof(password));
 		}
 		else
 			break;

@@ -244,7 +244,7 @@ static void on_auth(ssh_request *r)
 		/* Checked whether the user is right or not: the time it takes is
 		*  the same either way. */
 		ok = rc == 0 && ssh_password_check(pw, cfg.password) == 0 && user_ok;
-		memset(pw, 0, sizeof(pw));
+		ssh_wipe(pw, sizeof(pw));            /* not a memset() it may drop */
 		if(ok)
 		{
 			sshd_log("%s: %s logged in with a password", who, user);
