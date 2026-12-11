@@ -111,6 +111,8 @@ int     connect(int fd, const struct sockaddr *addr, socklen_t len);
 int     bind(int fd, const struct sockaddr *addr, socklen_t len);
 int     listen(int fd, int backlog);
 int     accept(int fd, struct sockaddr *__restrict addr, socklen_t *__restrict len);
+int     accept4(int fd, struct sockaddr *__restrict addr, socklen_t *__restrict len,
+                int flags);
 ssize_t send(int fd, const void *buf, size_t len, int flags);
 ssize_t recv(int fd, void *buf, size_t len, int flags);
 ssize_t sendto(int fd, const void *buf, size_t len, int flags,

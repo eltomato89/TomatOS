@@ -34,28 +34,50 @@ int connect(int fd, const struct sockaddr *addr, socklen_t len)
 	                                 sizeof(tos_sockaddr_in)));
 }
 
-/* Reserved in the ABI for the SSH milestone. */
+/* The address is checked as connect() checks it: one family, one shape. */
 int bind(int fd, const struct sockaddr *addr, socklen_t len)
 {
-	(void)fd;
-	(void)addr;
-	(void)len;
-	return __tomatos_fail(ENOSYS);
+	if(addr == 0) return __tomatos_fail(EFAULT);
+	if(len < sizeof(struct sockaddr_in)) return __tomatos_fail(EINVAL);
+	if(addr->sa_family != AF_INET) return __tomatos_fail(EAFNOSUPPORT);
+	return __tomatos_ret(tos_bind(fd, (const tos_sockaddr_in *)(const void *)addr,
+	                              sizeof(tos_sockaddr_in)));
 }
 
+/* A backlog above TOS_LISTEN_MAX is clipped by the kernel, as POSIX allows;
+*  a negative one means the smallest. */
 int listen(int fd, int backlog)
 {
-	(void)fd;
-	(void)backlog;
-	return __tomatos_fail(ENOSYS);
+	if(backlog < 0) backlog = 0;
+	return __tomatos_ret(tos_listen(fd, backlog));
+}
+
+/* The peer's address is copied out the way getpeername() does it:
+*  truncated to the caller's buffer, the full length reported. */
+int accept4(int fd, struct sockaddr *restrict addr, socklen_t *restrict len,
+            int flags)
+{
+	tos_sockaddr_in peer;
+	uint32_t plen = sizeof(peer);
+	int r;
+
+	if((flags & ~(SOCK_NONBLOCK | SOCK_CLOEXEC)) != 0)
+		return __tomatos_fail(EINVAL);
+	if(addr != 0 && len == 0) return __tomatos_fail(EFAULT);
+
+	r = tos_accept(fd, addr ? &peer : 0, addr ? &plen : 0, flags);
+	if(r < 0) return __tomatos_fail(-r);
+	if(addr != 0)
+	{
+		memcpy(addr, &peer, *len < plen ? *len : plen);
+		*len = plen;
+	}
+	return r;
 }
 
 int accept(int fd, struct sockaddr *restrict addr, socklen_t *restrict len)
 {
-	(void)fd;
-	(void)addr;
-	(void)len;
-	return __tomatos_fail(ENOSYS);
+	return accept4(fd, addr, len, 0);
 }
 
 /* No Unix domain sockets to make a pair of. */

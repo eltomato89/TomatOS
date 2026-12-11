@@ -306,3 +306,14 @@ _Static_assert(sizeof(tos_ki_fb) == 32, "tos_ki_fb");
 _Static_assert(sizeof(tos_ki_system) == 192, "tos_ki_system");
 _Static_assert(sizeof(tos_kc_net) == 32, "tos_kc_net");
 _Static_assert(sizeof(tos_icmp_echo) == 32, "tos_icmp_echo");
+
+/* v0.10: the spawn options grew at their end -- the kernel reads the first
+*  16 bytes from every caller and the rest only with TOS_SPAWN_PGROUP, so
+*  where the new fields start is part of the contract too. */
+_Static_assert(sizeof(tos_spawn_opts) == 24, "tos_spawn_opts");
+_Static_assert(offsetof(tos_spawn_opts, pgid) == 16, "tos_spawn_opts.pgid");
+_Static_assert(sizeof(struct winsize) == sizeof(tos_winsize), "struct winsize");
+SAME(TIOCSWINSZ);
+SAME(TIOCSCTTY);
+SAME(TIOCGPGRP);
+SAME(TIOCSPGRP);

@@ -356,10 +356,22 @@ int sys_spawnv(struct regs *r)
 	*  is loaded than after. */
 	if (rc == 0 && uopts != 0)
 	{
-		if (copy_from_user(&b->opts, uopts, sizeof(b->opts)) != 0)
+		/* The first 16 bytes are every program's; pgid and the word after
+		*  it exist only for a caller that sets TOS_SPAWN_PGROUP, since a
+		*  program built before v0.10 passes the short struct and reading
+		*  past it could fault at the end of its stack. */
+		memset(&b->opts, 0, sizeof(b->opts));
+		if (copy_from_user(&b->opts, uopts,
+		                   __builtin_offsetof(tos_spawn_opts, pgid)) != 0)
+			rc = -TOS_EFAULT;
+		else if ((b->opts.flags & TOS_SPAWN_PGROUP) &&
+		         copy_from_user(&b->opts.pgid,
+		                        uopts + __builtin_offsetof(tos_spawn_opts, pgid),
+		                        sizeof(b->opts) -
+		                        __builtin_offsetof(tos_spawn_opts, pgid)) != 0)
 			rc = -TOS_EFAULT;
 		else if (b->opts.flags != 0)
-			rc = -TOS_EINVAL;
+			rc = -TOS_EINVAL;     /* process groups: not yet (v0.10, stream B) */
 		else
 		{
 			opts = &b->opts;

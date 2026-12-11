@@ -313,6 +313,8 @@ static int spawn_path(pid_t *pid, const char *path, const struct spawn_plan *pl,
 	opts.fd_out = pl->child[1];
 	opts.fd_err = pl->child[2];
 	opts.flags  = 0;
+	opts.pgid   = 0;
+	opts.reserved = 0;
 
 	r = tos_spawnv(path, argv, envp, &opts);
 	if(r < 0) return -r;
