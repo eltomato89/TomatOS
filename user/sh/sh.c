@@ -497,7 +497,14 @@ static int cmd_build(const struct line *l, int *pos, struct cmd *c)
 		}
 		if (t == T_ERR2OUT)
 		{
+			/* "2>f 2>&1": the later one wins, and the file is not
+			*  opened at all. It used to be opened and then replaced by
+			*  stdout, and a builtin run in the shell itself never
+			*  closed it -- one descriptor lost per command. */
 			c->err_to_out = 1;
+			free(c->err);
+			c->err = 0;
+			c->err_append = 0;
 			continue;
 		}
 
@@ -1148,7 +1155,10 @@ static void ed_tail(struct ed *e, int from, int extra)
 
 static void ed_insert(struct ed *e, const char *s, int k)
 {
-	if (e->len + k >= LINE_MAX_SH - 1) return;
+	/* Nothing to insert is nothing to do -- and a negative k, which a
+	*  completion shorter than what was typed once produced, would be a
+	*  memcpy() of four gigabytes. */
+	if (k <= 0 || e->len + k >= LINE_MAX_SH - 1) return;
 	memmove(e->buf + e->pos + k, e->buf + e->pos, (size_t)(e->len - e->pos));
 	memcpy(e->buf + e->pos, s, (size_t)k);
 	e->len += k;
@@ -1260,7 +1270,15 @@ static void comp_scan(const char *dir, const char *prefix, int plen, int cmds)
 		if (cmds)
 		{
 			if (isdir) continue;
-			if (len > 4 && strcmp(d->d_name + len - 4, ".ELF") == 0) len -= 4;
+			/* LS.ELF is offered as "ls" -- unless what was typed already
+			*  goes past the name, "ls." or "ls.e": the match is then the
+			*  whole file name, which the shell runs just as well. Cut,
+			*  it would be shorter than the word it completes, and the
+			*  editor would have been asked to insert a negative number
+			*  of characters. */
+			if (len > 4 && strcmp(d->d_name + len - 4, ".ELF") == 0 &&
+			    plen <= len - 4)
+				len -= 4;
 			comp_add(d->d_name, len, 0, 1);
 		}
 		else
@@ -1403,7 +1421,10 @@ static int read_escape(void)
 	num = 0;
 	while (c >= '0' && c <= '9')
 	{
-		num = num * 10 + (c - '0');
+		/* Kept small: the numbers that mean something are below 10, and
+		*  a long run of digits -- pasted, or sent by a program -- must
+		*  not overflow an int. */
+		if (num < 1000) num = num * 10 + (c - '0');
 		c = read_key();
 	}
 	/* Modifiers ("1;5C") are read and ignored. */
