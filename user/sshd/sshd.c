@@ -23,12 +23,16 @@
 *  down; the listener holds no secret beyond the host key and parses no
 *  byte any client sends.
 *
-*  At most SSHD_SESSIONS connections are served at once. A fifth is
-*  accepted and told so in one line ("too many sessions") before it is
-*  closed: leaving it unaccepted would fill the backlog and leave the
-*  person at the other end waiting for a timeout instead. The children are
-*  reaped with waitpid(WNOHANG) every time poll() comes back, at least
-*  once a second; there is no SIGCHLD to say when.
+*  At most SSHD_SESSIONS connections are served at once, and at most
+*  SSHD_PREAUTH of them not logged in yet (admit() says why, and what
+*  happens when one address crowds the others out). A connection that
+*  finds no place waits up to two seconds for one, in the listener's hands
+*  and without holding the listener up; then it is told so in one line
+*  ("too many sessions") and closed: leaving it unaccepted would fill the
+*  backlog and leave the person at the other end waiting for a timeout
+*  instead. Each session tells the listener through a pipe when its
+*  client has logged in, and the pipe's end says the session is over --
+*  there is no SIGCHLD to say when.
 *
 *  Sizes, for the 64 MiB a TomatOS machine may have: a session is its own
 *  process with the connection (about 110 KiB of packet buffers), 64 KiB
@@ -55,9 +59,11 @@
 *  the kernel's random generator to be seeded (getentropy() does that by
 *  itself).
 */
+#define _GNU_SOURCE 1         /* pipe2() */
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -77,6 +83,7 @@
 #include "sshd.h"
 
 #define SSHD_SESSIONS   4
+#define SSHD_PREAUTH    2               /* of them not logged in yet     */
 #define SSHD_BACKLOG    4
 /* How long the server waits for the network's address before listening
 *  without knowing it. */
@@ -399,44 +406,218 @@ static void endpoint(const struct sockaddr_in *sa, char *out, size_t cap)
 	snprintf(out, cap, "%s:%u", ip, (unsigned)ntohs(sa->sin_port));
 }
 
-static int pids[SSHD_SESSIONS];
+/* ------------------------------------------------------------------ */
+/* The sessions the listener keeps track of                            */
+/* ------------------------------------------------------------------ */
 
-/* Forgets the session processes that have ended; the number still running. */
-static int reap(void)
+/* Each session process gets the write end of a pipe as its descriptor 1
+*  -- its status line to the listener -- and the listener keeps the read
+*  end (session.c, tell_listener()). The session writes one byte, 'A',
+*  once its client has logged in; the end of the pipe, which comes when
+*  the session closes it on its way out or when the process ends however
+*  it ends, says the slot is free. That is what tells a connection that
+*  has not logged in yet from one that has, which the limits below need,
+*  and it frees a slot the moment the session is over rather than at the
+*  next waitpid(). The processes' exit records are still collected, with
+*  waitpid(-1, WNOHANG), only so that they do not pile up. */
+typedef struct
 {
-	int i, n, st, running = 0;
+	int      pid;                  /* 0: the slot is free                  */
+	int      fd;                   /* the status pipe's read end           */
+	int      authed;               /* the 'A' came                         */
+	uint32_t ip;                   /* the client's address                 */
+	long     since;                /* when it started, monotonic ms        */
+} slot;
+
+static slot slots[SSHD_SESSIONS];
+
+static long now_ms(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+static void slot_free(slot *s)
+{
+	if(s->fd >= 0) close(s->fd);
+	memset(s, 0, sizeof(*s));
+	s->fd = -1;
+}
+
+/* Reads what the sessions said: 'A' for logged in, the end for gone. */
+static void read_status(void)
+{
+	char b[16];
+	int i, k, n;
 
 	for(i = 0; i < SSHD_SESSIONS; i++)
 	{
-		if(pids[i] <= 0) continue;
-		n = waitpid(pids[i], &st, WNOHANG);
-		if(n == pids[i] || (n < 0 && errno == ECHILD))
+		slot *s = &slots[i];
+
+		if(s->pid == 0) continue;
+		for(;;)
 		{
-			sshd_dbg("session process %d ended", pids[i]);
-			pids[i] = 0;
+			n = (int)read(s->fd, b, sizeof(b));
+			if(n > 0)
+			{
+				for(k = 0; k < n; k++)
+					if(b[k] == 'A') s->authed = 1;
+				continue;
+			}
+			if(n < 0 && errno == EAGAIN) break;
+			sshd_dbg("session process %d ended", s->pid);
+			slot_free(s);
+			break;
 		}
-		else
-			running++;
 	}
-	return running;
+	/* The exit records, only so that they do not pile up. */
+	while(waitpid(-1, &n, WNOHANG) > 0)
+		;
 }
+
+/* A slot for a new connection from ip, or -1.
+*
+*  AT MOST SSHD_SESSIONS AT ONCE, AT MOST SSHD_PREAUTH OF THEM NOT LOGGED
+*  IN. Connecting costs nothing and a connection that never logs in holds
+*  a process and a TCP slot until the session's own deadlines end it
+*  (session.c: 20 seconds for the key exchange, 60 to log in). Without a
+*  separate limit, four such connections -- anybody's, from anywhere --
+*  shut out the owner until they time out, and a script reconnecting
+*  every minute does it for ever. With it, sessions that are logged in
+*  always keep SSHD_SESSIONS - SSHD_PREAUTH places, and only the login
+*  queue can be crowded.
+*
+*  ONE ADDRESS DOES NOT HOLD THE WHOLE QUEUE AGAINST ANOTHER. When the
+*  queue is full and the newcomer's address has nothing in it, the oldest
+*  connection of an address that holds more than one place is ended to
+*  make room -- OpenSSH's MaxStartups drops at random; this is the same
+*  idea, aimed at whoever is crowding. A flood from one address then
+*  costs a person at another address nothing; one from several addresses
+*  can still fill the queue, which is what a 64 MiB machine can afford.
+*  Under QEMU every client is 10.0.2.2, and the rule simply never fires. */
+static int admit(uint32_t ip, const char *who)
+{
+	int i, j, used = 0, pre = 0, mine = 0, victim = -1, count;
+
+	for(i = 0; i < SSHD_SESSIONS; i++)
+	{
+		if(slots[i].pid == 0) continue;
+		used++;
+		if(!slots[i].authed)
+		{
+			pre++;
+			if(slots[i].ip == ip) mine++;
+		}
+	}
+	if(used < SSHD_SESSIONS && pre < SSHD_PREAUTH)
+	{
+		for(i = 0; slots[i].pid != 0; i++)
+			;
+		return i;
+	}
+	if(pre == 0 || mine > 0) return -1;
+
+	for(i = 0; i < SSHD_SESSIONS; i++)
+	{
+		if(slots[i].pid == 0 || slots[i].authed) continue;
+		for(count = 0, j = 0; j < SSHD_SESSIONS; j++)
+			if(slots[j].pid != 0 && !slots[j].authed && slots[j].ip == slots[i].ip)
+				count++;
+		if(count > 1 && (victim < 0 || slots[i].since < slots[victim].since))
+			victim = i;
+	}
+	if(victim < 0) return -1;
+	sshd_log("%s: a connection not logged in (process %d) ended to make room",
+	         who, slots[victim].pid);
+	kill(slots[victim].pid, SIGTERM);
+	slot_free(&slots[victim]);
+	return victim;
+}
+
+/* Starts "sshd -i" for connection c in slot i. 0, or -1 (c is closed
+*  either way). */
+static int start_session(int c, int i, uint32_t ip, const char *who)
+{
+	tos_spawn_opts o;
+	char *argv[4];
+	int st[2], pid;
+
+	if(pipe2(st, O_CLOEXEC) != 0)
+	{
+		sshd_log("%s: cannot start a session: %s", who, strerror(errno));
+		close(c);
+		return -1;
+	}
+	fcntl(st[0], F_SETFL, fcntl(st[0], F_GETFL) | O_NONBLOCK);
+
+	argv[0] = "sshd";
+	argv[1] = "-i";
+	argv[2] = sshd_debug ? "-d" : 0;
+	argv[3] = 0;
+	memset(&o, 0, sizeof(o));
+	o.fd_in  = c;
+	o.fd_out = st[1];                     /* the status pipe        */
+	o.fd_err = -1;
+	o.flags  = TOS_SPAWN_PGROUP;          /* a group of its own     */
+	o.pgid   = 0;
+	pid = tos_spawnv(SSHD_SELF, argv, environ, &o);
+	close(c);
+	close(st[1]);
+	if(pid < 0)
+	{
+		close(st[0]);
+		sshd_log("%s: cannot start a session: %s", who, strerror(-pid));
+		return -1;
+	}
+	slots[i].pid    = pid;
+	slots[i].fd     = st[0];
+	slots[i].authed = 0;
+	slots[i].ip     = ip;
+	slots[i].since  = now_ms();
+	sshd_dbg("%s: session process %d", who, pid);
+	return 0;
+}
+
+static void refuse(int c, const char *who, const char *why)
+{
+	static const char full[] = "Too many sessions on this TomatOS, try again later\r\n";
+
+	sshd_log("%s refused: %s", who, why);
+	send(c, full, sizeof(full) - 1, MSG_NOSIGNAL);
+	close(c);
+}
+
+/* How long a connection that finds every place taken is kept waiting for
+*  one. A client that logs in again right after logging out (scripts do)
+*  arrives while the old session is still wiping its keys and closing its
+*  socket; it would be refused for a process a few milliseconds from its
+*  end. It waits in the listener's hands instead -- accepted, not yet
+*  given a process -- while the listener goes on serving: the wait used
+*  to be a sleep in the listener, two seconds of nobody being accepted or
+*  refused, which a stream of connections turned into a lockout of its
+*  own. One connection waits at a time; others meanwhile are refused at
+*  once. */
+#define GRACE_MS 2000
 
 static int serve(void)
 {
 	sshd_config cfg;
 	struct sockaddr_in peer;
-	struct pollfd p;
+	struct pollfd p[1 + SSHD_SESSIONS];
 	socklen_t len;
-	tos_spawn_opts o;
-	char *argv[4], who[32], ip[INET_ADDRSTRLEN];
-	uint32_t addr;
-	int lfd, c, i, n, pid;
+	char who[32], pwho[32], ip[INET_ADDRSTRLEN];
+	uint32_t addr, pip = 0;
+	long pdeadline = 0, wait;
+	int lfd, c, i, n, pending = -1;
 
 	if(sshd_config_read(&cfg) != 0)
 		sshd_log("cannot read %s: %s -- the defaults apply", SSHD_CONFIG,
 		         strerror(errno));
 	if(host_key() != 0) return 1;
 
+	for(i = 0; i < SSHD_SESSIONS; i++) slot_free(&slots[i]);
 	addr = wait_for_address();
 	lfd = open_listener(cfg.port);
 	if(lfd < 0)
@@ -459,63 +640,61 @@ static int serve(void)
 
 	for(;;)
 	{
-		reap();
-		p.fd = lfd;
-		p.events = POLLIN;
-		p.revents = 0;
-		if(poll(&p, 1, 1000) <= 0) continue;
+		p[0].fd = lfd;
+		p[0].events = POLLIN;
+		p[0].revents = 0;
+		for(n = 1, i = 0; i < SSHD_SESSIONS; i++)
+			if(slots[i].pid != 0)
+			{
+				p[n].fd = slots[i].fd;
+				p[n].events = POLLIN;
+				p[n].revents = 0;
+				n++;
+			}
+		wait = 1000;
+		if(pending >= 0)
+		{
+			wait = pdeadline - now_ms();
+			if(wait < 0) wait = 0;
+			if(wait > 100) wait = 100;
+		}
+		poll(p, (nfds_t)n, (int)wait);
+		read_status();
+
+		/* The waiting connection first: it came before anything new. */
+		if(pending >= 0)
+		{
+			i = admit(pip, pwho);
+			if(i >= 0)
+			{
+				start_session(pending, i, pip, pwho);
+				pending = -1;
+			}
+			else if(now_ms() >= pdeadline)
+			{
+				refuse(pending, pwho, "every place taken");
+				pending = -1;
+			}
+		}
 
 		len = sizeof(peer);
 		c = accept4(lfd, (struct sockaddr *)&peer, &len, SOCK_CLOEXEC);
 		if(c < 0) continue;
 		endpoint(&peer, who, sizeof(who));
+		addr = ntohl(peer.sin_addr.s_addr);
 
-		/* All four taken may mean one has just said goodbye and is still
-		*  wiping its keys and closing its socket: a client that logs in
-		*  again right after logging out (scripts do) would be refused for
-		*  a process a few milliseconds from its end. Two seconds' grace
-		*  before saying no. */
-		for(n = 0; reap() == SSHD_SESSIONS && n < 20; n++)
-			poll(0, 0, 100);
-		for(i = 0; i < SSHD_SESSIONS && pids[i] > 0; i++)
-			;
-		if(i == SSHD_SESSIONS)
+		i = pending < 0 ? admit(addr, who) : -1;
+		if(i >= 0)
+			start_session(c, i, addr, who);
+		else if(pending < 0)
 		{
-			static const char full[] = "Too many sessions on this TomatOS, try again later\r\n";
-
-			sshd_log("%s refused: %d sessions already", who, SSHD_SESSIONS);
-			send(c, full, sizeof(full) - 1, MSG_NOSIGNAL);
-			close(c);
-			continue;
+			pending = c;
+			pip = addr;
+			strcpy(pwho, who);
+			pdeadline = now_ms() + GRACE_MS;
 		}
-
-		argv[0] = "sshd";
-		argv[1] = "-i";
-		argv[2] = sshd_debug ? "-d" : 0;
-		argv[3] = 0;
-		memset(&o, 0, sizeof(o));
-		o.fd_in  = c;
-		o.fd_out = -1;
-		o.fd_err = -1;
-		o.flags  = TOS_SPAWN_PGROUP;          /* a group of its own */
-		o.pgid   = 0;
-		pid = tos_spawnv(SSHD_SELF, argv, environ, &o);
-		close(c);
-		if(pid < 0)
-		{
-			sshd_log("%s: cannot start a session: %s", who, strerror(-pid));
-			continue;
-		}
-		/* Task slots are reused at once. A session that ended while its
-		*  record was not ready yet -- it was still closing its socket --
-		*  and whose pid the new one got has had that record dropped by the
-		*  kernel (sysproc.c, exitrec_drop()): waitpid() will never report
-		*  it. The pid is the new session's now, so an older entry with it
-		*  is gone, and must not hold a place for ever. */
-		for(n = 0; n < SSHD_SESSIONS; n++)
-			if(pids[n] == pid) pids[n] = 0;
-		pids[i] = pid;
-		sshd_dbg("%s: session process %d", who, pid);
+		else
+			refuse(c, who, "every place taken");
 	}
 }
 

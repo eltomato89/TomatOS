@@ -292,9 +292,19 @@ connection, with the socket as its descriptor 0, in a process group of
 its own. That process speaks SSH for the one connection and starts what
 the client asks for. There is no fork, so the per-connection process is
 a new program, not a copy: it reads the host key and `SSHD.CFG` itself.
-At most four connections are served at a time; a fifth is told
-"Too many sessions" and closed. The listener collects its children's
-exit statuses every second (there is no SIGCHLD).
+At most four connections are served at a time, and at most two of them
+before their client has logged in, so that logged-in sessions always keep
+two places however many strangers connect. A connection that has not
+logged in gets 20 seconds for the key exchange and a minute in all. When
+the two places for logins are taken by one address and a connection from
+another arrives, the oldest of that address's is ended to make room
+(under QEMU every client is `10.0.2.2`, so this never happens there). A
+connection that finds no place waits up to two seconds for one -- a
+client logging in again right after logging out meets its old session
+still closing -- and is then told "Too many sessions" and closed; the
+listener goes on accepting meanwhile. Each session tells the listener
+over a pipe on its descriptor 1 when its client has logged in, and the
+pipe's end tells it the session is over (there is no SIGCHLD).
 
 What a session channel may ask for:
 
@@ -328,7 +338,8 @@ identity.
   end the connection with "Too many authentication failures", as do ten
   failed attempts of any kind. The hash is computed before the user name
   is compared, so a wrong name takes as long as a wrong password.
-- Two minutes without a login end the connection.
+- A minute without a login ends the connection, as do 20 seconds
+  without a finished key exchange.
 
 `sshd -P` writes the hash as a PHC string,
 `$argon2i$v=19$m=1024,t=3,p=1$SALT$HASH`: Argon2i (Monocypher's
@@ -406,7 +417,8 @@ KiB per channel, 8 KiB of buffers per session, and with SFTP about 100
 KiB for its message buffers -- under half a megabyte including the
 program, so four at once fit in a 64 MiB machine beside the desktop. A
 connection takes one of the sixteen TCP slots ([sockets.md](sockets.md));
-the listener with its backlog of four holds five.
+the listener with its four sessions, one connection waiting for a place
+and a backlog of four holds ten at most.
 
 Not there: more than one user, `~/.ssh` per user, `authorized_keys`
 options (`command=`, `from=`, ...), keyboard-interactive, port, X11 and
