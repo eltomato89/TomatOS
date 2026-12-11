@@ -760,7 +760,7 @@ static void tty_con_winsize(tos_winsize *ws)
 	}
 }
 
-/* TIOCSCTTY, TIOCGPGRP and TIOCSPGRP: which session a terminal belongs
+/* TIOCSCTTY, TIOCGPGRP, TIOCSPGRP and TIOCGSID: which session a terminal belongs
 *  to and which of its groups is in front. See docs/terminal.md for the
 *  model, and sysproc.c for the groups themselves. */
 static int tty_job_ioctl(tty *t, uint32_t request, uint32_t arg)
@@ -807,6 +807,19 @@ static int tty_job_ioctl(tty *t, uint32_t request, uint32_t arg)
 		*  what a shell started by the kernel shell needs to hear. */
 		if (pg == 0 && t->console) pg = p->pgid;
 		tty_irq_restore(irq);
+		copy_to_user(arg, &pg, sizeof(pg));
+		return 0;
+
+	case TOS_TIOCGSID:
+		/* The console is no session's terminal (TIOCSCTTY above), and
+		*  a pty nobody has taken yet is none either: ENOTTY, Linux's
+		*  answer for both. */
+		if (t->console) return -TOS_ENOTTY;
+		if (!user_range_ok(arg, sizeof(pg), 1)) return -TOS_EFAULT;
+		irq = tty_irq_save();
+		pg = tty_session(t);
+		tty_irq_restore(irq);
+		if (pg == 0) return -TOS_ENOTTY;
 		copy_to_user(arg, &pg, sizeof(pg));
 		return 0;
 
@@ -940,6 +953,7 @@ int tty_ioctl(tty *t, kfile *f, uint32_t request, uint32_t arg)
 	case TOS_TIOCSCTTY:
 	case TOS_TIOCGPGRP:
 	case TOS_TIOCSPGRP:
+	case TOS_TIOCGSID:
 		return tty_job_ioctl(t, request, arg);
 	}
 

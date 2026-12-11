@@ -394,8 +394,8 @@ Ctrl+C ends only the program the shell started -- unless a program on
 the console has named a foreground process group (`tcsetpgrp()`, as
 `/BIN/SH.ELF` does for each job). Then the kernel shell ends that group
 instead, and goes on waiting for the program it started. On a
-pseudo-terminal Ctrl+C always ends the foreground group (see "Process
-groups and sessions").
+pseudo-terminal Ctrl+C always ends the foreground group, except for the
+session's leader (see "Process groups and sessions").
 
 With `ISIG` off, Ctrl+C is the byte 3, and neither the shell nor the
 Terminal's queue takes it first.
@@ -427,7 +427,9 @@ Keys are taken from the keyboard only when somebody reads, polls or asks
 - `TIOCGPGRP` and `TIOCSPGRP` read and name the foreground process group.
   On the console anybody may name one, and it lasts as long as the program
   that named it; on a pty only a member of the terminal's session may.
-  `TIOCSCTTY` makes a pty the caller's session's terminal.
+  `TIOCSCTTY` makes a pty the caller's session's terminal, and
+  `TIOCGSID` (`tcgetsid()`) says whose it is -- `ENOTTY` on the console,
+  which is no session's.
 
 ## Pipes
 
@@ -489,6 +491,9 @@ Unix, so that Ctrl+C ends a whole pipeline and nothing else:
   (`tcsetpgrp()`). Ctrl+C (`VINTR`) typed into it ends that group with
   `SIGINT`, Ctrl+\ (`VQUIT`) with `SIGQUIT`, as soon as the key is
   written into the pty -- also when the program in front is not reading.
+  The session's leader is spared: it is the shell a Terminal or `sshd`
+  started, and since no program can ignore a signal here, this is how it
+  survives a Ctrl+C typed while it is in front. A hang-up still ends it.
 - A pid that is the id of a group or a session with a running member is
   not given to a new program, as POSIX requires: a pipeline whose first
   program has ended is still the group Ctrl+C goes to. Only when every

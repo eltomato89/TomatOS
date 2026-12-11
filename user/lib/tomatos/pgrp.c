@@ -56,6 +56,17 @@ pid_t getsid(pid_t pid)
 	return __tomatos_fail(ENOSYS);
 }
 
+/* Which session fd's terminal belongs to: how a shell finds out whether
+*  it leads the session -- which on a pty means Ctrl+C never ends it
+*  (docs/terminal.md). */
+pid_t tcgetsid(int fd)
+{
+	int sid = 0;
+
+	if(ioctl(fd, TIOCGSID, &sid) < 0) return -1;
+	return (pid_t)sid;
+}
+
 pid_t tcgetpgrp(int fd)
 {
 	int pgrp = 0;

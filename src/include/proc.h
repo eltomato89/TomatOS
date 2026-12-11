@@ -313,7 +313,19 @@ extern int  sysproc_id_in_use(int id);
 *  and nothing waits -- tty_pump() calls it. Without that a program that
 *  read its own ^C, or wrote one into the master of the terminal it is in
 *  front of, outlived its own Ctrl+C. Answers how many there were, the
-*  caller included when it is one. */
+*  caller included when it is one.
+*
+*  self_later is a set of bits: SYSPROC_SIG_LATER is the above, and
+*  SYSPROC_SIG_SPARE_LEADER leaves the session's leader alone (it is not
+*  counted either) -- what a pty asks for when Ctrl+C or Ctrl+\ is typed.
+*  The leader of a pty's session is the shell the Terminal or sshd
+*  started, and a Unix shell ignores SIGINT, which no program here can:
+*  there are no handlers. Without this the shell had to keep ISIG off
+*  whenever its own group was in front, and a job it started could read
+*  the terminal's settings before the shell switched ISIG back on -- and
+*  keep them, without Ctrl+C, for good. */
+#define SYSPROC_SIG_LATER         1
+#define SYSPROC_SIG_SPARE_LEADER  2
 extern int  sysproc_signal_group(int pgid, int sid, int sig,
                                  int self_later);
 extern int  sysproc_signal_leader(int sid, int sig);

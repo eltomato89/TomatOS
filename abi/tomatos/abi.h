@@ -400,6 +400,7 @@ typedef struct
 #define TOS_TIOCSCTTY   0x540E   /* make this tty the session's controlling one */
 #define TOS_TIOCGPGRP   0x540F   /* int *: the foreground process group     */
 #define TOS_TIOCSPGRP   0x5410   /* const int *: set it                      */
+#define TOS_TIOCGSID    0x5429   /* int *: the session it controls (v0.10)   */
 #define TOS_TIOCGWINSZ  0x5413
 #define TOS_TIOCSWINSZ  0x5414   /* const tos_winsize *: a pty's master or slave */
 #define TOS_FIONREAD    0x541B

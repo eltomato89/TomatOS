@@ -162,6 +162,9 @@ speed_t cfgetospeed(const struct termios *t);
 int     cfsetispeed(struct termios *t, speed_t speed);
 int     cfsetospeed(struct termios *t, speed_t speed);
 int     cfsetspeed(struct termios *t, speed_t speed);
+/* The session whose controlling terminal fd is (TIOCGSID); -1 with
+*  ENOTTY for the console, which is no session's. */
+pid_t   tcgetsid(int fd);
 
 #ifdef __cplusplus
 }

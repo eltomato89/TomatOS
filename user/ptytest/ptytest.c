@@ -13,15 +13,21 @@
 *    groups    getpgid(), a child put into a group of its own by spawnv(),
 *              kill() of the whole group, waitpid() of the group
 *    Ctrl+C    a child started as a session on the pty (TOS_SPAWN_SETSID) is
-*              the terminal's foreground group; VINTR written to the master
-*              ends it with SIGINT, and the terminal echoes ^C; with VINTR
-*              0 (disabled) a NUL byte ends nobody; Ctrl+C after Enter
-*              ends a program that never reads
+*              the terminal's foreground group; with VINTR 0 (disabled) a
+*              NUL byte ends nobody; VINTR written to the master is echoed
+*              as ^C but spares it, the session's leader (a shell, which
+*              cannot ignore SIGINT here); a job the leader puts into a
+*              group of its own and in front is ended with SIGINT, also
+*              one that never reads, by Ctrl+C after Enter
+*    TIOCGSID  the slave names the leader's session, the console none
 *    hang-up   closing the master ends the session's leader with SIGHUP; the
 *              slave reads the end of input and fails writes with EIO
 *
 *  The children are this program again: "ptytest child" reads its terminal
-*  until it is ended, "ptytest echo" prints one line and exits. Prints
+*  until it is ended, "ptytest spin" computes until it is, "ptytest echo"
+*  prints one line and exits, and "ptytest lead MODE" is a session leader
+*  standing in for a shell: it runs "ptytest MODE" as a job in front and
+*  exits with 100 + the signal that ended it. Prints
 *  "ptytest: OK", or a "ptytest: FAIL" line per check that did not hold.
 */
 #include <stdint.h>
@@ -94,6 +100,44 @@ static int spawn(const char *mode, int fd, uint32_t flags)
 static int signal_of(int status)
 {
 	return status & 0x7f;
+}
+
+static int exit_of(int status)
+{
+	return (status >> 8) & 0xff;
+}
+
+/* spawn() with a second word: "ptytest lead child". */
+static int spawn2(const char *mode, const char *arg, int fd, uint32_t flags)
+{
+	char *argv[4];
+	tos_spawn_opts o;
+
+	argv[0] = "ptytest";
+	argv[1] = (char *)mode;
+	argv[2] = (char *)arg;
+	argv[3] = 0;
+	memset(&o, 0, sizeof(o));
+	o.fd_in  = fd;
+	o.fd_out = fd;
+	o.fd_err = fd;
+	o.flags  = flags;
+	o.pgid   = 0;
+	return tos_spawnv(SELF, argv, 0, &o);
+}
+
+/* waitpid() for at most tenths/10 seconds; 0 if pid is still running. */
+static int wait_limited(int pid, int *status, int tenths)
+{
+	int got = 0;
+	int n;
+
+	for (n = 0; n < tenths && got == 0; n++)
+	{
+		got = tos_waitpid(pid, status, TOS_WNOHANG);
+		if (got == 0) nap(100);
+	}
+	return got;
 }
 
 /* ------------------------------------------------------------------ */
@@ -371,40 +415,67 @@ static void test_session(void)
 	tos_ioctl(fds[0], TOS_TCSETS, &t);
 	if (got == 0) printf("ptytest: vdisable ok\n");
 
+	got = -1;
+	check(tos_ioctl(fds[1], TOS_TIOCGSID, &got) == 0 && got == pid,
+	      "TIOCGSID names the leader's session", got);
+	/* fd 0 is the console when this is typed there, which is no
+	*  session's terminal; in the Terminal it is a pty with a session. */
+	n = tos_ioctl(0, TOS_TIOCGSID, &got);
+	check(n == -TOS_ENOTTY || (n == 0 && got > 0),
+	      "TIOCGSID on fd 0: ENOTTY for the console, else a session", n);
+
+	/* The leader in front: Ctrl+C is echoed and the line thrown away,
+	*  but the leader stays -- it is the Terminal's or sshd's shell. */
 	tos_write(fds[0], "x\x03", 2);
-	got = tos_waitpid(pid, &status, 0);
-	check(got == pid && signal_of(status) == TOS_SIGINT,
-	      "Ctrl+C ends it with SIGINT", status);
+	nap(300);
+	got = tos_waitpid(pid, &status, TOS_WNOHANG);
+	check(got == 0, "Ctrl+C spares the session's leader", got);
 	n = drain(fds[0], buf, sizeof(buf), 500);
 	check(n >= 3 && strstr(buf, "^C") != 0, "the terminal echoes ^C", n);
-	if (got == pid && signal_of(status) == TOS_SIGINT)
-		printf("ptytest: ctrl+c ok\n");
+	if (got == 0)
+	{
+		tos_kill(pid, TOS_SIGKILL);
+		tos_waitpid(pid, &status, 0);
+		printf("ptytest: leader spared ok\n");
+	}
+
+	/* A job of the leader's, in front: Ctrl+C ends it with SIGINT. */
+	pid = spawn2("lead", "child", fds[1], TOS_SPAWN_SETSID);
+	check(pid > 0, "a leader with a job", pid);
+	if (pid > 0)
+	{
+		nap(300);
+		tos_write(fds[0], "x\x03", 2);
+		got = wait_limited(pid, &status, 30);
+		check(got == pid && exit_of(status) == 100 + TOS_SIGINT,
+		      "Ctrl+C ends the job in front with SIGINT", status);
+		if (got == pid && exit_of(status) == 100 + TOS_SIGINT)
+			printf("ptytest: ctrl+c ok\n");
+		drain(fds[0], buf, sizeof(buf), 200);
+	}
 
 	/* Ctrl+C for a program that does not read: Enter, and then it computes
 	*  for ever. The finished line nobody reads used to hold the ^C behind
 	*  it in the pty's queue. Waited for with a limit, so that a kernel
 	*  that loses the key fails the check instead of hanging the test. */
-	pid = spawn("spin", fds[1], TOS_SPAWN_SETSID);
-	check(pid > 0, "a session that never reads", pid);
+	pid = spawn2("lead", "spin", fds[1], TOS_SPAWN_SETSID);
+	check(pid > 0, "a job that never reads", pid);
 	if (pid > 0)
 	{
-		nap(100);
+		nap(300);
 		tos_write(fds[0], "line\r", 5);
 		tos_write(fds[0], "\x03", 1);
-		got = 0;
-		for (n = 0; n < 30 && got == 0; n++)
-		{
-			got = tos_waitpid(pid, &status, TOS_WNOHANG);
-			if (got == 0) nap(100);
-		}
-		check(got == pid && signal_of(status) == TOS_SIGINT,
-		      "Ctrl+C ends a program that does not read", got);
+		got = wait_limited(pid, &status, 30);
+		check(got == pid && exit_of(status) == 100 + TOS_SIGINT,
+		      "Ctrl+C ends a program that does not read", status);
 		if (got == 0)
 		{
+			/* The job is in the leader's session and ends with it
+			*  at the hang-up below at the latest. */
 			tos_kill(pid, TOS_SIGKILL);
 			tos_waitpid(pid, &status, 0);
 		}
-		else if (got == pid && signal_of(status) == TOS_SIGINT)
+		else if (got == pid && exit_of(status) == 100 + TOS_SIGINT)
 			printf("ptytest: busy ctrl+c ok\n");
 		drain(fds[0], buf, sizeof(buf), 200);
 	}
@@ -435,6 +506,20 @@ int main(int argc, char **argv)
 		/* Read the terminal until something ends this program. */
 		for (;;)
 			if (tos_read(0, buf, sizeof(buf)) <= 0) nap(50);
+	}
+	if (argc > 2 && strcmp(argv[1], "lead") == 0)
+	{
+		/* A session leader doing what sh does with a job: a group of
+		*  its own, in front, waited for. The exit status says how it
+		*  ended: 100 + the signal, or 99 if it was not one. */
+		int pid;
+		int status;
+
+		pid = spawn(argv[2], 0, TOS_SPAWN_PGROUP);
+		if (pid <= 0) return 98;
+		if (tos_ioctl(0, TOS_TIOCSPGRP, &pid) != 0) return 97;
+		if (tos_waitpid(pid, &status, 0) != pid) return 96;
+		return signal_of(status) != 0 ? 100 + signal_of(status) : 99;
 	}
 	if (argc > 1 && strcmp(argv[1], "spin") == 0)
 	{

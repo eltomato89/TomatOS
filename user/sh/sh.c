@@ -112,6 +112,7 @@ static int last_status;
 static int interactive;      /* reading lines from a terminal with the editor */
 static int job_control;      /* and the terminal takes foreground groups      */
 static int tty_ok;           /* saved_tio holds the terminal's settings       */
+static int tty_leader;       /* we lead the terminal's session: Ctrl+C spares us */
 static struct termios saved_tio;
 static pid_t shell_pgrp;
 
@@ -613,6 +614,17 @@ static void restore_tty(void)
 *  time until the next prompt, in which Ctrl+C ended the shell, and with
 *  it an SSH login or the Terminal's session.
 *
+*  THE LEADER IS SPARED. Since the end of v0.10 a pty never ends its
+*  session's leader on Ctrl+C (pty_sig() in the kernel) -- the stand-in
+*  for a Unix shell ignoring SIGINT. The shell the Terminal or sshd starts
+*  is that leader (tty_leader), so it keeps ISIG on throughout, and the
+*  dance above is only for a shell that is not: one started from another
+*  shell, in a job's group. The dance had a hole the leader no longer
+*  has: a job runs before give_terminal() switches ISIG on, and one that
+*  read the settings at once -- ttytest did, and so does any program that
+*  saves them to restore later -- got them without ISIG, and kept Ctrl+C
+*  off for its whole run.
+*
 *  Without job control (a terminal that refuses tcsetpgrp()) nothing can
 *  be done: Ctrl+C there is for the shell's own group, and the job gets
 *  the plain settings as before. */
@@ -621,7 +633,7 @@ static void shell_tty(void)
 	struct termios t;
 
 	if (!tty_ok) return;
-	if (!job_control)
+	if (!job_control || tty_leader)
 	{
 		restore_tty();
 		return;
@@ -1768,7 +1780,8 @@ int main(int argc, char **argv)
 	interactive = 1;
 	tty_ok = tcgetattr(0, &saved_tio) == 0;
 	job_control = tcsetpgrp(0, shell_pgrp) == 0;
-	shell_tty();                     /* in front: no ISIG from here on */
+	tty_leader = job_control && tcgetsid(0) == getpid();
+	shell_tty();                     /* in front: no ISIG unless spared */
 	interactive_loop();
 	restore_tty();
 	return last_status;

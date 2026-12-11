@@ -868,10 +868,12 @@ int sysproc_signal_group(int pgid, int sid, int sig, int self_later)
 		p = proc_of(i);
 		if (p == 0 || p->pgid != pgid || !sysproc_alive(p)) continue;
 		if (sid >= 0 && p->sid != sid) continue;
+		if ((self_later & SYSPROC_SIG_SPARE_LEADER) && p->pid == p->sid)
+			continue;
 		n++;
 		if (i != self)
 			sysproc_signal_one(p, sig, why);
-		else if (self_later && !sysproc_sig_ignored(sig))
+		else if ((self_later & SYSPROC_SIG_LATER) && !sysproc_sig_ignored(sig))
 		{
 			slots[i].later_sig = sig;
 			slots[i].later_gen = p->gen;

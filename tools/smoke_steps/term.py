@@ -54,7 +54,8 @@ SH_LINES = [
 def console(servers):
     return [
         ("ptytest", ["ptytest: pipe ok", "ptytest: pty ok", "ptytest: groups ok",
-                     "ptytest: vdisable ok", "ptytest: ctrl+c ok",
+                     "ptytest: vdisable ok", "ptytest: leader spared ok",
+                     "ptytest: ctrl+c ok",
                      "ptytest: busy ctrl+c ok", "ptytest: hang-up ok",
                      "ptytest: OK"]),
     ]
