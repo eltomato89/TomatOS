@@ -77,3 +77,9 @@ USER_LIBS_sshkeygen = $(SSH_LIBS)
 USER_PROGS += sshtest
 USER_LIBS_sshtest = $(SSH_LIBS)
 $(USER_OBJ_DIR)/sshtest/%.o: USER_CFLAGS += $(SSH_INCS) -I $(USER_LIB_DIR)/ssh
+
+# sshd, the server: the listener, one "sshd -i" process per connection, and
+# the SFTP server inside the session (user/sshd; docs/ssh.md). The kernel
+# starts it at boot when /ETC/SYSTEM.CFG says "sshd = on".
+USER_PROGS += sshd
+USER_LIBS_sshd = $(SSH_LIBS)
