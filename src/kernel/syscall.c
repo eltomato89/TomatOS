@@ -2117,6 +2117,9 @@ static syscall_fn syscall_table[SYSCALL_MAX] =
 	[TOS_SYS_SETSOCKOPT]    = sys_sock_setopt,
 	[TOS_SYS_SOCKNAME]      = sys_sock_name,
 	[TOS_SYS_RESOLVE4]      = sys_resolve4,
+	[TOS_SYS_BIND]          = sys_sock_bind,
+	[TOS_SYS_LISTEN]        = sys_sock_listen,
+	[TOS_SYS_ACCEPT]        = sys_sock_accept,
 
 	/* windows: syswin.c */
 	[TOS_SYS_WIN_CREATE]    = sys_win_create,

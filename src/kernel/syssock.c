@@ -136,7 +136,7 @@ static void sysnet_irq_restore(unsigned long flags)
 *
 *  Both polls are called from every wait, not just from the wait that cares
 *  about them. Neither does anything when it has nothing to do -- dns_poll()
-*  returns at once unless a query is in flight, tcp_poll() walks eight slots --
+*  returns at once unless a query is in flight, tcp_poll() walks sixteen slots --
 *  and calling both means a task blocked in recv() keeps another task's
 *  handshake and retransmission timers running rather than freezing them for
 *  as long as it waits. The drain task runs them too (net.c, NET_TIMER_MS),
@@ -376,7 +376,7 @@ static int sysnet_resolve(const char *name, uint32_t *result)
 *  TCP connection of tcp.c, seen the way the BSD calls see it.
 *
 *  STATES. A socket starts NEW, and connect() moves it to CONNECTING when the
-*  SYN is out. From there it becomes OPEN when the handshake completes or
+*  SYN is out -- or listen() moves it to LISTENING, see LISTENING below. From there it becomes OPEN when the handshake completes or
 *  FAILED when it does not -- refused, or nothing answered -- and an OPEN
 *  socket becomes FAILED once recv() or send() has reported that its
 *  connection was reset; until then what arrived before the reset can still
@@ -426,12 +426,45 @@ static int sysnet_resolve(const char *name, uint32_t *result)
 *  it was in kfile.aborted, from how the program ended. Which task runs the
 *  release is no sign of it (rule 3 in proc.h): usually the reaper, a kernel
 *  task, releases an aborted program's descriptors, but a spawn that reuses
-*  the slot first releases them in the spawning program. */
+*  the slot first releases them in the spawning program.
+*
+*  BINDING (v0.10) records a port and an address on a NEW socket and claims
+*  the port against every other bind() -- sockets bound and not yet
+*  listening are on sock_bound, which is the only place they exist, since
+*  tcp.c only hears of a port when listen() gives it one. A bound socket is
+*  for listen(): connect() from a chosen port would need tcp.c to take its
+*  source port from the caller, which no program here asks for, so it is
+*  EOPNOTSUPP rather than a port silently ignored. Binding port 0 claims
+*  nothing and leaves the choice to listen(), as on Linux.
+*
+*  SO_REUSEADDR is what decides whether the port's old connections count.
+*  Without it a port is in use while any connection of ours on it has not
+*  ended -- one a previous server accepted and is still closing in FIN_WAIT
+*  or TIME_WAIT included -- so a server restarted at once is told
+*  EADDRINUSE. With it only another bound or listening socket counts, which
+*  is what every server sets it for. tcp_port_in_use() is the test.
+*
+*  LISTENING. listen() turns a socket into a listener: tcp.c's handle is a
+*  listener's then, which owns the port and a backlog of reserved slots
+*  (tcp_listen() says what that costs and why it is paid up front), and the
+*  socket can only accept(). accept() makes a new socket, OPEN from the
+*  start, for the oldest connection whose handshake has completed; it waits
+*  for one without a bound, as POSIX lets it, unless the listener is
+*  non-blocking (EAGAIN). poll() says POLLIN while one is waiting. Closing
+*  the listener resets every connection it has not handed over; the ones it
+*  has are sockets of their own and live on. */
 
 #define SOCK_NEW         0
 #define SOCK_CONNECTING  1
 #define SOCK_OPEN        2
 #define SOCK_FAILED      3
+#define SOCK_LISTENING   4
+
+/* The two numbers for one limit (tcp.h says why there are two): a program
+*  reads TOS_LISTEN_MAX and tcp.c clips to TCP_LISTEN_MAX, so a difference
+*  would be a backlog the program was promised and does not get. */
+typedef char sock_listen_max_agrees
+             [(TOS_LISTEN_MAX == TCP_LISTEN_MAX) ? 1 : -1];
 
 #define SOCK_SHUT_RD     0x01
 #define SOCK_SHUT_WR     0x02
@@ -441,7 +474,7 @@ static int sysnet_resolve(const char *name, uint32_t *result)
 *  each page of it. Sends are capped at TOS_IO_MAX by the call itself. */
 #define SOCK_RECV_MAX    TCP_RCV_BUF
 
-typedef struct
+typedef struct ksock_s
 {
 	int      state;        /* SOCK_*                                       */
 	int      khandle;      /* tcp.c's handle, -1 for none                  */
@@ -452,15 +485,45 @@ typedef struct
 	int      shut;         /* SOCK_SHUT_* bits                             */
 	int      reset_seen;   /* OPEN: the reset is in error, or was told     */
 
-	/* Options a program may set and read back. None of them changes what
-	*  tcp.c does: it has no keepalive, never delays a segment to coalesce
-	*  it, and has no listening sockets an address could be reused by. */
+	/* Options a program may set and read back. Only SO_REUSEADDR changes
+	*  anything (BINDING above): tcp.c has no keepalive and never delays a
+	*  segment to coalesce it. */
 	int      keepalive;
 	int      nodelay;
 	int      reuseaddr;
+
+	/* bind() and listen(). local_port above is the bound port once bound
+	*  is set; bound_ip is the address, host order, IP_ADDR_ANY for any. */
+	int      bound;
+	uint32_t bound_ip;
+	struct ksock_s *next_bound;   /* sock_bound, while bound              */
 } ksock;
 
 static const kfile_ops sock_ops;
+
+/* Every bound socket, listening or not, under the network lock. A handful
+*  at most -- one per server -- so a list walked in full is the whole
+*  structure. */
+static ksock *sock_bound = 0;
+
+/* Takes s off sock_bound, if it is there. Under the network lock. */
+static void sock_unbind(ksock *s)
+{
+	ksock **pp;
+
+	if(!s->bound) return;
+
+	for(pp = &sock_bound; *pp != 0; pp = &(*pp)->next_bound)
+	{
+		if(*pp == s)
+		{
+			*pp = s->next_bound;
+			break;
+		}
+	}
+	s->next_bound = 0;
+	s->bound      = 0;
+}
 
 /* The port tcp.c picked for khandle's end, or 0 if it will not say. */
 static uint16_t sock_local_port(int khandle)
@@ -615,6 +678,7 @@ static int sock_recv_k(kfile *f, uint32_t ubuf, uint32_t len, int nonblock)
 		switch(s->state)
 		{
 		case SOCK_NEW:
+		case SOCK_LISTENING:
 			net_unlock();
 			return -TOS_ENOTCONN;
 
@@ -706,6 +770,7 @@ static int sock_send_k(kfile *f, uint32_t ubuf, uint32_t len, int nonblock)
 		switch(s->state)
 		{
 		case SOCK_NEW:
+		case SOCK_LISTENING:
 			net_unlock();
 			return -TOS_ENOTCONN;
 
@@ -816,9 +881,9 @@ static int sock_ioctl(kfile *f, uint32_t request, uint32_t arg)
 }
 
 /* poll(): readable when recv() would not wait -- bytes, the end of the
-*  stream, or an error to report; writable when send() would take
-*  something; POLLHUP when both directions are over, POLLERR with an error
-*  pending. A connecting socket is neither, so a non-blocking connect() is
+*  stream, or an error to report -- or, on a listener, when accept() would
+*  not; writable when send() would take something; POLLHUP when both
+*  directions are over, POLLERR with an error pending. A connecting socket is neither, so a non-blocking connect() is
 *  waited for with POLLOUT and its outcome read from SO_ERROR. Woken by the
 *  network's channel, which every processed frame wakes; a change that comes
 *  from a TCP timer is seen within poll()'s own 50 ms. */
@@ -849,6 +914,18 @@ static int sock_poll(kfile *f, int events, const void **chan)
 
 	case SOCK_CONNECTING:
 		mask = 0;
+		break;
+
+	case SOCK_LISTENING:
+		/* A connection past its handshake is waiting: accept() would hand
+		*  it over at once. A listener tcp.c no longer knows cannot happen
+		*  while the socket holds it, and says POLLERR if it ever does. */
+		readable = 0;
+		st = tcp_conn_info(s->khandle, &readable, 0, 0);
+		if(st != TCP_LISTEN)
+			mask = TOS_POLLERR | TOS_POLLHUP;
+		else
+			mask = readable > 0 ? TOS_POLLIN : 0;
 		break;
 
 	case SOCK_OPEN:
@@ -904,6 +981,13 @@ static void sock_release(kfile *f)
 	s = (ksock *)f->obj;
 	if(s == 0) return;
 
+	net_lock();
+	sock_unbind(s);
+	net_unlock();
+
+	/* A listener ends the same way either way: tcp.c resets what it has not
+	*  handed over (tcp_listen_close()), since a FIN to a peer nobody ever
+	*  accepted would say the opposite of what happened. */
 	if(s->khandle >= 0)
 	{
 		if(f->aborted)
@@ -1035,6 +1119,18 @@ int sys_sock_connect(struct regs *r)
 	{
 		net_unlock();
 		return -TOS_EISCONN;
+	}
+	if(s->state == SOCK_LISTENING)
+	{
+		net_unlock();
+		return -TOS_EINVAL;
+	}
+	if(s->bound && s->local_port != 0)
+	{
+		/* See BINDING: a source port of the program's choosing is not
+		*  something tcp_connect() can be given. */
+		net_unlock();
+		return -TOS_EOPNOTSUPP;
 	}
 
 	/* A non-blocking connect() that failed while nobody asked. Calling
@@ -1341,8 +1437,17 @@ int sys_sock_name(struct regs *r)
 	}
 	else if(s->state == SOCK_CONNECTING || s->state == SOCK_OPEN)
 	{
-		/* The one address this machine has; unbound, a socket has none. */
+		/* The one address this machine has -- an accepted socket's too,
+		*  whatever its listener was bound to: a connection has one local
+		*  address, and it is the one the peer reached. */
 		sa.addr = htonl(net_ip());
+		sa.port = htons(s->local_port);
+	}
+	else if(s->bound || s->state == SOCK_LISTENING)
+	{
+		/* What bind() recorded, 0.0.0.0 for any address, as on Linux --
+		*  and the port listen() picked if bind() left that to it. */
+		sa.addr = htonl(s->bound_ip);
 		sa.port = htons(s->local_port);
 	}
 
@@ -1352,6 +1457,288 @@ int sys_sock_name(struct regs *r)
 	len = sizeof(sa);
 	copy_to_user(ulen, &len, sizeof(len));
 	return 0;
+}
+
+/* bind(fd, const tos_sockaddr_in *, len): a port and an address for a new
+*  socket, to listen() on. The address is 0.0.0.0 or this machine's own
+*  (EADDRNOTAVAIL otherwise); port 0 leaves the port to listen(). A port
+*  another socket has bound is EADDRINUSE, and so -- without SO_REUSEADDR --
+*  is one a connection of ours still uses. See BINDING above. */
+int sys_sock_bind(struct regs *r)
+{
+	tos_sockaddr_in sa;
+	uint32_t ip;
+	uint16_t port;
+	ksock *other;
+	ksock *s;
+	int err;
+
+	s = sock_of((int)r->ebx, 0, &err);
+	if(s == 0) return err;
+
+	if((uint32_t)r->edx < sizeof(sa)) return -TOS_EINVAL;
+	if(copy_from_user(&sa, (uint32_t)r->ecx, sizeof(sa)) != 0)
+		return -TOS_EFAULT;
+	if(sa.family != TOS_AF_INET) return -TOS_EAFNOSUPPORT;
+
+	ip   = ntohl(sa.addr);
+	port = ntohs(sa.port);
+
+	net_lock();
+
+	/* Once, and before anything else happened to it -- Linux's EINVAL for
+	*  a socket that is bound or connected already. */
+	if(s->state != SOCK_NEW || s->bound)
+	{
+		net_unlock();
+		return -TOS_EINVAL;
+	}
+
+	/* The machine's address is asked for under the lock, where DHCP
+	*  cannot be halfway through changing it. With no address yet, only
+	*  0.0.0.0 can be bound -- which is what a server started at boot
+	*  wants anyway. */
+	if(ip != IP_ADDR_ANY && (net_ip() == IP_ADDR_ANY || ip != net_ip()))
+	{
+		net_unlock();
+		return -TOS_EADDRNOTAVAIL;
+	}
+
+	if(port != 0)
+	{
+		for(other = sock_bound; other != 0; other = other->next_bound)
+		{
+			if(other->local_port == port)
+			{
+				net_unlock();
+				return -TOS_EADDRINUSE;
+			}
+		}
+
+		if(tcp_port_in_use(port, !s->reuseaddr))
+		{
+			net_unlock();
+			return -TOS_EADDRINUSE;
+		}
+	}
+
+	s->bound      = 1;
+	s->bound_ip   = ip;
+	s->local_port = port;
+	s->next_bound = sock_bound;
+	sock_bound    = s;
+
+	net_unlock();
+	return 0;
+}
+
+/* listen(fd, backlog): the socket becomes a listener, with a backlog
+*  clipped to 1 .. TOS_LISTEN_MAX -- every one of them reserved now, see
+*  tcp_listen(). An unbound socket gets a port from the ephemeral range,
+*  as on Linux. ENOBUFS when the connection table or the heap cannot hold
+*  the backlog. A listener asked again keeps the backlog it has. */
+int sys_sock_listen(struct regs *r)
+{
+	uint16_t port;
+	ksock *other;
+	ksock *s;
+	int attempt;
+	int backlog;
+	int handle;
+	int err;
+
+	s = sock_of((int)r->ebx, 0, &err);
+	if(s == 0) return err;
+
+	backlog = (int)r->ecx;
+	if(backlog < 1) backlog = 1;
+	if(backlog > TOS_LISTEN_MAX) backlog = TOS_LISTEN_MAX;
+
+	net_lock();
+
+	if(s->state == SOCK_LISTENING)
+	{
+		net_unlock();
+		return 0;
+	}
+	if(s->state != SOCK_NEW)
+	{
+		net_unlock();
+		return -TOS_EINVAL;
+	}
+
+	/* A port tcp.c picks is one no slot of its uses, but a socket that is
+	*  bound and not listening yet has no slot -- only this file knows of
+	*  it -- and may hold the very port drawn. Drawn again, then; with a
+	*  handful of bound sockets among 16384 ports the second draw is the
+	*  last one. */
+	for(attempt = 0; ; attempt++)
+	{
+		handle = tcp_listen(s->bound ? s->bound_ip : IP_ADDR_ANY,
+		                    s->bound ? s->local_port : 0, backlog);
+		if(handle < 0)
+		{
+			net_unlock();
+			if(handle == TCP_EINUSE) return -TOS_EADDRINUSE;
+			return -TOS_ENOBUFS;
+		}
+
+		port = sock_local_port(handle);
+		if(s->local_port != 0) break;
+
+		for(other = sock_bound; other != 0; other = other->next_bound)
+		{
+			if(other != s && other->local_port == port) break;
+		}
+		if(other == 0) break;
+
+		tcp_abort(handle);
+		if(attempt == 3)
+		{
+			net_unlock();
+			return -TOS_EADDRINUSE;
+		}
+	}
+
+	s->state      = SOCK_LISTENING;
+	s->khandle    = handle;
+	s->local_port = port;
+	s->error      = 0;
+
+	/* Unbound until now: the port tcp.c picked is this socket's claim
+	*  from here on, like a bind()'s. */
+	if(!s->bound)
+	{
+		s->bound      = 1;
+		s->bound_ip   = IP_ADDR_ANY;
+		s->next_bound = sock_bound;
+		sock_bound    = s;
+	}
+
+	net_unlock();
+	return 0;
+}
+
+/* accept(fd, tos_sockaddr_in * or 0, uint32_t *len, flags) -> fd: the
+*  oldest connection whose handshake has completed, as a new socket, open
+*  from the start. Waits for one without a bound, or answers EAGAIN on a
+*  non-blocking listener. flags are TOS_O_NONBLOCK and TOS_O_CLOEXEC for
+*  the new descriptor. The peer's address is copied the way sockname()
+*  does it: cut to *len, the full length stored back. */
+int sys_sock_accept(struct regs *r)
+{
+	tos_sockaddr_in sa;
+	uint32_t uaddr;
+	uint32_t ulen;
+	uint32_t len;
+	uint32_t flags;
+	uint32_t peer;
+	uint16_t peer_port;
+	kfile *f;
+	kfile *nf;
+	ksock *s;
+	ksock *ns;
+	proc *p;
+	int handle;
+	int err;
+	int fd;
+
+	s = sock_of((int)r->ebx, &f, &err);
+	if(s == 0) return err;
+
+	uaddr = (uint32_t)r->ecx;
+	ulen  = (uint32_t)r->edx;
+	flags = (uint32_t)r->esi;
+
+	if(flags & ~(uint32_t)(TOS_O_NONBLOCK | TOS_O_CLOEXEC)) return -TOS_EINVAL;
+
+	len = 0;
+	if(uaddr != 0)
+	{
+		if(copy_from_user(&len, ulen, sizeof(len)) != 0) return -TOS_EFAULT;
+		if(!user_range_ok(ulen, sizeof(len), 1)) return -TOS_EFAULT;
+		if(len > sizeof(sa)) len = sizeof(sa);
+		if(!user_range_ok(uaddr, len, 1)) return -TOS_EFAULT;
+	}
+
+	p = proc_self();
+	if(p == 0) return -TOS_ENOMEM;
+
+	/* The new socket's memory before the connection is taken off the
+	*  listener, so that running out of it leaves the connection waiting
+	*  rather than accepted and then thrown away. */
+	ns = (ksock *)malloc(sizeof(ksock));
+	if(ns == 0) return -TOS_ENOMEM;
+	memset(ns, 0, sizeof(ksock));
+
+	for(;;)
+	{
+		net_lock();
+
+		if(s->state != SOCK_LISTENING)
+		{
+			net_unlock();
+			free(ns);
+			return -TOS_EINVAL;
+		}
+
+		peer      = 0;
+		peer_port = 0;
+		handle    = tcp_accept(s->khandle, &peer, &peer_port);
+		if(handle > 0) break;
+
+		net_unlock();
+
+		if(handle != TCP_EWOULDBLOCK)
+		{
+			free(ns);
+			return -TOS_EINVAL;
+		}
+		if(f->flags & TOS_O_NONBLOCK)
+		{
+			free(ns);
+			return -TOS_EAGAIN;
+		}
+		sysnet_pump();
+	}
+
+	ns->state      = SOCK_OPEN;
+	ns->khandle    = handle;
+	ns->peer       = peer;
+	ns->peer_port  = peer_port;
+	ns->local_port = s->local_port;
+
+	net_unlock();
+
+	nf = kfile_new(KF_SOCKET, &sock_ops, ns,
+	               TOS_O_RDWR | (flags & TOS_O_NONBLOCK));
+	if(nf == 0)
+	{
+		tcp_abort(handle);
+		free(ns);
+		return -TOS_ENOMEM;
+	}
+
+	fd = proc_fd_install(p, nf, 0,
+	                     (flags & TOS_O_CLOEXEC) ? PROC_FD_CLOEXEC : 0);
+	if(fd < 0)
+	{
+		kfile_put(nf);          /* sock_release() lets the connection go */
+		return fd;
+	}
+
+	if(uaddr != 0)
+	{
+		memset(&sa, 0, sizeof(sa));
+		sa.family = TOS_AF_INET;
+		sa.addr   = htonl(peer);
+		sa.port   = htons(peer_port);
+		copy_to_user(uaddr, &sa, len);
+		len = sizeof(sa);
+		copy_to_user(ulen, &len, sizeof(len));
+	}
+
+	return fd;
 }
 
 /* "a.b.c.d" to an address in host order; 0 if name is not one. */
