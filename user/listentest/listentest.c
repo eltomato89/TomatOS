@@ -2,13 +2,18 @@
 *  Desc: bind(), listen(), accept() and poll() on a listener, against
 *        connections the smoke test makes from the host.
 *
-*  Usage: listentest [port]          (22 when none is given)
+*  Usage: listentest [port]          (7 when none is given)
 *
-*  Port 22 because it is the one the smoke test's QEMU forwards: a
-*  connection to 127.0.0.1:<guest_ssh_port> on the host arrives here from
-*  10.0.2.2 (tools/smoke_steps/listen.py, which says what the host side
-*  does). Run by hand it waits for a connection from anywhere -- "nc
-*  localhost <port>" on the host of a QEMU started with the same forward.
+*  Port 7 because it is the one the smoke test's QEMU forwards for this
+*  test: a connection to 127.0.0.1:<guest_listen_port> on the host arrives
+*  here from 10.0.2.2 (tools/smoke_steps/listen.py, which says what the
+*  host side does). Until sshd arrived this was port 22, the forward the
+*  host's ssh uses; with "sshd = on" the guest's sshd holds 22 from the
+*  boot on, and a second bind() of it is EADDRINUSE -- which is what this
+*  test checks a second listener gets. Seven is the old echo service's
+*  port, and nothing on TomatOS listens there. Run by hand it waits for a
+*  connection from anywhere -- "nc localhost <port>" on the host of a QEMU
+*  started with the same forward.
 *
 *  What it checks, in the order it runs:
 *
@@ -179,7 +184,7 @@ int main(int argc, char **argv)
 	int n;
 	int r;
 
-	port = (argc > 1) ? atoi(argv[1]) : 22;
+	port = (argc > 1) ? atoi(argv[1]) : 7;
 
 	/* --- listening ------------------------------------------------- */
 	fd = listener(port, 1);
@@ -213,7 +218,7 @@ int main(int argc, char **argv)
 	say("non-blocking accept EAGAIN ", "ok");
 
 	/* --- one connection, echoed ------------------------------------ */
-	say("listening on 0.0.0.0:", argc > 1 ? argv[1] : "22");
+	say("listening on 0.0.0.0:", argc > 1 ? argv[1] : "7");
 
 	len = sizeof(peer);
 	c = accept(fd, (struct sockaddr *)&peer, &len);

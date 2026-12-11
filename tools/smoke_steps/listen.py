@@ -1,10 +1,12 @@
 """Smoke steps for listening sockets (v0.10): bind(), listen(), accept().
 
 user/listentest is the server; this file is the client, on the host, with
-Python's sockets. QEMU forwards 127.0.0.1:<servers.guest_ssh_port> on the
-host to the guest's port 22, which is where listentest listens -- so every
-connection below goes host -> QEMU's user network -> the guest's TCP, and
-arrives from 10.0.2.2.
+Python's sockets. QEMU forwards 127.0.0.1:<servers.guest_listen_port> on
+the host to the guest's port 7, which is where listentest listens -- so
+every connection below goes host -> QEMU's user network -> the guest's
+TCP, and arrives from 10.0.2.2. (Port 22 has a forward of its own, for the
+guest's sshd, which holds that port from the boot on when the image says
+"sshd = on" -- as the smoke test's image does, tools/smoke_steps/sshd.py.)
 
 ONE THING TO KNOW ABOUT THE FORWARD. QEMU's user network (slirp) accepts
 the host's connection itself, at once, and only then opens its own
@@ -19,9 +21,9 @@ What is checked, in listentest's order (its header says the guest's half):
                  second bind() EADDRINUSE, a non-blocking accept() EAGAIN
   echo           one connection: a line sent comes back byte for byte, the
                  guest prints the peer accept() gave it (10.0.2.2) and its
-                 own end (10.0.2.15:22); "quit" makes the guest close first,
+                 own end (10.0.2.15:7); "quit" makes the guest close first,
                  and the host reads the end of the stream
-  rebind         the guest binds port 22 again while that connection
+  rebind         the guest binds port 7 again while that connection
                  finishes: EADDRINUSE without SO_REUSEADDR, fine with it
   backlog        the guest stops accepting; the host opens four connections
                  against a backlog of two. poll() on the listener has to
@@ -34,7 +36,7 @@ What is checked, in listentest's order (its header says the guest's half):
                  the drain, reset with the listener) -- the stream ends
                  empty either way.
   refused        after listentest has exited, a new connection reads the
-                 end of the stream without a byte: nothing listens on 22.
+                 end of the stream without a byte: nothing listens on 7.
 """
 
 import socket
@@ -49,7 +51,7 @@ APART = 0.3
 
 
 def _connect(ctx):
-    s = socket.create_connection(("127.0.0.1", ctx.servers.guest_ssh_port),
+    s = socket.create_connection(("127.0.0.1", ctx.servers.guest_listen_port),
                                  timeout=20)
     s.settimeout(20)
     return s
@@ -90,12 +92,12 @@ def _read_to_end(sock, seconds):
 
 def console_session(ctx):
     mark = ctx.mark()
-    ctx.monitor.type_line("listentest")
+    ctx.monitor.type_line("listentest 7")
     for needle in ("listentest: second bind EADDRINUSE ok",
                    "listentest: non-blocking accept EAGAIN ok",
-                   "listentest: listening on 0.0.0.0:22"):
+                   "listentest: listening on 0.0.0.0:7"):
         ctx.expect("listentest to say \"%s\"" % needle, needle, since=mark)
-    ctx.report("listen", "port 22, EADDRINUSE and EAGAIN as expected")
+    ctx.report("listen", "port 7, EADDRINUSE and EAGAIN as expected")
 
     # --- echo ------------------------------------------------------------
     s = _connect(ctx)
@@ -106,7 +108,7 @@ def console_session(ctx):
     ctx.expect("listentest to name the peer it accepted",
                "listentest: accepted 10.0.2.2:", since=mark)
     ctx.expect("listentest to name its own end",
-               "listentest: local 10.0.2.15:22", since=mark)
+               "listentest: local 10.0.2.15:7", since=mark)
     s.sendall(QUIT)
     _read_until(s, QUIT, "the echo of quit", ctx)
     rest, how = _read_to_end(s, 20)
@@ -173,4 +175,4 @@ def console_session(ctx):
     if got or how == "timeout":
         raise ctx.failure("with nothing listening a connection read %r, then "
                           "%s -- it should have been refused" % (got, how))
-    ctx.report("refused", "nothing listens on 22 any more (%s)" % how)
+    ctx.report("refused", "nothing listens on 7 any more (%s)" % how)
