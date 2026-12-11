@@ -111,10 +111,16 @@ static void write_all(int fd, const char *p, int n)
 
 /* The escape sequences, OpenSSH's: "~" at the start of a line and one
 *  more character. Only with a terminal; without one "~." is data like any
-*  other. Returns 1 when the connection is to end. */
+*  other. Returns 1 when the connection is to end.
+*
+*  What was typed (buf, n bytes) is copied into outbuf, which holds n + 1:
+*  a "~" held back at the end of one read comes out in front of the first
+*  byte of the next, so a read can grow by one. This used to be done in
+*  place, which wrote that "~" over a byte not yet looked at, and past the
+*  end of the buffer when the read had filled it. */
 static int esc_line_start = 1, esc_pending;
 
-static int escape(char *buf, int n, int *out)
+static int escape(const char *buf, int n, char *outbuf, int *out)
 {
 	int i, o = 0;
 
@@ -139,8 +145,8 @@ static int escape(char *buf, int n, int *out)
 				        "(Escapes are only recognised after a newline.)\r\n");
 				continue;
 			}
-			if(ch != '~') buf[o++] = '~';
-			buf[o++] = ch;
+			if(ch != '~') outbuf[o++] = '~';
+			outbuf[o++] = ch;
 		}
 		else if(esc_line_start && ch == '~')
 		{
@@ -148,7 +154,7 @@ static int escape(char *buf, int n, int *out)
 			continue;
 		}
 		else
-			buf[o++] = ch;
+			outbuf[o++] = ch;
 		esc_line_start = (ch == '\r' || ch == '\n');
 	}
 	*out = o;
@@ -168,7 +174,7 @@ static const char *remote_term(void)
 
 static int session(ssh_conn *c)
 {
-	char buf[4096], inbuf[4096], sig[32];
+	char buf[4096], inbuf[4096 + 1], typed[4096], sig[32];
 	struct pollfd p[2];
 	struct winsize ws;
 	struct termios t;
@@ -295,19 +301,22 @@ static int session(ssh_conn *c)
 
 		if(p[1].revents & (POLLIN | POLLHUP))
 		{
-			n = (int)read(0, inbuf, sizeof(inbuf));
+			n = (int)read(0, typed, sizeof(typed));
 			if(n <= 0)
 			{
 				stdin_eof = 1;
 				ssh_channel_eof(c, ch);
 			}
-			else if(raw_mode && escape(inbuf, n, &inlen))
+			else if(raw_mode && escape(typed, n, inbuf, &inlen))
 			{
 				by_escape = 1;
 				break;
 			}
 			else if(!raw_mode)
+			{
+				memcpy(inbuf, typed, (size_t)n);
 				inlen = n;
+			}
 		}
 	}
 	restore_tty();
