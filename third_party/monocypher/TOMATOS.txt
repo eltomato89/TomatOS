@@ -34,10 +34,14 @@ peer speaks -- and it has Argon2, which sshd uses to keep the login password
 as a hash rather than in clear (docs/ssh.md).
 
 The two libraries split the work by what each does best. BearSSL keeps
-the key exchange (X25519), the ciphers (ChaCha20, Poly1305, AES-GCM), the
-hashes and HMAC, and the RSA and ECDSA checks a client needs to accept any
-server's host key -- it is already here, constant-time and reviewed for
-TLS. Monocypher adds Ed25519 and Argon2 and nothing else of it is called.
+the key exchange (X25519), AES-GCM, the hashes, and the RSA and ECDSA
+checks a client needs to accept any server's host key -- it is already
+here, constant-time and reviewed for TLS. Monocypher adds Ed25519, Argon2,
+and the two halves of chacha20-poly1305@openssh.com: OpenSSH's construction
+needs the original ChaCha20 with a 64-bit nonce and counter
+(crypto_chacha20_djb) and a bare Poly1305 over the ciphertext
+(crypto_poly1305), and BearSSL's Poly1305 exists only inside its RFC 8439
+AEAD, which computes a different tag (user/lib/ssh/cipher.c says more).
 
 Like BearSSL it allocates nothing (Argon2's work area is the caller's),
 does no I/O, needs only a C compiler, and is constant-time where it

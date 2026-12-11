@@ -34,10 +34,39 @@ $(MONOCYPHER_A): $(MONOCYPHER_OBJS)
 	@rm -f $@
 	@$(AR) rcs $@ $^
 
+# --- the SSH library ------------------------------------------------------------
+#
+# user/lib/ssh: the transport, user authentication and channels for both
+# ends of a connection, and the keys (tomatos/ssh.h; docs/ssh.md). An
+# archive like the two libraries under it, so a program that only handles
+# keys -- sshkeygen -- does not carry the key exchange. Compiled by the
+# Makefile's user rule with the programs' flags and -Wall, since the code
+# is ours; BearSSL's and Monocypher's headers are added for these objects
+# alone.
+LIBSSH_SRCS := $(sort $(wildcard $(USER_LIB_DIR)/ssh/*.c))
+LIBSSH_OBJS := $(patsubst $(USER_DIR)/%.c,$(USER_OBJ_DIR)/%.o,$(LIBSSH_SRCS))
+LIBSSH_A    := $(USER_OBJ_DIR)/libssh.a
+SSH_INCS     = -I $(BEARSSL_DIR)/inc -I $(MONOCYPHER_DIR)/src
+
+$(LIBSSH_OBJS): USER_CFLAGS += $(SSH_INCS)
+
+USER_MK_OBJS += $(LIBSSH_OBJS)
+
+$(LIBSSH_A): $(LIBSSH_OBJS)
+	@echo "  AR/U    $@"
+	@rm -f $@
+	@$(AR) rcs $@ $^
+
+# What a program on the library links, in the order the linker needs: the
+# library first, then what it calls.
+SSH_LIBS = $(LIBSSH_A) $(MONOCYPHER_A) $(BEARSSL_A)
+
 # --- programs ---------------------------------------------------------------
 #
 # sshtest checks the cryptography against published vectors before anything
-# talks to a real server (user/sshtest).
+# talks to a real server (user/sshtest). It also tests the library's own
+# pieces -- the packet ciphers, base64 -- and so includes its internal
+# header.
 USER_PROGS += sshtest
-USER_LIBS_sshtest = $(MONOCYPHER_A)
-$(USER_OBJ_DIR)/sshtest/%.o: USER_CFLAGS += -I $(MONOCYPHER_DIR)/src
+USER_LIBS_sshtest = $(SSH_LIBS)
+$(USER_OBJ_DIR)/sshtest/%.o: USER_CFLAGS += $(SSH_INCS) -I $(USER_LIB_DIR)/ssh
