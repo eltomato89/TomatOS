@@ -218,20 +218,27 @@ static int set_password(void)
 		return 1;
 	}
 	printf("A password for %s, the user who may log in over SSH.\n", cfg.user);
+	/* Both buffers are wiped on every way out, with ssh_wipe(): a
+	*  memset() of memory that is not read again may be dropped by the
+	*  compiler, and the ways out that failed used to skip it. */
 	if(sshcli_ask("New password: ", pw, sizeof(pw), 1) <= 0 ||
 	   sshcli_ask("Again: ", again, sizeof(again), 1) < 0)
 	{
+		ssh_wipe(pw, sizeof(pw));
+		ssh_wipe(again, sizeof(again));
 		fprintf(stderr, "sshd: no password given, nothing changed\n");
 		return 1;
 	}
-	if(strcmp(pw, again) != 0)
+	rc = strcmp(pw, again);
+	ssh_wipe(again, sizeof(again));
+	if(rc != 0)
 	{
+		ssh_wipe(pw, sizeof(pw));
 		fprintf(stderr, "sshd: the two did not match, nothing changed\n");
 		return 1;
 	}
-	memset(again, 0, sizeof(again));
 	rc = ssh_password_hash(pw, hash, sizeof(hash));
-	memset(pw, 0, sizeof(pw));
+	ssh_wipe(pw, sizeof(pw));
 	if(rc < 0)
 	{
 		fprintf(stderr, "sshd: cannot hash the password: %s\n", ssh_strerror(rc));
