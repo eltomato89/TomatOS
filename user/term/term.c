@@ -157,6 +157,15 @@ static int   priv;                       /* '?', '>' or 0 after CSI        */
 static int   inter;                      /* an intermediate byte, ' ' etc. */
 static char  osc[128];
 static int   osc_n;
+/* How long a string -- OSC, DCS, APC, PM, SOS -- may run before it is
+*  taken for garbage. Strings are swallowed until their terminator, and a
+*  program that starts one and never ends it (a crash, "cat" of a binary
+*  file) would otherwise swallow everything the shell prints from then
+*  on, ESC c included, which is exactly what a person types to recover.
+*  xterm, too, gives up on overlong strings. Nothing a terminal takes in a
+*  string comes near this: a window title is under 128 bytes. */
+#define STRING_MAX   4096
+static int   str_n;
 static unsigned long u8;                 /* a UTF-8 character so far       */
 static int   u8_left;
 static unsigned char u8_bytes[4];
@@ -753,8 +762,8 @@ static void esc(int c)
 			priv = 0;
 			inter = 0;
 			break;
-		case ']': st = S_OSC; osc_n = 0; break;
-		case 'P': case 'X': case '^': case '_': st = S_STRING; break;
+		case ']': st = S_OSC; osc_n = 0; str_n = 0; break;
+		case 'P': case 'X': case '^': case '_': st = S_STRING; str_n = 0; break;
 		case '(': case ')': case '*': case '+': case '#': case '%':
 			st = S_CHARSET;
 			break;
@@ -905,12 +914,20 @@ static void feed(unsigned char c)
 			}
 			else if(c == 27)
 				st = S_ESC;
+			else if(c == 0x18 || c == 0x1A)
+				st = S_TEXT;             /* CAN, SUB: the sequence is off */
 			else if(c < 32)
 				control(c);
 			break;
+		/* In a string, CAN and SUB abandon it, as in any sequence (ECMA-48;
+		*  xterm does the same), and ESC followed by anything but '\\' ends
+		*  it and starts that escape sequence -- so ESC c resets a terminal
+		*  stuck in an unterminated string. Before, an ESC inside DCS or APC
+		*  only went back to swallowing. */
 		case S_OSC:
 			if(c == 7) { osc_done(); st = S_TEXT; }
 			else if(c == 27) st = S_OSC_ESC;
+			else if(c == 0x18 || c == 0x1A || ++str_n > STRING_MAX) st = S_TEXT;
 			else if(osc_n < (int)sizeof osc - 1) osc[osc_n++] = (char)c;
 			break;
 		case S_OSC_ESC:
@@ -920,10 +937,14 @@ static void feed(unsigned char c)
 			break;
 		case S_STRING:
 			if(c == 27) st = S_STR_ESC;
-			else if(c == 7) st = S_TEXT;
+			else if(c == 7 || c == 0x18 || c == 0x1A || ++str_n > STRING_MAX)
+				st = S_TEXT;
 			break;
 		case S_STR_ESC:
-			st = (c == '\\') ? S_TEXT : S_STRING;
+			if(c == '\\')
+				st = S_TEXT;
+			else
+				esc(c);              /* sets st itself */
 			break;
 		case S_CHARSET:
 		default:
@@ -1267,8 +1288,12 @@ static void on_resize(int w, int h)
 	if(nc > COLS_MAX) nc = COLS_MAX;
 	if(nr > ROWS_MAX) nr = ROWS_MAX;
 
-	/* Fewer rows: the top ones go up into the scrollback, so that the
-	*  cursor's line stays on the screen. */
+	/* Fewer rows: the top ones go up -- into the scrollback on the main
+	*  screen, away on the alternate one -- so that the cursor's line stays
+	*  on the screen. It is the screen being shown that moves, the one the
+	*  cursor is on: with the alternate screen up (an editor, less), the
+	*  main one used to be shifted by the alternate cursor's row instead,
+	*  and the shell's lines came back cut and moved when it closed. */
 	if(nr < rows && cy >= nr)
 	{
 		int n = cy - nr + 1;
@@ -1276,9 +1301,9 @@ static void on_resize(int w, int h)
 		if(!alt_on)
 			for(y = 0; y < n; y++)
 				sb_push(scr_main[y]);
-		memmove(scr_main[0], scr_main[n], sizeof(scr_main[0]) * (size_t)(rows - n));
+		memmove(scr[0], scr[n], sizeof(scr[0]) * (size_t)(rows - n));
 		for(y = rows - n; y < ROWS_MAX; y++)
-			clear_cells(scr_main[y], 0, COLS_MAX);
+			clear_cells(scr[y], 0, COLS_MAX);
 		cy -= n;
 	}
 	for(y = rows; y < nr; y++)
