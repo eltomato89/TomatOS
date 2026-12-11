@@ -650,6 +650,52 @@ void run_autostart(const char *line)
 	run_program(word, cmd);
 }
 
+/* Starts the SSH server at boot when /ETC/SYSTEM.CFG says "sshd = on".
+*
+*  Called once from main(), before the desktop: the server is for the
+*  machine, not for the screen, so a text mode boot or "nogui" starts it
+*  just the same. It is started the way every program the kernel starts
+*  is -- a session and a group of its own, the console on 0, 1 and 2 --
+*  and is never waited for: run_wait() is for what a person typed. Ctrl+C
+*  at the console ends only what the shell is waiting for, so nothing at
+*  the console stops it; "kill" with the pid printed here does.
+*
+*  "-D" keeps the server in the foreground of its own process; plain
+*  "sshd" would start a second process and end, which a person typing it
+*  wants and the boot does not.
+*
+*  Nothing here waits for the network. The DHCP task is asking for an
+*  address in parallel, and sshd waits for it itself (user/sshd/sshd.c):
+*  a listener on INADDR_ANY takes connections on whatever address comes,
+*  and an sshd that knows the address can say where it listens. Without a
+*  network card there is nobody to listen for, and nothing is started. */
+void run_sshd(void)
+{
+	static const char path[] = "/BIN/SSHD.ELF";
+	uint32_t size;
+	int pid;
+
+	if(!config_sshd()) return;
+	if(!net_up())
+	{
+		printf("sshd: \"sshd = on\", but there is no network card\n");
+		return;
+	}
+	if(!fat_mounted() || fat_size(path, &size) != 0)
+	{
+		printf("sshd: \"sshd = on\", but there is no %s\n", path);
+		return;
+	}
+	pid = exec_spawn_path(path, "-D", TASK_PRIORITY_NORMAL);
+	if(pid < 0)
+	{
+		printf("sshd: %s could not be loaded: %s\n", path, exec_last_error());
+		return;
+	}
+	taskmgr_task_start(pid);
+	printf("sshd: started at boot (pid %d)\n", pid);
+}
+
 
 /* --- waiting --------------------------------------------------------------- */
 

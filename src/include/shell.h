@@ -12,6 +12,7 @@
 /* shell.c */
 extern void run_program(const char *word, char *cmd);  /* /BIN/WORD.ELF   */
 extern void run_autostart(const char *line);  /* the desktop, at boot     */
+extern void run_sshd(void);                   /* sshd = on, at boot       */
 extern void shell_command_starts(void);
 extern void shell_cd(char *cmd);
 extern void shell_pwd(void);

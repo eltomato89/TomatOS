@@ -50,10 +50,12 @@ void main()
 
 	taskmgr_task_start(taskmgr_add_task( update_infobar, "Statusbar Update Task", TASK_PRIORITY_HIGH ));
 
-	/* Straight into the desktop when there is a screen for it. Returns as
-	   soon as the desktop has the screen, and the prompt below is then the
-	   one its Terminal shows. */
+	/* The SSH server, if /ETC/SYSTEM.CFG asks for it -- in the background,
+	   screen or no screen. Then straight into the desktop when there is a
+	   screen for it. That returns as soon as the desktop has the screen,
+	   and the prompt below is then the one its Terminal shows. */
 	scan_prompt(SHELL_PROMPT);
+	run_sshd();
 	run_autostart(config_autostart());
 
 	do{
