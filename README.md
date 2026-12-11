@@ -7,9 +7,11 @@ calls, per-task address spaces, loadable programs, an ATA driver with a
 FAT12/16/32 filesystem that reads and writes long file names, a framebuffer
 console in whatever mode the display will take, its own GRUB-free boot chain
 that starts from a USB stick, and a small shell. Programs see a POSIX subset —
-file descriptors, processes, a terminal, TCP sockets, `poll()` — through
+file descriptors, processes and process groups, pipes, terminals and
+pseudo-terminals, TCP sockets that connect and listen, `poll()` — through
 newlib, a complete C library, and can put up windows of their own on a
-desktop that runs in ring 3. Originally written between 2006 and 2011, ported
+desktop that runs in ring 3. An SSH client and server of its own, with SFTP,
+reach it from other machines. Originally written between 2006 and 2011, ported
 to a current Linux toolchain in 2026.
 
 **v0.9 made the system a set of files.** The commands that used to be built
@@ -19,6 +21,16 @@ host name, time zone, keyboard, language, network — are `/ETC/SYSTEM.CFG`.
 A machine whose boot medium the kernel cannot read still gets all of it,
 because stage 2 hands the kernel a copy of the whole volume as a RAM disk.
 An update can replace `/BIN` and `/SHARE` without touching a line in `/ETC`.
+
+**v0.10 brought SSH, and with it a real terminal.** `ssh`, `sftp` and
+`sshkeygen` log into other machines, and `sshd` lets them log in here — by
+key or by password, with a shell, a command, or SFTP and `scp` — on an SSH
+implementation of its own built on BearSSL and Monocypher (*SSH* below).
+What a remote shell needs came first: TCP can listen and accept, the kernel
+has pipes, pseudo-terminals, process groups and sessions, `/BIN/SH.ELF` is a
+shell in ring 3 with pipelines, redirections, history and completion, and
+the desktop's Terminal is a program that emulates an xterm on a
+pseudo-terminal, arrows and all.
 
 ## Requirements
 
@@ -323,8 +335,9 @@ make bootdisk  # stage 2 reads the volume off the disk and passes it itself
 `/BIN` holds every program in `USER_PROGS` — the Makefile's own list and
 the `mk/*.mk` fragments that add to it: the commands, the desktop and its
 apps, the test programs `fdtest`, `fstest`, `proctest`, `ttytest`,
-`socktest`, `nltest` and `fputest`, which print `OK` when every check held
-and run in every smoke test, `gfxtest` for the font, picture and text files,
+`ptytest`, `socktest`, `listentest`, `sshtest`, `nltest` and `fputest`,
+which print `OK` when every check held and run in every smoke test,
+`termtest`, the Terminal's test picture, `gfxtest` for the font, picture and text files,
 and `wdemo`, the program with a window of its own.
 
 The commands are ordinary POSIX programs, and since they moved onto the file
@@ -349,6 +362,11 @@ short:
   nothing can slip in between a check and the create, and it is also what
   stops a copy of a file onto itself however differently the two names are
   spelled.
+- `sh` is the shell of the Terminal and of an SSH login: pipelines,
+  redirections, `&&` and `||`, variables, a line editor with history and
+  Tab completion ([docs/terminal.md](docs/terminal.md)). The kernel's own
+  shell stays on the full-screen console, for when nothing else works.
+- `ssh`, `sftp`, `sshkeygen` and `sshd` are in *SSH* below.
 - `fetch [-i] [-k | -A FILE] [-o FILE] URL` is in *HTTPS* below. With `-o`
   it writes the body of a 200, and only of a 200, to a file that must not
   exist yet, and a key press stops a transfer in any phase but the name
@@ -601,13 +619,15 @@ so one that never waits loses old answers and nothing else. The status uses
 newlib's encoding: `exit(n)` is `WIFEXITED` with `n`, and a program that ended
 otherwise is `WIFSIGNALED` — `SIGINT` for Ctrl+C in the Terminal, `SIGSEGV`
 for a page fault, `SIGFPE` for a division by zero, and for `kill()` the signal
-it was sent. **`kill()` ends a program**, and that is all a signal does here:
+it was sent. **`kill()` ends a program** — or since v0.10 a whole process
+group, `kill(-pgid, sig)` — and that is all a signal does here:
 nothing is delivered asynchronously, no handler runs on behalf of another
 program, and no call is interrupted, so there is no `EINTR`.
 
 **A program starts with an environment.** Arguments and environment are on
 its stack, as above, and a program the shell starts gets `PATH=/BIN`,
-`HOME=/`, `TERM=tomatos`, and `TZ` and `LANG` from the settings — the very
+`HOME=/`, `TERM=tomatos` (`xterm-256color` in the Terminal), and `TZ` and
+`LANG` from the settings — the very
 TZ string the kernel's own clock follows, so `localtime()` in a program and
 the desktop's menu bar agree. crt0 asks the kernel for `TZ` and `LANG` when
 a program was started without them.
@@ -620,10 +640,19 @@ decide when `read()` returns, as POSIX describes them; that is how `fetch`
 sees a single key press while it waits. Enter is taken as the carriage return
 a real terminal sends and turned into `'\n'` by `ICRNL`, so a program that
 switches `ICRNL` off sees `'\r'` for Enter, as ported software that reads raw
-keys expects. There is one console and so one set of settings, and they go
-back to the defaults when the program that changed them ends, however it ends
-— a program that crashes in raw mode cannot leave the next one without echo
-and the shell without Ctrl+C.
+keys expects. The console's settings go back to the defaults when the
+program that changed them ends, however it ends — a program that crashes in
+raw mode cannot leave the next one without echo and the shell without
+Ctrl+C.
+
+**Since v0.10 the console is one terminal of many.** Each pseudo-terminal —
+`openpty()`, a master for the program that plays the screen and a slave for
+the programs that run on it — has a line discipline of its own, the same
+code as the console's. The Terminal and `sshd` run `sh` on one. A shell
+puts each job into a **process group** of its own and makes it the
+terminal's foreground group, so Ctrl+C ends the job and not the shell, and
+closing the master hangs the session up. **Pipes** (`pipe()`, a 4 KiB ring)
+connect the jobs of a pipeline.
 
 **`poll()` waits on any mix** of files, the console, sockets and windows, up
 to 64 at once, and `select()` is built on it. It needed one thing the rest of
@@ -751,11 +780,11 @@ The apps are the ones a small machine can honestly offer:
 | Activity | Memory, tasks, uptime, the pointer, and the programs using the most memory. |
 | Welcome | How the desktop works. It is the window the desktop opens with. |
 | About TomatOS | Version, processor (from `cpuid`), memory, screen, startup disk, network. |
-| Terminal | The console's shell in a window: every command and every program, with 1000 lines of scrollback. The icon at the right-hand end of the dock. |
+| Terminal | An xterm-like terminal with `sh` on a pseudo-terminal: colours, cursor addressing, the arrows and F-keys, 1000 lines of scrollback, as many windows as you like. The icon at the right-hand end of the dock; the console's own output is *Console Messages* in the tomato menu. |
 
-The desktop is `gui`, `/BIN/GUI.ELF`, and since v0.9 **every app but the
-Terminal is a program of its own** — `files`, `calc`, `clock`, `activity`,
-`about`, `welcome` in `/BIN` — with a window from the kernel like any other
+The desktop is `gui`, `/BIN/GUI.ELF`, and since v0.9 **every app is a
+program of its own** — `files`, `calc`, `clock`, `activity`, `about`,
+`welcome`, and since v0.10 `term`, in `/BIN` — with a window from the kernel like any other
 program's, drawn with `libtk` (`user/lib/tk`, `<tomatos/tk.h>`), the theme
 and event loop they share with the desktop. An app that crashes takes only
 its own window with it, each can be typed in the Terminal like a command,
@@ -826,6 +855,11 @@ the desktop still waits in `tos_input()`, which the kernel also wakes when a
 program's window has something to report.
 
 #### The shell runs beside the desktop
+
+*Since v0.10 the Terminal runs `sh` on a pseudo-terminal
+([docs/terminal.md](docs/terminal.md)). What follows is how the kernel's
+shell still runs beside the desktop, and what the tomato menu's* Console
+Messages *shows.*
 
 The shell waits for a program it started — 30 seconds at most, then it goes
 back to its prompt and leaves the program running — **except for one that
@@ -2113,6 +2147,43 @@ same code can run inside a desktop program's event loop. `fetch` is a thin
 command line around it now: it follows up to five redirects and prints each
 hop, and a key stops it in any phase but the name lookup, which only Ctrl+C
 ends. `fetch HOST [PATH] [PORT]` still works and still means plain HTTP.
+
+### SSH
+
+TomatOS speaks SSH in both directions, on an implementation of its own:
+`user/lib/ssh`, a non-blocking state machine in the style of the TLS
+code, on BearSSL (key exchange, AES-GCM, hashes, RSA and ECDSA host keys)
+and Monocypher (Ed25519, ChaCha20-Poly1305 the way OpenSSH builds it,
+Argon2) — both vendored unmodified under `third_party/`.
+
+```
+ssh [-p PORT] [-i KEY] user@host [command]   a shell or a command elsewhere
+sftp [-P PORT] [-b FILE] user@host           files, interactively or batched
+sshkeygen                                    an Ed25519 key in /ETC/SSH
+sshd                                         the server (sshd = on starts it at boot)
+sshd -P                                      the server's login password
+```
+
+It negotiates `curve25519-sha256`, `ssh-ed25519` and
+`chacha20-poly1305@openssh.com` with current OpenSSH, has the strict key
+exchange that closes the Terrapin attack, and rekeys after a gigabyte or an
+hour. The server takes keys from `/ETC/SSH/AUTHKEYS` and a password kept as
+an Argon2 hash, gives a login `sh` on a pseudo-terminal, runs commands with
+their exit status, and serves SFTP, which OpenSSH's `sftp` and `scp` use.
+Under QEMU:
+
+```sh
+make run HOSTFWD=2222              # forwards 127.0.0.1:2222 to the guest's port 22
+ssh -p 2222 tomatos@127.0.0.1      # after sshd = on, and your key in AUTHKEYS
+```
+
+The smoke test checks it against the OpenSSH of the build machine in both
+directions: the guest's `ssh` and `sftp` against an `sshd` the test starts
+on the host, and the host's `ssh`, `sftp` and `scp` against the guest's
+`sshd`. Every program here runs with every right, so any program can read
+the keys in `/ETC/SSH`; the server is off until the settings say otherwise,
+and is meant for a network you trust. All of it — setup, files,
+algorithms, limits — is in [docs/ssh.md](docs/ssh.md).
 
 ### What is in the kernel, and what is not
 
