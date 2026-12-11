@@ -1138,7 +1138,14 @@ def main():
         # the timeout for a line that is not coming. (The prompt is no sign
         # of that any more: the shell prints it as soon as the desktop has
         # the screen, which is before the desktop's first frame.)
-        mark = len(text)
+        #
+        # Searched from the shell's banner on, not from where the log ended
+        # when the framebuffer was checked: the desktop can be up by then,
+        # and its line would lie behind the mark and never be found -- a
+        # 300 s wait for a line already written, seen once in CI.
+        mark = text.find(SHELL_BANNER)
+        if mark < 0:
+            mark = 0
         while True:
             text = read_log(log_path)
             if DESKTOP_UP in text[mark:]:
