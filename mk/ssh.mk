@@ -63,9 +63,12 @@ SSH_LIBS = $(LIBSSH_A) $(MONOCYPHER_A) $(BEARSSL_A)
 
 # --- programs ---------------------------------------------------------------
 #
-# ssh, the client.
-USER_PROGS += ssh
+# ssh, the client. sshkeygen makes keys and prints fingerprints; nine
+# letters, so its /BIN file has a VFAT long name (SSHKEYGEN.ELF) and the
+# 8.3 alias SSHKEY~1.ELF, and the shell runs it by either.
+USER_PROGS += ssh sshkeygen
 USER_LIBS_ssh       = $(SSH_LIBS)
+USER_LIBS_sshkeygen = $(SSH_LIBS)
 
 # sshtest checks the cryptography against published vectors before anything
 # talks to a real server (user/sshtest). It also tests the library's own
