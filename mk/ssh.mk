@@ -63,6 +63,10 @@ SSH_LIBS = $(LIBSSH_A) $(MONOCYPHER_A) $(BEARSSL_A)
 
 # --- programs ---------------------------------------------------------------
 #
+# ssh, the client.
+USER_PROGS += ssh
+USER_LIBS_ssh       = $(SSH_LIBS)
+
 # sshtest checks the cryptography against published vectors before anything
 # talks to a real server (user/sshtest). It also tests the library's own
 # pieces -- the packet ciphers, base64 -- and so includes its internal
