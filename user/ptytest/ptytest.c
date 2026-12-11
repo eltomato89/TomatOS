@@ -14,7 +14,8 @@
 *              kill() of the whole group, waitpid() of the group
 *    Ctrl+C    a child started as a session on the pty (TOS_SPAWN_SETSID) is
 *              the terminal's foreground group; VINTR written to the master
-*              ends it with SIGINT, and the terminal echoes ^C
+*              ends it with SIGINT, and the terminal echoes ^C; with VINTR
+*              0 (disabled) a NUL byte ends nobody
 *    hang-up   closing the master ends the session's leader with SIGHUP; the
 *              slave reads the end of input and fails writes with EIO
 *
@@ -320,6 +321,8 @@ static void test_groups(void)
 
 static void test_session(void)
 {
+	tos_termios t;
+	tos_termios off;
 	tos_winsize ws;
 	int32_t fds[2];
 	char buf[64];
@@ -352,6 +355,20 @@ static void test_session(void)
 	check(got == 0 && pgrp == pid, "it is the terminal's foreground group",
 	      pgrp);
 	nap(100);
+
+	/* VINTR 0 is "no interrupt character" (_POSIX_VDISABLE), not NUL. */
+	got = tos_ioctl(fds[0], TOS_TCGETS, &t);
+	check(got == 0, "TCGETS on the master", got);
+	off = t;
+	off.cc[TOS_VINTR] = 0;
+	tos_ioctl(fds[0], TOS_TCSETS, &off);
+	tos_write(fds[0], "\0", 1);
+	nap(200);
+	got = tos_waitpid(pid, &status, TOS_WNOHANG);
+	check(got == 0, "with VINTR 0 a NUL byte ends nobody", got);
+	tos_ioctl(fds[0], TOS_TCSETS, &t);
+	if (got == 0) printf("ptytest: vdisable ok\n");
+
 	tos_write(fds[0], "x\x03", 2);
 	got = tos_waitpid(pid, &status, 0);
 	check(got == pid && signal_of(status) == TOS_SIGINT,
