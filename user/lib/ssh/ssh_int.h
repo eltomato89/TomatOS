@@ -50,6 +50,16 @@
 *  other messages between KEXINIT and NEWKEYS). A peer that makes us answer
 *  more than this during one exchange is disconnected. */
 #define SSH_HELD_SIZE      4096
+/* ... and what they will take in the output buffer once sealed: each one
+*  grows by its header, padding and tag, up to 40 bytes, which for the
+*  smallest of them (a 5-byte CHANNEL_SUCCESS) is four times its size. They
+*  are sealed right after our NEWKEYS, inside the dispatch of a packet that
+*  started with SSH_OBUF_RESERVE free and has used well under 1 KiB of it
+*  (the server's ECDH reply, NEWKEYS, EXT_INFO), so half the reserve is
+*  always there for them. Counted when a message is held, so that a peer
+*  who makes us hold more is disconnected then, not silently short of a
+*  reply later. */
+#define SSH_HELD_WIRE_MAX  (SSH_OBUF_RESERVE / 2)
 
 /* Our KEXINIT, kept for the exchange hash until the peer's arrives. */
 #define SSH_KEXINIT_MAX    1024
@@ -389,6 +399,7 @@ struct ssh_conn
 	*  the payload. */
 	unsigned char held[SSH_HELD_SIZE];
 	size_t        held_len;
+	size_t        held_wire;       /* their size once sealed, at most      */
 
 	/* Client authentication. */
 	int           svc;

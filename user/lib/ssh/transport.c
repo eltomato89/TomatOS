@@ -217,34 +217,45 @@ int pkt_end(ssh_conn *c, ssh_wbuf *w)
 
 	if(c->out_blocked && !kex_allowed(payload[0]))
 	{
-		if(c->held_len + 4 + w->len > SSH_HELD_SIZE)
+		if(c->held_len + 4 + w->len > SSH_HELD_SIZE ||
+		   c->held_wire + w->len + PKT_HEAD + PKT_TAIL > SSH_HELD_WIRE_MAX)
 			return conn_fail(c, SSH_E_TOOBIG);
 		put_u32(c->held + c->held_len, (uint32_t)w->len);
 		memcpy(c->held + c->held_len + 4, payload, w->len);
-		c->held_len += 4 + w->len;
+		c->held_len  += 4 + w->len;
+		c->held_wire += w->len + PKT_HEAD + PKT_TAIL;
 		return 0;
 	}
 	seal(c, w->len);
 	return 0;
 }
 
-/* After our NEWKEYS: what was held back goes out, under the new keys. */
-static void flush_held(ssh_conn *c)
+/* After our NEWKEYS: what was held back goes out, under the new keys.
+*  SSH_HELD_WIRE_MAX says why it always fits; should it ever not, the
+*  connection fails here -- a held message is a reply the peer waits for
+*  (a channel request's answer, a window adjustment), and dropping one
+*  silently would leave the peer waiting for ever on a connection that
+*  looks alive. */
+static int flush_held(ssh_conn *c)
 {
 	size_t at = 0;
+	int rc = 0;
 
-	while(at < c->held_len)
+	while(at < c->held_len && rc == 0)
 	{
 		uint32_t n = get_u32(c->held + at);
 		ssh_wbuf w;
 
 		pkt_begin(c, &w);
 		wb_bytes(&w, c->held + at + 4, n);
-		if(!w.err) seal(c, w.len);
+		if(w.err) rc = conn_fail(c, SSH_E_TOOBIG);
+		else seal(c, w.len);
 		at += 4 + n;
 	}
 	ssh_wipe(c->held, c->held_len);
-	c->held_len = 0;
+	c->held_len  = 0;
+	c->held_wire = 0;
+	return rc;
 }
 
 int conn_kex_busy(ssh_conn *c)
@@ -579,8 +590,7 @@ static int send_newkeys(ssh_conn *c)
 		wb_cstring(&w, hk_client);
 		if(!w.err) seal(c, w.len);
 	}
-	flush_held(c);
-	return 0;
+	return flush_held(c);
 }
 
 /* Client: the server's KEX_ECDH_REPLY. */
