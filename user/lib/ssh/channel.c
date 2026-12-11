@@ -133,7 +133,32 @@ static int send_close(ssh_conn *c, ssh_channel *h)
 	return send_simple(c, SSH_MSG_CHANNEL_CLOSE, h->remote_id);
 }
 
-/* Opens the window again once the program has made room for half of it. */
+/* Opens the window again once the program has made room for half of it.
+*
+*  WHEN. Not only when the program reads: the adjustment can be due while
+*  there is no room to send it, and the program may then read nothing more
+*  for a long time -- it has read everything there is, and nothing more
+*  will come, because the peer is waiting for exactly this adjustment.
+*  Bulk output does that: ssh_write() fills the output buffer down to
+*  SSH_OBUF_RESERVE, the reader of a full ring frees half a window at that
+*  very moment, and the adjustment found no room. It used to be tried only
+*  from ssh_read() with data in the ring, so it was never tried again and
+*  both sides waited for ever. Now conn_pump() tries it for every channel
+*  on every round (chan_adjust_all()), right after the output buffer was
+*  drained into the socket, so it goes as soon as there is room.
+*
+*  ROOM. 64 bytes are all a WINDOW_ADJUST takes sealed (9 bytes of payload,
+*  the header, padding and tag), so that is all it waits for. It used to
+*  wait for 64 plus SSH_OBUF_RESERVE, which is what ssh_write() leaves free
+*  -- the dispatcher's reserve is for replies to input, and input is not
+*  dispatched while the reserve is short anyway (transport.c, process()),
+*  so an adjustment eating into it delays reading, never a reply.
+*
+*  NOT DURING A KEY EXCHANGE. It would be held back in the small buffer of
+*  messages waiting for NEWKEYS (pkt_end()), and there is no hurry: the
+*  next conn_pump() after the exchange sends it. */
+#define ADJUST_ROOM 64
+
 static void maybe_adjust(ssh_conn *c, ssh_channel *h)
 {
 	size_t used = h->local_window + h->in[0].len + h->in[1].len;
@@ -143,13 +168,21 @@ static void maybe_adjust(ssh_conn *c, ssh_channel *h)
 	if(h->state != CH_OPEN || h->sent_close || h->got_close || h->got_eof)
 		return;
 	if(room < SSH_CHAN_WINDOW / 2 || c->error) return;
-	if(pkt_room(c) < 64 + SSH_OBUF_RESERVE) return;     /* later */
+	if(conn_kex_busy(c) || pkt_room(c) < ADJUST_ROOM) return;     /* later */
 
 	pkt_begin(c, &w);
 	wb_u8(&w, SSH_MSG_CHANNEL_WINDOW_ADJUST);
 	wb_u32(&w, h->remote_id);
 	wb_u32(&w, (uint32_t)room);
 	if(pkt_end(c, &w) == 0) h->local_window += (uint32_t)room;
+}
+
+void chan_adjust_all(ssh_conn *c)
+{
+	int i;
+
+	for(i = 0; i < SSH_MAX_CHANNELS; i++)
+		if(c->ch[i].state == CH_OPEN) maybe_adjust(c, &c->ch[i]);
 }
 
 /* ------------------------------------------------------------------ */
@@ -592,6 +625,9 @@ int ssh_read(ssh_conn *c, int ch, void *buf, size_t len, int stream)
 		conn_pump(c);
 		return (int)n;
 	}
+	/* Nothing to read: an adjustment that found no room before may find
+	*  some now (conn_pump() above tried too; this is the same, cheaply). */
+	maybe_adjust(c, h);
 	if(h->got_eof || h->got_close || h->state == CH_FAILED) return 0;
 	return rc < 0 ? rc : SSH_AGAIN;
 }
