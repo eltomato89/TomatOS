@@ -101,6 +101,10 @@ end does not leave its beginning done.
 There is one kind of variable, the environment: every variable is passed
 to every program.
 
+A builtin in a pipeline runs in the shell. One with something to its
+right (`export | cat`) runs last, once the programs of the pipeline are
+running, so that what reads its output is there to read it.
+
 ### The line editor
 
 On a terminal, `sh` reads lines with its own editor:
@@ -128,6 +132,14 @@ Each pipeline runs in a process group of its own (`spawnv` with
 group until the job ends. Ctrl+C typed meanwhile ends the whole pipeline,
 and only it. At the console the same works through the kernel shell, which
 ends the console's foreground group instead of `sh`.
+
+A signal on TomatOS only ever ends a program, so `sh` cannot catch Ctrl+C;
+instead it keeps `ISIG` off whenever its own group is in front, and turns
+it on only once the job's group is (unless the job has set the terminal
+up itself by then). Ctrl+C between jobs is therefore the editor's "drop
+the line", never the end of the shell. A program of a pipeline that ends
+before the next one is started takes the job's group with it; the next
+one then founds the group anew, and the terminal goes to that.
 
 A job that puts up a window -- `calc`, `files /` -- runs beside the shell:
 the prompt comes back as soon as the window is there, as at the console.
