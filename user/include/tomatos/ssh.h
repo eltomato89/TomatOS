@@ -190,7 +190,7 @@ int  ssh_pubkey_verify(const ssh_pubkey *k, const unsigned char *sig,
 *  hash returns the length written (with a NUL after it) or SSH_E_ARG when
 *  out is too small (SSH_PASSWORD_HASH_MAX always does), SSH_E_ENTROPY,
 *  SSH_E_NOMEM. check computes the hash again with the salt and parameters
-*  the string names (Argon2i or Argon2id, version 19, at most 16 MiB) and
+*  the string names (Argon2i or Argon2id, version 19, at most 4 MiB) and
 *  compares in constant time: 0 for the right password, SSH_E_DENIED for a
 *  wrong one, SSH_E_ARG for a string that is not such a hash. Both take a
 *  quarter of a second or so and 1 MiB of memory (docs/ssh.md). */

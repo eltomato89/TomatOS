@@ -51,8 +51,13 @@
 #define ARGON2_HASH       32
 /* A hash from a file is computed with the parameters it names, so the file
 *  decides how much memory a login takes. Capped, so that a broken or
-*  hostile line cannot make every login ask for more than the machine has. */
-#define ARGON2_MAX_KIB    16384
+*  hostile line cannot make every login ask for more than the machine has:
+*  sshd checks a password in each of up to four sessions at once, and
+*  four times the old cap of 16 MiB was all of a 64 MiB machine. 4 MiB
+*  each is 16 MiB for four, which leaves the desktop its room; it is four
+*  times what "sshd -P" writes, so a hash made elsewhere with somewhat
+*  stronger settings still works. */
+#define ARGON2_MAX_KIB    4096
 #define ARGON2_MAX_PASSES 64
 #define ARGON2_MAX_LANES  8
 

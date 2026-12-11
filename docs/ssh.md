@@ -351,8 +351,9 @@ identity.
 from `getentropy()`, a 32-byte hash, both in unpadded base64. A login with it costs well
 under a second under QEMU. The memory is small on purpose: a 64 MiB
 machine may check four logins at once. The
-check accepts `argon2i` and `argon2id` with up to 16 MiB, 64 passes and 8
-lanes, so a stronger hash made elsewhere works, and compares the 32 bytes
+check accepts `argon2i` and `argon2id` with up to 4 MiB, 64 passes and 8
+lanes (16 MiB for four logins at once; more would let a hash line ask for
+most of the machine), so a somewhat stronger hash made elsewhere works, and compares the 32 bytes
 in constant time. The library's `ssh_password_hash()` and
 `ssh_password_check()` (`tomatos/ssh.h`) are the two halves.
 
