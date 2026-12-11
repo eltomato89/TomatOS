@@ -34,6 +34,36 @@
 *  abort with a number attached. Signals whose default action is to do
 *  nothing are accepted and do nothing; the stop signals are refused, since
 *  nothing can stop a task and resume it later.
+*
+*  PROCESS GROUPS AND SESSIONS (v0.10). A shell on a terminal needs to end
+*  a whole pipeline when Ctrl+C is typed, and nothing else: not itself, not
+*  a program it left running beside it. So every program is in a process
+*  group, and every group in a session, the POSIX model minus everything
+*  that stops and resumes:
+*
+*    - A program the kernel starts leads a group and a session of its own.
+*      Every other one is born into its parent's, unless spawnv() says
+*      otherwise: TOS_SPAWN_PGROUP puts it into another group of the same
+*      session (pgid 0: a new one, led by itself), TOS_SPAWN_SETSID makes it
+*      the leader of a new session, with the pty on its fd 0 as that
+*      session's terminal (pty_make_ctty()). Both before it runs -- a
+*      setpgid() after spawnv() would race the child, since spawnv()
+*      returns with it running.
+*    - setpgid(), setsid() and getpgid() as POSIX has them; getsid() is not
+*      a call of its own.
+*    - kill(0, sig) signals the caller's group, kill(-g, sig) group g.
+*      kill(-1, ...), "everybody", is refused: there is one user and the
+*      kernel's own tasks have no procs, so it would mean "every program",
+*      which no program here has a reason to ask for.
+*    - waitpid(0, ...) waits for a child in the caller's group, waitpid(-g,
+*      ...) for one in group g -- the group a child was in when it ended.
+*    - A terminal ends its foreground group for Ctrl+C (pty.c, tty.c), and
+*      its session's leader and foreground group when it hangs up
+*      (sysproc_signal_group(), sysproc_signal_leader()).
+*
+*  Fields of another task's proc are read with interrupts off, as
+*  everything here; pgid and sid are written only by their own task or by
+*  a parent before the child runs.
 */
 #include <system.h>
 #include <string.h>
@@ -151,16 +181,26 @@ static void exitrec_remove(proc *self, int i)
 	memset(&self->exits[PROC_EXITREC_MAX - 1], 0, sizeof(proc_exitrec));
 }
 
-/* Takes the oldest ready record for pid (-1: for any child) out of
-*  exits[]. Interrupts off. 1 and *out filled in, or 0. */
-static int exitrec_take(proc *self, int pid, proc_exitrec *out)
+/* Whether a child pid in group pgid is one waitpid() was asked about:
+*  wpid -1 for any pid, wgrp 0 for any group. */
+static int wait_match(int wpid, int wgrp, int pid, int pgid)
+{
+	if (wpid >= 0 && pid != wpid) return 0;
+	if (wgrp > 0 && pgid != wgrp) return 0;
+	return 1;
+}
+
+/* Takes the oldest ready record for pid (-1: for any child) in group grp
+*  (0: any) out of exits[]. Interrupts off. 1 and *out filled in, or 0. */
+static int exitrec_take(proc *self, int pid, int grp, proc_exitrec *out)
 {
 	int i;
 
 	for (i = 0; i < PROC_EXITREC_MAX && self->exits[i].used; i++)
 	{
 		if (!self->exits[i].ready) continue;
-		if (pid >= 0 && self->exits[i].pid != pid) continue;
+		if (!wait_match(pid, grp, self->exits[i].pid, self->exits[i].pgid))
+			continue;
 
 		*out = self->exits[i];
 		exitrec_remove(self, i);
@@ -187,14 +227,15 @@ static void exitrec_drop(proc *self, int pid)
 /* Is there a record for pid (-1: for any child) that is not ready yet --
 *  a child that has ended and is still closing its descriptors? Interrupts
 *  off. */
-static int exitrec_closing(proc *self, int pid)
+static int exitrec_closing(proc *self, int pid, int grp)
 {
 	int i;
 
 	for (i = 0; i < PROC_EXITREC_MAX && self->exits[i].used; i++)
 	{
 		if (self->exits[i].ready) continue;
-		if (pid < 0 || self->exits[i].pid == pid) return 1;
+		if (wait_match(pid, grp, self->exits[i].pid, self->exits[i].pgid))
+			return 1;
 	}
 	return 0;
 }
@@ -291,12 +332,35 @@ static int spawn_errno(const char *path)
 	return -TOS_ENOENT;
 }
 
+/* An existing group the child is to join has to be one of the caller's
+*  session, as for setpgid(); a new group or a new session is anybody's.
+*  Checked again by nobody: between here and the child's first instruction
+*  the group could empty, and the child then founds it anew under the old
+*  number, which is harmless. */
+static int spawn_group_ok(proc *self, const tos_spawn_opts *o)
+{
+	unsigned long irq;
+	int ok;
+
+	if (!(o->flags & TOS_SPAWN_PGROUP) || o->pgid == 0) return 1;
+
+	irq = sysproc_irq_save();
+	ok = sysproc_pgrp_alive(o->pgid, self->sid);
+	sysproc_irq_restore(irq);
+	return ok;
+}
+
 /* spawnv(path, argv, envp, tos_spawn_opts *opts) -> pid
 *
 *  argv NULL, or empty, gives the program its own file name as argv[0];
 *  envp NULL gives it the default environment and an empty envp none at
 *  all. opts NULL inherits 0, 1 and 2. The child runs at normal priority,
-*  whatever the parent's, and it is running when the call returns. */
+*  whatever the parent's, and it is running when the call returns.
+*
+*  opts->flags: TOS_SPAWN_PGROUP puts the child into group opts->pgid (0:
+*  a new one it leads), TOS_SPAWN_SETSID makes it lead a new session whose
+*  controlling terminal is the pty it gets as fd 0, if it is one. Never
+*  both. See the head of this file. */
 int sys_spawnv(struct regs *r)
 {
 	unsigned long irq;
@@ -310,6 +374,7 @@ int sys_spawnv(struct regs *r)
 	uint32_t used;
 	char *path;
 	proc *self;
+	proc *child;
 	int32_t fd;
 	int argc;
 	int envc;
@@ -372,8 +437,13 @@ int sys_spawnv(struct regs *r)
 		                        sizeof(b->opts) -
 		                        __builtin_offsetof(tos_spawn_opts, pgid)) != 0)
 			rc = -TOS_EFAULT;
-		else if (b->opts.flags != 0)
-			rc = -TOS_EINVAL;     /* process groups: not yet (v0.10, stream B) */
+		else if ((b->opts.flags & ~(uint32_t)TOS_SPAWN_ALL) != 0 ||
+		         (b->opts.flags & TOS_SPAWN_ALL) == TOS_SPAWN_ALL ||
+		         ((b->opts.flags & TOS_SPAWN_PGROUP) &&
+		          (b->opts.pgid < 0 || b->opts.pgid >= MAX_TASKS)))
+			rc = -TOS_EINVAL;
+		else if (!spawn_group_ok(self, &b->opts))
+			rc = -TOS_EPERM;
 		else
 		{
 			opts = &b->opts;
@@ -404,6 +474,16 @@ int sys_spawnv(struct regs *r)
 	{
 		task_nokill_end();
 		return spawn_errno(path);
+	}
+
+	/* The new session's terminal, while the child is still suspended:
+	*  the first thing a login shell does may be to ask who is in front. */
+	if (opts != 0 && (opts->flags & TOS_SPAWN_SETSID))
+	{
+		irq = sysproc_irq_save();
+		child = proc_of(pid);
+		if (child != 0) pty_make_ctty(child->fd[0], pid, pid);
+		sysproc_irq_restore(irq);
 	}
 
 	irq = sysproc_irq_save();
@@ -548,9 +628,10 @@ void sysproc_task_gone(proc *p)
 	if (chan != 0) task_wake(chan);
 }
 
-/* Whether self has a child -- pid, or any for -1 -- that has not ended yet,
-*  or has ended and is still closing its descriptors. Interrupts off. */
-static int sysproc_has_child(proc *self, int pid)
+/* Whether self has a child -- pid, or any for -1, in group grp or any for
+*  0 -- that has not ended yet, or has ended and is still closing its
+*  descriptors. Interrupts off. */
+static int sysproc_has_child(proc *self, int pid, int grp)
 {
 	sysproc_slot *s;
 	proc *c;
@@ -559,7 +640,7 @@ static int sysproc_has_child(proc *self, int pid)
 	int i;
 
 	/* Ended, recorded, and not ready for waitpid() yet. */
-	if (exitrec_closing(self, pid)) return 1;
+	if (exitrec_closing(self, pid, grp)) return 1;
 
 	first = (pid >= 0) ? pid : 0;
 	last  = (pid >= 0) ? pid : MAX_TASKS - 1;
@@ -568,9 +649,11 @@ static int sysproc_has_child(proc *self, int pid)
 	{
 		if (i == self->pid) continue;
 
-		/* Started by spawnv(), not recorded yet. */
+		/* Started by spawnv(), not recorded yet. A group is a proc's,
+		*  and between spawnv() and the record the child always has one,
+		*  so a question about a group is answered below. */
 		s = &slots[i];
-		if (s->pending && s->parent == self->pid &&
+		if (grp == 0 && s->pending && s->parent == self->pid &&
 		    s->parent_gen == self->gen && s->gen == taskmgr_task_gen(i))
 			return 1;
 
@@ -579,7 +662,8 @@ static int sysproc_has_child(proc *self, int pid)
 		*  is retired, so this asks nothing of how the child was started
 		*  and costs nothing to keep. */
 		c = proc_of(i);
-		if (c != 0 && c->parent == self->pid && c->parent_gen == self->gen)
+		if (c != 0 && c->parent == self->pid && c->parent_gen == self->gen &&
+		    (grp == 0 || c->pgid == grp))
 			return 1;
 	}
 	return 0;
@@ -588,9 +672,8 @@ static int sysproc_has_child(proc *self, int pid)
 /* waitpid(pid, int *status, options) -> pid, 0 with WNOHANG and nothing
 *  yet, -TOS_ECHILD when there is nothing to wait for.
 *
-*  pid > 0 waits for that child, -1 for any. There are no process groups,
-*  so 0 -- "any in my group" -- is any child, and a group below -1 has no
-*  members. */
+*  pid > 0 waits for that child, -1 for any, 0 for any in the caller's
+*  process group, below -1 for any in group -pid. */
 int sys_waitpid(struct regs *r)
 {
 	proc_exitrec rec;
@@ -598,6 +681,7 @@ int sys_waitpid(struct regs *r)
 	uint32_t ustatus;
 	proc *self;
 	int want;
+	int grp;
 	int opts;
 
 	want    = (int)r->ebx;
@@ -605,9 +689,7 @@ int sys_waitpid(struct regs *r)
 	opts    = (int)r->edx;
 
 	if (opts & ~TOS_WNOHANG) return -TOS_EINVAL;
-	if (want < -1) return -TOS_ECHILD;
-	if (want == 0) want = -1;
-	if (want >= MAX_TASKS) return -TOS_ECHILD;
+	if (want >= MAX_TASKS || want <= -MAX_TASKS) return -TOS_ECHILD;
 
 	if (ustatus != 0 && !user_range_ok(ustatus, sizeof(int32_t), 1))
 		return -TOS_EFAULT;
@@ -615,11 +697,24 @@ int sys_waitpid(struct regs *r)
 	self = proc_self();
 	if (self == 0) return -TOS_ECHILD;
 
+	/* Which children: want a pid or -1, grp a group or 0. */
+	grp = 0;
+	if (want == 0)
+	{
+		grp  = self->pgid;
+		want = -1;
+	}
+	else if (want < -1)
+	{
+		grp  = -want;
+		want = -1;
+	}
+
 	for (;;)
 	{
 		irq = sysproc_irq_save();
 
-		if (exitrec_take(self, want, &rec))
+		if (exitrec_take(self, want, grp, &rec))
 		{
 			sysproc_irq_restore(irq);
 			if (ustatus != 0)
@@ -627,7 +722,7 @@ int sys_waitpid(struct regs *r)
 			return rec.pid;
 		}
 
-		if (!sysproc_has_child(self, want))
+		if (!sysproc_has_child(self, want, grp))
 		{
 			sysproc_irq_restore(irq);
 			return -TOS_ECHILD;

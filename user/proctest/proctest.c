@@ -339,10 +339,19 @@ static void test_spawn_errors(void)
 	rc = tos_spawnv(SELF, 0, 0, &opts);
 	check(rc == -TOS_EBADF, "spawnv() handing over a closed descriptor", rc);
 
+	/* Flags 1 and 2 are the process group and the session since v0.10
+	*  (ptytest checks them); a bit beyond them is still refused, and so
+	*  is asking for both at once. */
 	opts.fd_in = -1;
-	opts.flags = 1;
+	opts.flags = 0x80;
+	opts.pgid  = 0;
 	rc = tos_spawnv(SELF, 0, 0, &opts);
 	check(rc == -TOS_EINVAL, "spawnv() with unknown flags", rc);
+
+	opts.flags = TOS_SPAWN_PGROUP | TOS_SPAWN_SETSID;
+	rc = tos_spawnv(SELF, 0, 0, &opts);
+	check(rc == -TOS_EINVAL, "spawnv() with a group and a session", rc);
+	opts.flags = 0;
 
 	for (i = 0; i < TOS_ARGV_MAX + 1; i++) many[i] = "x";
 	many[TOS_ARGV_MAX + 1] = 0;

@@ -807,6 +807,8 @@ typedef struct
 #define TOS_KI_TASK_ZOMBIE    5
 
 #define TOS_KI_TASK_USER     0x01  /* runs in ring 3 with a space of its own */
+#define TOS_KI_TASK_WINDOW   0x02  /* has a window, or the screen (v0.10): a
+                                      shell lets such a program run beside it */
 
 typedef struct
 {

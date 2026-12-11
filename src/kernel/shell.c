@@ -36,6 +36,7 @@
 #include <config.h>
 
 #include <proc.h>
+#include <tty.h>
 #include <shell.h>
 
 /* --- programs on the disk ------------------------------------------------
@@ -405,6 +406,7 @@ static const char *run_arguments(char *cmd)
 *  is all the prompt can be late by. */
 static void run_wait(int pid, const char *name)
 {
+	int fg;
 	int start;
 	int state;
 	int elapsed;
@@ -453,14 +455,33 @@ static void run_wait(int pid, const char *name)
 
 		if(console_interrupted())
 		{
+			/* A shell of its own on the console (/BIN/SH.ELF) names the
+			   group of the job it runs as the console's foreground group
+			   (TIOCSPGRP). Then Ctrl+C is for that job, as on any Unix
+			   terminal: the group ends, the shell this one started goes
+			   on, and so does this wait. With nobody named -- every
+			   program that is not a shell -- it is what it always was. */
+			fg = tty_console_fg();
+			if(fg > 0 && fg != pid)
+			{
+				sysproc_signal_group(fg, TOS_SIGINT);
+				shell_irq_restore(flags);
+				continue;
+			}
 			shell_irq_restore(flags);
 			taskmgr_task_kill(pid, 0, "Interrupted with Ctrl+C");
 			printf("^C\n");
 			return;
 		}
 
+		/* A program that made the console its own -- a shell of its own,
+		   an editor -- is what the user is doing here, and the prompt
+		   coming back into it would be two shells reading one keyboard.
+		   It gets all the time it wants (tty_console_claimed()). */
 		elapsed = timer_get_ticks() - start;
-		if(elapsed >= RUN_WAIT_MS || elapsed < 0)
+		if(elapsed >= RUN_WAIT_MS && tty_console_claimed(pid))
+			start = timer_get_ticks();
+		else if(elapsed >= RUN_WAIT_MS || elapsed < 0)
 		{
 			shell_irq_restore(flags);
 			break;
