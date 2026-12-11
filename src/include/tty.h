@@ -60,7 +60,9 @@ extern void console_set_isig(int on);
 /* What the line discipline holds: the line being edited, or in raw mode the
 *  keys not read yet. Linux keeps four kilobytes; a line on this console is
 *  a command or an answer, and half a kilobyte is six lines of a 1920 pixel
-*  wide screen. A canonical line keeps one byte free for its newline. */
+*  wide screen. A canonical line keeps one byte free for its newline --
+*  except one that raw mode filled before the switch to canonical, which
+*  tty.c ends without it. Nothing ever writes buf[TTY_BUF_MAX]. */
 #define TTY_BUF_MAX   512
 
 typedef struct tty tty;

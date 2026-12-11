@@ -8,7 +8,8 @@
 *              poll(), and a child's output read until it ends
 *    pty       slave to master through ONLCR, master to slave through the
 *              line discipline (echo, Backspace as ^?), raw mode with ISIG
-*              off, TIOCSWINSZ on the master seen on the slave, EAGAIN
+*              off, TIOCSWINSZ on the master seen on the slave, EAGAIN, a
+*              raw buffer filled to the end and then ended as a line
 *    groups    getpgid(), a child put into a group of its own by spawnv(),
 *              kill() of the whole group, waitpid() of the group
 *    Ctrl+C    a child started as a session on the pty (TOS_SPAWN_SETSID) is
@@ -180,6 +181,48 @@ static void test_pipe(void)
 
 /* ------------------------------------------------------------------ */
 
+/* A raw buffer filled to the last byte, then canonical mode, then Enter:
+*  the line discipline once wrote that newline one byte past its buffer,
+*  over its own count. The line ends without it now -- 512 bytes, all of
+*  them the ones written -- and the next line is an ordinary one. t is the
+*  canonical mode to go back to. */
+static void test_full_line(int m, int s, const tos_termios *t)
+{
+	static char big[600];
+	tos_termios raw;
+	char buf[64];
+	int bad;
+	int n;
+	int i;
+
+	raw = *t;
+	raw.lflag &= ~(uint32_t)(TOS_ICANON | TOS_ECHO);
+	raw.cc[TOS_VMIN] = 1;
+	raw.cc[TOS_VTIME] = 0;
+	tos_ioctl(s, TOS_TCSETS, &raw);
+
+	memset(big, 'r', 512);
+	n = tos_write(m, big, 512);
+	check(n == 512, "512 bytes into a raw pty", n);
+
+	tos_ioctl(s, TOS_TCSETS, (void *)t);
+	tos_write(m, "\r", 1);
+
+	memset(big, 0, sizeof(big));
+	n = tos_read(s, big, sizeof(big));
+	bad = 0;
+	for (i = 0; i < n && i < (int)sizeof(big); i++)
+		if (big[i] != 'r') bad++;
+	check(n == 512 && bad == 0,
+	      "a full raw buffer, canonical, Enter: the 512 bytes", n);
+
+	tos_write(m, "ok\r", 3);
+	n = tos_read(s, buf, sizeof(buf));
+	check(n == 3 && memcmp(buf, "ok\n", 3) == 0,
+	      "and the line after it is an ordinary one", n);
+	drain(m, big, sizeof(big), 200);
+}
+
 static void test_pty_io(int m, int s)
 {
 	tos_termios t;
@@ -220,6 +263,8 @@ static void test_pty_io(int m, int s)
 	check(n == 2 && buf[0] == 3 && buf[1] == 'q',
 	      "raw with ISIG off: Ctrl+C is a byte", n);
 	tos_ioctl(s, TOS_TCSETS, &t);
+
+	test_full_line(m, s, &t);
 
 	ws.cols = 100;
 	ws.rows = 30;
