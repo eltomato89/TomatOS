@@ -557,6 +557,13 @@ int main(int argc, char **argv)
 	*  not the console is on the screen. */
 	printf("gui: desktop up %dx%dx%lu\n", scr_w, scr_h, gfx_screen()->bpp);
 
+	/* The kernel takes this program for the desktop at its first
+	*  tos_wm_poll(), which clients_pump() makes. That has to come before
+	*  the welcome window is started: a window opened while no desktop is
+	*  adopted is told TOS_EV_DESKTOP_GONE at once, and welcome quits with
+	*  "there is no desktop" -- which a fast enough start did, once in CI. */
+	clients_pump();
+
 	/* After the first frame, so that nothing the welcome window costs
 	*  delays it; its window arrives through clients_pump() like any. */
 	if(!with_term)
