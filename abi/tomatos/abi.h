@@ -430,6 +430,7 @@ typedef struct
 #define TOS_ECHOK       0x0020
 #define TOS_ECHONL      0x0040
 #define TOS_NOFLSH      0x0080
+#define TOS_ECHOCTL     0x0200   /* echo ^C for VINTR (a pty's default)      */
 #define TOS_IEXTEN      0x8000
 /* c_cc */
 #define TOS_VINTR            0

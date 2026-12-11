@@ -9,7 +9,10 @@
 *    proc.c      the descriptor calls every kind shares
 *    sysfile.c   paths: open, stat, mkdir, rmdir, unlink, rename, chdir
 *    syspoll.c   poll
-*    sysproc.c   spawnv, waitpid, kill, getppid, clocks, nanosleep
+*    sysproc.c   spawnv, waitpid, kill, getppid, clocks, nanosleep,
+*                process groups and sessions
+*    pipe.c      pipe
+*    pty.c       openpty
 *    syssock.c   sockets
 *    syswin.c    windows
 *
@@ -56,6 +59,15 @@ extern int sys_kill(struct regs *r);
 extern int sys_getppid(struct regs *r);
 extern int sys_clock_gettime(struct regs *r);
 extern int sys_nanosleep(struct regs *r);
+extern int sys_setpgid(struct regs *r);
+extern int sys_setsid(struct regs *r);
+extern int sys_getpgid(struct regs *r);
+
+/* pipe.c */
+extern int sys_pipe(struct regs *r);
+
+/* pty.c */
+extern int sys_openpty(struct regs *r);
 
 /* syssock.c */
 extern int sys_socket(struct regs *r);

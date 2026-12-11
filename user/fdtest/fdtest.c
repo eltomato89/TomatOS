@@ -95,8 +95,10 @@ static void test_bad_arguments(void)
 	rc = tos_syscall0(127);
 	check(rc == -TOS_ENOSYS, "call 127 has no handler", rc);
 
-	rc = tos_syscall0(TOS_SYS_PIPE);
-	check(rc == -TOS_ENOSYS, "pipe is reserved", rc);
+	/* pipe() was a reserved number until v0.10; now it is a call, and it
+	*  checks where it writes like any other (ptytest has the rest). */
+	rc = tos_pipe((int32_t *)KERNEL_ADDR, 0);
+	check(rc == -TOS_EFAULT, "pipe into a kernel address", rc);
 }
 
 static void test_dup(void)

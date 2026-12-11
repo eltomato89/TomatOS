@@ -24,7 +24,8 @@
 *    kfile_ops       what a kind of kfile can do. One table per kind, owned
 *                    by the file that implements the kind: sysfile.c for
 *                    files and directories, fdcon.c for the console,
-*                    syssock.c for sockets, syswin.c for windows.
+*                    syssock.c for sockets, syswin.c for windows, pipe.c
+*                    for pipes, pty.c for both ends of a pseudo-terminal.
 *
 *  RULES every kind follows -- written down here because each kind lives in
 *  a file of its own and all of them meet in the same table:
@@ -77,6 +78,8 @@
 #define KF_CONSOLE   3
 #define KF_SOCKET    4
 #define KF_WINDOW    5
+#define KF_PIPE      6
+#define KF_PTY       7      /* either end; pty.c tells them apart     */
 
 typedef struct kfile kfile;
 
@@ -128,6 +131,7 @@ typedef struct
 	int      pid;
 	uint32_t gen;
 	int      status;            /* TOS_W_EXITCODE() or TOS_W_SIGNALED()  */
+	int      pgid;              /* its process group, for waitpid(0 / -g) */
 	int      used;
 	int      ready;             /* the child's descriptors are closed    */
 } proc_exitrec;
@@ -146,6 +150,14 @@ typedef struct proc
 	uint32_t     gen;           /* the slot's generation at creation     */
 	int          parent;        /* -1: started by the kernel (the shell) */
 	uint32_t     parent_gen;
+
+	/* The process group and the session (sysproc.c, docs/processes.md).
+	*  A program the kernel starts leads both; every other one is born
+	*  into its parent's, unless spawnv() was told otherwise. Read by
+	*  other tasks with interrupts off, written only by the task itself
+	*  (setpgid(), setsid()) or by its parent before it runs. */
+	int          pgid;
+	int          sid;
 
 	kfile       *fd[TOS_OPEN_MAX];
 	uint8_t      fdflags[TOS_OPEN_MAX];
@@ -274,6 +286,29 @@ extern void sysproc_task_gone(proc *p);
 
 /* tty.c: undo terminal settings the program made. */
 extern void tty_task_gone(int pid);
+
+/* --- process groups and sessions (sysproc.c) ------------------------------ */
+
+/* Whether a running program is in group pgid (and, sid >= 0, in session
+*  sid); whether any is in session sid. Interrupts off. */
+extern int  sysproc_pgrp_alive(int pgid, int sid);
+extern int  sysproc_session_alive(int sid);
+
+/* Ends every program in group pgid -- or, for the second, the session
+*  sid's leader -- with sig, as kill() would. For a terminal, which sends
+*  them from inside its line discipline: interrupts off, and nothing waits.
+*  The calling task is never one of them: it is in the middle of a system
+*  call that may yet block, and a wait would make an aborted task runnable
+*  again. kill() ends its caller itself, last. Answers how many there were,
+*  the caller included when it is one. */
+extern int  sysproc_signal_group(int pgid, int sig);
+extern int  sysproc_signal_leader(int sid, int sig);
+
+/* --- pseudo-terminals ------------------------------------------------------ */
+
+/* pty.c: if f is a pty's slave, it becomes session sid's controlling
+*  terminal with pgrp in front -- spawnv()'s TOS_SPAWN_SETSID. */
+extern void pty_make_ctty(kfile *f, int sid, int pgrp);
 
 /* syswin.c: anything window related the program held that is not a
 *  descriptor -- in particular, being the desktop. */

@@ -2085,6 +2085,10 @@ static syscall_fn syscall_table[SYSCALL_MAX] =
 	[TOS_SYS_FCNTL]         = sys_fd_fcntl,
 	[TOS_SYS_IOCTL]         = sys_fd_ioctl,
 	[TOS_SYS_POLL]          = sys_poll,
+	[TOS_SYS_PIPE]          = sys_pipe,        /* pipe.c */
+	[TOS_SYS_OPENPTY]       = sys_openpty,     /* pty.c  */
+	[TOS_SYS_SETPGID]       = sys_setpgid,
+	[TOS_SYS_SETSID]        = sys_setsid,
 
 	/* processes and time: sysproc.c */
 	[TOS_SYS_SPAWNV]        = sys_spawnv,

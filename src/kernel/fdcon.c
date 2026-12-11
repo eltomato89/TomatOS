@@ -9,7 +9,9 @@
 *  the calls.
 *
 *  There is no state per kfile: the console is one, and every program's 0,
-*  1 and 2 lead to it. obj is unused.
+*  1 and 2 lead to it. obj is unused. Its line discipline is the console's
+*  instance of struct tty (tty_console()), the same code every pty's slave
+*  runs on an instance of its own.
 */
 #include <system.h>
 #include <stdio.h>
@@ -65,17 +67,33 @@ static int con_stat(kfile *f, tos_stat *st)
 	return 0;
 }
 
+static int con_read(kfile *f, void *ubuf, uint32_t len)
+{
+	return tty_read(tty_console(), f, ubuf, len);
+}
+
+static int con_ioctl(kfile *f, uint32_t request, uint32_t arg)
+{
+	return tty_ioctl(tty_console(), f, request, arg);
+}
+
+/* Output is never held back, so the console is always writable. */
+static int con_poll(kfile *f, int events, const void **chan)
+{
+	return tty_poll(tty_console(), f, events, chan) | TOS_POLLOUT;
+}
+
 static const kfile_ops fdcon_ops =
 {
-	tty_read,       /* read     */
+	con_read,       /* read     */
 	con_write,      /* write    */
 	0,              /* lseek    */
 	con_stat,       /* stat     */
 	0,              /* getdents */
 	0,              /* truncate */
 	0,              /* fsync    */
-	tty_ioctl,      /* ioctl    */
-	tty_poll,       /* poll     */
+	con_ioctl,      /* ioctl    */
+	con_poll,       /* poll     */
 	0               /* release  */
 };
 
