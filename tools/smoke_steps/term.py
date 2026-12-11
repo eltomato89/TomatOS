@@ -1,4 +1,5 @@
-"""Smoke steps for pipes, pseudo-terminals, process groups and the shell (v0.10).
+"""Smoke steps for pipes, pseudo-terminals, process groups, the shell and
+the Terminal (v0.10).
 
 ptytest is typed at the console like any command and prints "ptytest: OK"
 when every check held: it drives a pty's master itself, so it needs no keys.
@@ -11,6 +12,12 @@ foreground group is the job's, so the kernel shell ends the job and not
 the shell (run_wait() and tty_console_fg()), and the shell's prompt comes
 back. "exit" gives the console back to the kernel shell.
 
+In the Terminal (desktop): the up arrow brings the last line back -- a key
+without a character, from the keyboard through the desktop to the window,
+which sends ESC [ A down the pty to sh's line editor -- and Tab completes
+"hell" to "hello". Then termtest draws its pattern, asks the Terminal where
+the cursor is, and the window is photographed (termtest.png).
+
 The words are spelt so that what the shell prints is not what was typed:
 'to""ma""to' is echoed as typed and prints tomato, so the needle "tomato"
 can only be the output.
@@ -18,6 +25,7 @@ can only be the output.
 
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _keys  # noqa: E402
@@ -79,3 +87,36 @@ def console_session(ctx):
     ctx.expect("the kernel shell's prompt after sh exited", ctx.prompt, since)
     ctx.report("sh exit", "back to the kernel shell")
 
+
+def desktop(ctx):
+    # The history, with the up arrow.
+    since = _keys.run(ctx, "echo hi\"\"story", ["history"],
+                      what="echo typed into sh in the Terminal")
+    since = ctx.mark()
+    ctx.monitor.command("sendkey up", settle=0.1)
+    ctx.monitor.command("sendkey ret", settle=0.1)
+    ctx.expect("the line the up arrow brought back to run again", "history",
+               since)
+    ctx.expect("sh's prompt after the line from the history", ctx.prompt,
+               since)
+    ctx.report("term up arrow", "the history")
+
+    # Tab completion.
+    since = ctx.mark()
+    for key in ("h", "e", "l", "l", "tab", "ret"):
+        ctx.monitor.command("sendkey " + key, settle=0.1)
+    ctx.expect("\"hell\" and Tab to run hello", "Goodbye - exiting with "
+               "status 42.", since)
+    ctx.expect("sh's prompt after hello", ctx.prompt, since)
+    ctx.report("term tab", "hell -> hello")
+
+    # The picture.
+    since = _keys.run(ctx, "termtest", ["termtest: cursor at 5,10",
+                                        "termtest: OK"],
+                      what="termtest in the Terminal")
+    time.sleep(1.0)
+    shot = os.path.join(ctx.outdir, "termtest.png")
+    if ctx.monitor.screenshot_png(shot):
+        ctx.report("termtest", shot)
+    else:
+        ctx.report("termtest", "drawn")

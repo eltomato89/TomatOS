@@ -154,6 +154,10 @@ DESKTOP_UP = "gui: desktop up"
 #    which proves both the way back and that the shell noticed it.
 PROMPT = "@TomatOS>"
 
+# What the Terminal (/BIN/TERM.ELF, libtk) says once its window is up; its
+# shell's prompt comes after it. See expect_terminal() below.
+TERM_UP = "term: window up"
+
 # 8. The address. A kernel task asks for one by DHCP as soon as the card is
 #    up (net_dhcp_task() in src/kernel/main.c) and says so in one line --
 #    QEMU's user network always hands out the same lease, so the line is
@@ -692,6 +696,9 @@ class StepContext(object):
               may still change (mtools) and after_exit() reads back
     mode      "ide" or "usb", the --boot the test runs with
     prompt    the shell's prompt text
+    expect_terminal(since)
+              wait for the Terminal "gui -t" opened after since, and for
+              its shell's prompt; returns the log
     failure   StepFailure, to raise without importing this script
     """
 
@@ -1279,6 +1286,23 @@ def main():
                 monitor.screendump(shot_path)
             fail(reason, log_text, shot_path if os.path.exists(shot_path) else None)
 
+        def expect_terminal(since):
+            """The Terminal that "gui -t" opens, and its shell's prompt.
+
+            The kernel shell prints its own prompt the moment the desktop
+            has the screen, so that prompt says nothing about the Terminal:
+            the one that counts is the first after the Terminal said its
+            window is up -- sh's, copied to the console by "term -l".
+            """
+            log_text = expect("the Terminal's window (/BIN/TERM.ELF) after "
+                              "\"gui -t\"", TERM_UP, since=since)
+            at = log_text.index(TERM_UP, since)
+            return expect("the prompt of the shell in the Terminal (sh on "
+                          "a pty, copied to the console by term -l)",
+                          PROMPT, since=at)
+
+        context.expect_terminal = expect_terminal
+
         # --- the boot ---------------------------------------------------
         for label, needle in (("kernel banner", BANNER),
                               ("shell banner", SHELL_BANNER)):
@@ -1446,19 +1470,21 @@ def main():
 
         # --- the Terminal ----------------------------------------------
         #
-        # The desktop again, this time with its Terminal open in front
-        # ("gui -t"), and the same shell driven through it: every key below
-        # goes to the desktop, which hands it to the console with
-        # con_write(), and every line asserted on is the shell's own output
-        # on COM1 -- the same bytes the window reads with con_read(). The
-        # screenshot is the evidence that the window shows them.
+        # The desktop again, this time with a Terminal open in front
+        # ("gui -t"): /BIN/TERM.ELF, with /BIN/SH.ELF on a pseudo-terminal
+        # (v0.10). Every key below goes to the desktop, which hands it to the
+        # Terminal's window, which writes it to the pty; every line asserted
+        # on is what the shell and its programs wrote to the pty, which the
+        # Terminal started with -l copies to the console and so to COM1. The
+        # screenshot is the evidence that the window shows it.
         mark = len(text)
         monitor.type_line("gui -t")
         expect("the desktop to come up again for the Terminal", DESKTOP_UP,
                since=mark)
-        text = expect("the shell's prompt beside the desktop -- run_wait() "
-                      "lets a program that has the screen run on its own",
-                      PROMPT, since=mark)
+        expect("the kernel shell's prompt beside the desktop -- run_wait() "
+               "lets a program that has the screen run on its own",
+               PROMPT, since=mark)
+        text = expect_terminal(mark)
         print("  ok      : %-14s %.1f s" % ("gui -t", time.time() - started))
 
         # The window reads the console on the desktop's next turn; a moment
@@ -1493,8 +1519,9 @@ def main():
                       "fetch: connected", since=mark)
         stopped = time.time()
         monitor.command("sendkey ctrl-c", settle=0.1)
-        text = expect("^C from the shell after Ctrl+C in the Terminal", "^C",
-                      since=mark)
+        text = expect("^C in the Terminal after Ctrl+C -- the pty ends "
+                      "the job in front, and sh says so (fetch has echo "
+                      "off, so the pty itself does not)", "^C", since=mark)
         text = expect("the prompt after Ctrl+C stopped fetch", PROMPT,
                       since=mark)
         print("  ok      : %-14s %.1f s after the key"

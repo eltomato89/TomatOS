@@ -110,9 +110,12 @@ extern tos_strtab desk_str;
 /* ------------------------------------------------------------------ */
 
 /* The desktop's own windows. Until v0.9 there were seven, one per app;
-*  now the apps are programs, and the Terminal -- which shows the console
+*  now the apps are programs, and the Console -- which shows the console
 *  the desktop runs beside -- is the only window whose contents the
-*  desktop draws itself. */
+*  desktop draws itself. It was the Terminal until v0.10, when the
+*  Terminal became a program of its own (/BIN/TERM.ELF, a shell on a
+*  pty); it is still APP_TERM here, and still reached from the tomato
+*  menu. */
 enum
 {
 	APP_TERM,
@@ -194,6 +197,9 @@ extern int  apps_terminal_first(void);   /* DESKTOP.CFG terminal = yes    */
 extern int  apps_find(const char *id);   /* index, loading it if need be  */
 extern void apps_open(int i, const char *arg);
 extern void apps_open_id(const char *id, const char *arg);
+/* Starts another copy whether or not one has a window: a second
+*  Terminal. */
+extern void apps_new(int i, const char *arg);
 extern int  apps_bind(int pid);
 extern int  apps_running(int i);         /* it has a window                */
 extern int  apps_starting(int i);
@@ -338,7 +344,8 @@ enum
 	ACT_NONE,
 	ACT_ABOUT,
 	ACT_CONSOLE,
-	ACT_TERM,
+	ACT_TERM,            /* a new Terminal window (/BIN/TERM.ELF)        */
+	ACT_CONSOLE_VIEW,    /* the console's own output, in the desktop    */
 	ACT_QUIT_APP,
 	ACT_CLOSE,
 	ACT_OPEN_DISK,

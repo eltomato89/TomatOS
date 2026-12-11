@@ -6,18 +6,23 @@
 *  ------------------------------------------------------------------------
 *  The apps are programs
 *  ------------------------------------------------------------------------
-*  Since v0.9 every app but the Terminal is a program of its own in /BIN
-*  -- files, calc, clock, activity, about, welcome -- with a window from
+*  Since v0.9 every app is a program of its own in /BIN -- files, calc,
+*  clock, activity, about, welcome, and since v0.10 the Terminal (term,
+*  a shell on a pseudo-terminal) -- with a window from
 *  the kernel, which this program shows like any other program's
 *  (clients.c). The dock and the menus start them, or bring the window of
 *  one already running to the front (apps.c). They end when the desktop
 *  does: the kernel tells every window's program that the desktop is gone,
 *  and libtk's loop takes that as its cue (tomatos/tk.h).
 *
-*  The desktop starts the welcome window when it comes up, or opens the
-*  Terminal instead when it is asked to with -t or "terminal = yes" in
+*  The desktop starts the welcome window when it comes up, or a Terminal
+*  instead when it is asked to with -t or "terminal = yes" in
 *  /ETC/DESKTOP.CFG -- the smoke test types into the Terminal, and the
 *  welcome window arriving a moment later would take the keys from it.
+*  That Terminal is started with -l, so that what its shell prints is
+*  also on the console -- on COM1, where the smoke test reads it. The
+*  console's own output is still in a window of the desktop's own, the
+*  Console (app_term.c), from the tomato menu.
 *  "-l de" sets LANG for the desktop and for every program it starts.
 *
 *  ------------------------------------------------------------------------
@@ -277,6 +282,9 @@ void gui_action(int action, int arg)
 			gui_running = 0;
 			break;
 		case ACT_TERM:
+			apps_new(apps_find("term"), 0);
+			break;
+		case ACT_CONSOLE_VIEW:
 			wm_open(APP_TERM);
 			break;
 		case ACT_QUIT_APP:
@@ -550,8 +558,6 @@ int main(int argc, char **argv)
 	wm_init();
 	menu_layout();
 
-	if(with_term)
-		wm_open(APP_TERM);
 	gui_check_focus();
 
 	/* The first frame is the one case where the whole screen really is
@@ -576,7 +582,9 @@ int main(int argc, char **argv)
 
 	/* After the first frame, so that nothing the welcome window costs
 	*  delays it; its window arrives through clients_pump() like any. */
-	if(!with_term)
+	if(with_term)
+		apps_open_id("term", "-l");
+	else
 		apps_open_id("welcome", 0);
 
 	now = now_ms();

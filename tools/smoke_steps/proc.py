@@ -7,8 +7,9 @@ looked at and let go again, which nobody listens on a moment later.
 
 ttytest needs keys while it runs, so it is driven from two hooks: once at
 the console, where the keys come from the keyboard (console_session), and
-once in the desktop's Terminal, where they come through the window's queue
-(desktop). It prints "ttytest: step N: ..." before each read; the keys for
+once in the desktop's Terminal (desktop), where they come through the
+window and a pseudo-terminal's line discipline -- the same checks against
+a second kind of terminal (v0.10). It prints "ttytest: step N: ..." before each read; the keys for
 that step are typed only once the line is there, because the console holds
 a single key until somebody reads it.
 """

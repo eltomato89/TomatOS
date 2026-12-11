@@ -254,6 +254,7 @@ static void build(int t)
 			add(S(STR_DESKTOP_MI_ABOUT_TOMATOS), ACT_ABOUT, 0, 0);
 			sep();
 			add(S(STR_DESKTOP_MI_TERM), ACT_TERM, 0, 0);
+			add(S(STR_DESKTOP_MI_CONSOLE_VIEW), ACT_CONSOLE_VIEW, 0, 0);
 			add(S(STR_DESKTOP_MI_CONSOLE), ACT_CONSOLE, 0, 0);
 			break;
 

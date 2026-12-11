@@ -1,11 +1,14 @@
-/* TomatOS - gui: the Terminal's font
+/* TomatOS - libtk: the terminal font
 *  Desc: The 8x16 CP437 glyphs the kernel's framebuffer console draws with,
-*        for the Terminal window, which shows what that console prints.
+*        for the windows that show a terminal: the desktop's Console, which
+*        shows what that console prints, and the Terminal (/BIN/TERM.ELF).
 *
 *  A COPY of src/video/font8x16.c, for the reason gfxdraw.c gives for its
 *  copy of the 8x8 glyphs: this program links against the user libraries
 *  and nothing else, and reaching into src/ would make a ring 3 binary
-*  depend on a kernel object it is not built with.
+*  depend on a kernel object it is not built with. It lived in the desktop
+*  until v0.10; in libtk, the archive both link, a program that never draws
+*  a terminal does not carry it.
 *
 *  src/video/font8x16.c REMAINS THE AUTHORITY. Its glyphs carry a picture of
 *  themselves in the comment above each, and the picture is what to fix when
@@ -14,16 +17,17 @@
 *  its bytes, and a change there has to be brought here the same way. The
 *  layout is the same -- one byte per row, top row first, the most
 *  significant bit leftmost -- and so is the alphabet: CP437, which is what
-*  the console prints and what the keyboard types, so the Terminal shows the
-*  very characters the console would, umlauts and box drawing included.
+*  the console prints and what the keyboard types, so a terminal window
+*  shows the very characters the console would, umlauts and box drawing
+*  included.
 *
-*  4 KiB of the desktop's module space; an anti-aliased monospace face
-*  would have cost five to ten times that for each size, and would have
-*  drawn the console's characters differently from the console.
+*  4 KiB; an anti-aliased monospace face would have cost five to ten times
+*  that for each size, and would have drawn the console's characters
+*  differently from the console.
 */
-#include "ui.h"
+#include <tomatos/tk.h>
 
-const unsigned char term_font[256][16] = {
+const unsigned char tk_font8x16[256][16] = {
 	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },  /* 00   */
 	{ 0x00, 0x00, 0x7E, 0xC3, 0xDB, 0xC3, 0xC3, 0xDB, 0xDB, 0xC3, 0xC3, 0x7E, 0x00, 0x00, 0x00, 0x00 },  /* 01   */
 	{ 0x00, 0x00, 0x7E, 0xFF, 0xDB, 0xFF, 0xFF, 0xDB, 0xDB, 0xFF, 0xFF, 0x7E, 0x00, 0x00, 0x00, 0x00 },  /* 02   */

@@ -8,7 +8,10 @@ M_WINDOW = Window
 M_HELP = Help
 MI_ABOUT_TOMATOS = About TomatOS
 MI_CONSOLE = Return to Console
-MI_TERM = Terminal
+MI_TERM = New Terminal Window
+# the window that shows the console's own output, under the desktop
+CONSOLE = Console
+MI_CONSOLE_VIEW = Console Messages
 # the name of the app in front
 MI_QUIT_APP = Quit %s
 MI_OPEN_DISK = Open Startup Disk
