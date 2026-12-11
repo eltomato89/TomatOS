@@ -1135,6 +1135,15 @@ void ssh_close(ssh_conn *c)
 	free(c);
 }
 
+void ssh_disconnect(ssh_conn *c, const char *text)
+{
+	/* A DISCONNECT may go out at any moment, a key exchange included
+	*  (RFC 4253 section 7.1 allows the transport's generic messages). */
+	if(c->error == 0)
+		conn_send_disconnect(c, SSH_DISC_BY_APPLICATION, text);
+	conn_fail(c, SSH_E_CLOSED);
+}
+
 const char *ssh_peer_version(ssh_conn *c)
 {
 	return c->v_peer;
