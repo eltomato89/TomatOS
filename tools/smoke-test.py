@@ -1583,6 +1583,15 @@ def main():
                 except subprocess.TimeoutExpired:
                     pass
         servers.close()
+        # The host sshd's log lives in sockdir, which goes now; it is the
+        # other half of every ssh step's story, so it is kept with the boot
+        # log.
+        sshd_log = getattr(servers.sshd, "log", None)
+        if sshd_log and os.path.exists(sshd_log):
+            try:
+                shutil.copyfile(sshd_log, os.path.join(outdir, "sshd.log"))
+            except OSError:
+                pass
         shutil.rmtree(sockdir, ignore_errors=True)
 
 
