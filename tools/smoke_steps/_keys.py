@@ -17,7 +17,14 @@ LAYOUTS = {
     # QWERTZ: y and z swap, and the punctuation sits elsewhere.
     "de": {" ": "spc", ".": "dot", ",": "comma", "-": "slash",
            "/": "shift-7", ":": "shift-dot", "=": "shift-0",
-           "y": "z", "z": "y"},
+           "y": "z", "z": "y",
+           # The shell's punctuation (term.py): < > and | share the 102nd
+           # key, which QEMU calls "less"; | is AltGr on it, and AltGr is
+           # the right Alt.
+           "<": "less", ">": "shift-less", "|": "alt_r-less",
+           "$": "shift-4", "\"": "shift-2", "&": "shift-6",
+           ";": "shift-comma", "'": "shift-backslash", "!": "shift-1",
+           "?": "shift-minus"},
     "us": {" ": "spc", ".": "dot", ",": "comma", "-": "minus",
            "/": "slash", ":": "shift-semicolon", "=": "equal"},
 }
