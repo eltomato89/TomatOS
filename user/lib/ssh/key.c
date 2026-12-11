@@ -804,7 +804,7 @@ int ssh_known_host(const char *path, const char *host, int port,
 {
 	char pattern[300];
 	FILE *f;
-	int no = 0, result = SSH_HOST_UNKNOWN;
+	int no = 0, other = 0, result = SSH_HOST_UNKNOWN;
 
 	host_pattern(pattern, sizeof(pattern), host, port);
 	f = fopen(path, "r");
@@ -813,7 +813,11 @@ int ssh_known_host(const char *path, const char *host, int port,
 	{
 		no++;
 		if(!known_line(kh_line, pattern, &kh_key)) continue;
-		if(kh_key.type != k->type) continue;
+		if(kh_key.type != k->type)
+		{
+			if(other == 0) other = no;
+			continue;
+		}
 		if(ssh_pubkey_equal(&kh_key, k))
 		{
 			result = SSH_HOST_KNOWN;
@@ -829,6 +833,11 @@ int ssh_known_host(const char *path, const char *host, int port,
 		}
 	}
 	fclose(f);
+	if(result == SSH_HOST_UNKNOWN && other)
+	{
+		result = SSH_HOST_OTHER;
+		if(line) *line = other;
+	}
 	return result;
 }
 
