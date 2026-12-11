@@ -598,6 +598,72 @@ static void restore_tty(void)
 	if (tty_ok) tcsetattr(0, TCSANOW, &saved_tio);
 }
 
+/* CTRL+C AND THE SHELL. A signal here only ever ends a program -- there
+*  are no handlers, and SIG_IGN changes nothing (docs/processes.md) -- so
+*  the shell cannot catch Ctrl+C; it can only make sure Ctrl+C never
+*  means it. Ctrl+C ends the terminal's foreground group when ISIG is on,
+*  so the rule is: whenever the shell's own group is in front, ISIG is
+*  off. The terminal is given to a job with ISIG still off and switched
+*  on only once the job's group is in front (give_terminal()); it is
+*  switched off again before the shell takes the terminal back
+*  (take_terminal()). Ctrl+C typed while the shell is in front is then a
+*  byte, 3, which the line editor reads as "drop this line". The old
+*  order -- the job's settings first, ISIG on, then spawn, then
+*  tcsetpgrp() -- left the length of a spawn, and after every job the
+*  time until the next prompt, in which Ctrl+C ended the shell, and with
+*  it an SSH login or the Terminal's session.
+*
+*  Without job control (a terminal that refuses tcsetpgrp()) nothing can
+*  be done: Ctrl+C there is for the shell's own group, and the job gets
+*  the plain settings as before. */
+static void shell_tty(void)
+{
+	struct termios t;
+
+	if (!tty_ok) return;
+	if (!job_control)
+	{
+		restore_tty();
+		return;
+	}
+	t = saved_tio;
+	t.c_lflag &= ~(tcflag_t)ISIG;
+	tcsetattr(0, TCSANOW, &t);
+}
+
+static int same_tio(const struct termios *a, const struct termios *b)
+{
+	return a->c_iflag == b->c_iflag && a->c_oflag == b->c_oflag &&
+	       a->c_cflag == b->c_cflag && a->c_lflag == b->c_lflag &&
+	       memcmp(a->c_cc, b->c_cc, sizeof(a->c_cc)) == 0;
+}
+
+/* The job's group in front, then ISIG on -- but only if the settings are
+*  still the shell's quiet ones: the job is already running, and one that
+*  has set its own (ssh's raw mode, a password prompt without echo) must
+*  keep them. A group that has ended already cannot be put in front; the
+*  shell then stays there, quiet, and the next program of the pipeline
+*  founds the job's group anew (run_pipeline()). */
+static void give_terminal(pid_t pgid)
+{
+	struct termios now, quiet;
+
+	if (tcsetpgrp(0, pgid) != 0) return;
+	if (tty_ok && tcgetattr(0, &now) == 0)
+	{
+		quiet = saved_tio;
+		quiet.c_lflag &= ~(tcflag_t)ISIG;
+		if (same_tio(&now, &quiet)) tcsetattr(0, TCSANOW, &saved_tio);
+	}
+}
+
+/* ISIG off first, then the shell's group in front. */
+static void take_terminal(void)
+{
+	shell_tty();
+	tcsetpgrp(0, shell_pgrp);
+}
+
 static void set_pwd(void)
 {
 	char cwd[TOS_PATH_MAX];
@@ -902,6 +968,11 @@ static int run_pipeline(struct cmd *cmds, int n)
 	int rc;
 	int i;
 	int k;
+	int ndef;
+	struct
+	{
+		int which, cmd, out, err;
+	} defer[PIPE_MAX];
 
 	status = 0;
 
@@ -939,10 +1010,12 @@ static int run_pipeline(struct cmd *cmds, int n)
 		return status;
 	}
 
-	/* The terminal's own settings for the job, whatever the editor left. */
-	restore_tty();
+	/* The terminal's own settings for the job, whatever the editor left
+	*  -- without ISIG while the shell is still in front (shell_tty()). */
+	shell_tty();
 
 	pgid = 0;
+	ndef = 0;
 	prev_rd = -1;
 	for (i = 0; i < n; i++) pids[i] = -1;
 
@@ -988,12 +1061,27 @@ static int run_pipeline(struct cmd *cmds, int n)
 			status = 1;
 		else if (c->argc == 0)
 			status = 0;
-		else if ((which = find_builtin(c->argv[0])) >= 0)
+		else if ((which = find_builtin(c->argv[0])) >= 0 && i + 1 < n)
 		{
-			/* A builtin in a pipeline runs in the shell, with the pipe as
-			*  its output, and to the end: what is to its right is not
-			*  started yet, so a builtin that writes more than a pipe holds
-			*  would wait for ever. None of them does. */
+			/* A builtin with something to its right runs in the shell,
+			*  but last: its output is a pipe, and what reads the pipe is
+			*  not started yet. Run now, a builtin writing more than the
+			*  pipe's 4 KiB ("export | cat" with a big environment) waited
+			*  for a reader that would never come -- the shell itself was
+			*  the one to start it. So it keeps its descriptors and runs
+			*  once every program of the pipeline is running; its status
+			*  is not the pipeline's, which is the last command's. */
+			defer[ndef].which = which;
+			defer[ndef].cmd   = i;
+			defer[ndef].out   = fds[1];
+			defer[ndef].err   = fds[2];
+			ndef++;
+			fds[1] = fds[2] = -1;
+			status = 0;
+		}
+		else if (which >= 0)
+		{
+			/* The last command: its output is not a pipe of ours. */
 			status = run_builtin(which, c, fds[1] >= 0 ? fds[1] : 1,
 			                     c->err_to_out ? (fds[1] >= 0 ? fds[1] : 1) :
 			                     (fds[2] >= 0 ? fds[2] : 2));
@@ -1015,6 +1103,17 @@ static int run_pipeline(struct cmd *cmds, int n)
 				o.pgid  = (int32_t)pgid;
 			}
 			rc = tos_spawnv(path, c->argv, environ, &o);
+			if (rc == -EPERM && job_control && pgid != 0)
+			{
+				/* The group is gone: every program in it has ended
+				*  already ("ls | cat", and ls was quick), and the kernel
+				*  lets nobody join a group that no longer exists. This one
+				*  founds a new group instead, which becomes the job's --
+				*  the old one has nobody left in it for Ctrl+C to end. */
+				o.pgid = 0;
+				pgid = 0;
+				rc = tos_spawnv(path, c->argv, environ, &o);
+			}
 			status = 126;
 			if (rc < 0)
 				say(2, "sh: %s: %s\n", c->argv[0], strerror(-rc));
@@ -1024,7 +1123,7 @@ static int run_pipeline(struct cmd *cmds, int n)
 				if (job_control && pgid == 0)
 				{
 					pgid = (pid_t)rc;
-					tcsetpgrp(0, pgid);
+					give_terminal(pgid);
 				}
 			}
 		}
@@ -1036,6 +1135,20 @@ static int run_pipeline(struct cmd *cmds, int n)
 	}
 	close_fd(&prev_rd);
 
+	/* The builtins that were waiting for their readers. A reader that
+	*  has ended already makes their writes fail (EPIPE), which put()
+	*  takes as the end. */
+	for (k = 0; k < ndef; k++)
+	{
+		struct cmd *c = &cmds[defer[k].cmd];
+		int out = defer[k].out >= 0 ? defer[k].out : 1;
+
+		run_builtin(defer[k].which, c, out,
+		            c->err_to_out ? out : (defer[k].err >= 0 ? defer[k].err : 2));
+		close_fd(&defer[k].out);
+		close_fd(&defer[k].err);
+	}
+
 	k = 0;
 	for (i = 0; i < n; i++)
 		if (pids[i] > 0) k++;
@@ -1043,7 +1156,7 @@ static int run_pipeline(struct cmd *cmds, int n)
 	/* status is the last command's, if it was not a program. */
 	if (k > 0) status = wait_job(pids, n, status);
 
-	if (job_control) tcsetpgrp(0, shell_pgrp);
+	if (job_control) take_terminal();
 	return status;
 }
 
@@ -1476,7 +1589,7 @@ static int edit_line(const char *prompt, char *out)
 		c = read_key();
 		if (c < 0)
 		{
-			restore_tty();
+			shell_tty();
 			return 0;
 		}
 		if (c == 27) c = read_escape();
@@ -1489,19 +1602,19 @@ static int edit_line(const char *prompt, char *out)
 				put(1, "\n", 1);
 				e.buf[e.len] = '\0';
 				strcpy(out, e.buf);
-				restore_tty();
+				shell_tty();
 				return 1;
 			case 3:                               /* Ctrl+C */
 				ed_move(&e, e.len);
 				puts_fd(1, "^C\n");
 				out[0] = '\0';
-				restore_tty();
+				shell_tty();
 				return 1;
 			case 4:                               /* Ctrl+D */
 				if (e.len == 0)
 				{
 					put(1, "\n", 1);
-					restore_tty();
+					shell_tty();
 					return 0;
 				}
 				ed_cut(&e, e.pos, e.pos < e.len ? e.pos + 1 : e.pos);
@@ -1655,6 +1768,7 @@ int main(int argc, char **argv)
 	interactive = 1;
 	tty_ok = tcgetattr(0, &saved_tio) == 0;
 	job_control = tcsetpgrp(0, shell_pgrp) == 0;
+	shell_tty();                     /* in front: no ISIG from here on */
 	interactive_loop();
 	restore_tty();
 	return last_status;
