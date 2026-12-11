@@ -10,8 +10,10 @@ in [libc.md](libc.md).
 The sources are `src/include/proc.h` and `src/kernel/proc.c` (the process
 and its descriptors), `src/kernel/sysproc.c` (spawnv, waitpid, kill, the
 clocks), `src/kernel/exec.c` (loading a program, its argv and environment),
-`src/kernel/tty.c` (the terminal), `src/kernel/syspoll.c` (poll) and
-`src/kernel/timer.c` (the clocks). The numbers are in `abi/tomatos/abi.h`:
+`src/kernel/tty.c` (the terminal's line discipline), `src/kernel/pipe.c`
+and `src/kernel/pty.c` (pipes and pseudo-terminals, v0.10),
+`src/kernel/syspoll.c` (poll) and `src/kernel/timer.c` (the clocks). The
+shell and the Terminal built on them are in [terminal.md](terminal.md). The numbers are in `abi/tomatos/abi.h`:
 descriptor calls 56 to 59, processes and time 64 to 69.
 
 ## A process
@@ -22,6 +24,7 @@ Every program started by the kernel gets a `struct proc` (`src/include/proc.h`):
   program apart from an earlier one in the same slot;
 - its parent's pid and generation (`-1` when the Terminal's shell started
   it);
+- its process group and session (see "Process groups and sessions");
 - a table of 32 descriptors (`TOS_OPEN_MAX`);
 - the working directory as a string (see [files.md](files.md));
 - up to eight exit records of its children (see "waitpid" below);
@@ -139,9 +142,11 @@ before anything is started, never ignored:
 | `adddup2` or `addopen` onto a descriptor above 2 | `ENOTSUP` (the kernel installs only 0 to 2). |
 | `addclose` of 0, 1 or 2 | `ENOTSUP` (a child always has all three). |
 
-The attributes for process groups and the scheduler are refused with
-`ENOTSUP`. The signal mask and default attributes are accepted and change
-nothing, because there are no signal handlers to reset.
+`POSIX_SPAWN_SETPGROUP` puts the child into the attribute's group (0: a
+new one it leads) before it runs, through spawnv's `TOS_SPAWN_PGROUP`. The
+scheduler attributes are refused with `ENOTSUP`. The signal mask and
+default attributes are accepted and change nothing, because there are no
+signal handlers to reset.
 
 `posix_spawnp()` searches `PATH` like `execvp()`. A name without a dot is
 also tried upper-cased with `.ELF` behind it, so `posix_spawnp(..., "hello",
@@ -228,9 +233,9 @@ into its parent's `proc` and wakes the parent. There are no zombies in the
 task table: the record is all that is left of the child, and `waitpid()`
 takes it.
 
-- `waitpid(pid, &status, 0)` waits for that child; `-1` or `0` waits for
-  any child. There are no process groups, so `0` means any child and a
-  `pid` below -1 is `ECHILD`.
+- `waitpid(pid, &status, 0)` waits for that child; `-1` waits for any
+  child, `0` for any child in the caller's process group, and `-g` for any
+  child in group `g` (the group the child was in when it ended).
 - `WNOHANG` is the only option (anything else is `EINVAL`). It returns 0
   when the child is still running.
 - `ECHILD` when the caller has no child that is running or has a record.
@@ -266,7 +271,9 @@ attached, not a signal delivery:
   `EINVAL`, because nothing can stop a task and resume it later.
 - Every other signal ends the program ("Killed by signal N"), and its
   parent sees `WIFSIGNALED` with that signal.
-- `pid` of 0 or below is `EINVAL` (no process groups). A pid with no
+- `pid` 0 signals every program in the caller's process group, `-g` every
+  program in group `g` (`ESRCH` when it is empty); the caller, if it is in
+  the group, is ended last. `-1` ("everybody") is `EINVAL`. A pid with no
   program in it, or a kernel task, is `ESRCH`. A program that has already
   ended answers 0.
 - There is no permission check: any program can end any other.
@@ -367,8 +374,11 @@ The console does not process output. A `'\n'` always starts a new line, so
 `OPOST` and `ONLCR` are reported as set and cannot be switched off. The
 `"\r\n"` above is for portability, not because TomatOS needs it.
 
-Arrow keys and other keys without a byte of their own deliver nothing in
-raw mode yet. There are no VT100 escape sequences for them.
+On the console, arrow keys and other keys without a byte of their own
+deliver nothing, in either mode. In the Terminal they arrive as the
+escape sequences xterm sends (see [terminal.md](terminal.md)): the
+Terminal turns the keys the desktop gives its window into bytes for the
+pty.
 
 ### Ctrl+C
 
@@ -380,8 +390,12 @@ even if the program never reads the console: a Ctrl+C typed into the
 Terminal throws away the keys queued in front of it, as a Unix terminal
 discards its type-ahead on an interrupt, so the shell finds it at once.
 
-Ctrl+C ends only the program the shell started. Programs that program
-spawned keep running, because there are no process groups.
+Ctrl+C ends only the program the shell started -- unless a program on
+the console has named a foreground process group (`tcsetpgrp()`, as
+`/BIN/SH.ELF` does for each job). Then the kernel shell ends that group
+instead, and goes on waiting for the program it started. On a
+pseudo-terminal Ctrl+C always ends the foreground group (see "Process
+groups and sessions").
 
 With `ISIG` off, Ctrl+C is the byte 3, and neither the shell nor the
 Terminal's queue takes it first.
@@ -409,7 +423,72 @@ Keys are taken from the keyboard only when somebody reads, polls or asks
   because output is never held back.
 - The speeds are stored and returned. The console is not a serial line.
   `VSTART`, `VSTOP` and `VSUSP` have their usual values and do nothing:
-  there is no flow control and there are no jobs.
+  there is no flow control, and a job cannot be stopped.
+- `TIOCGPGRP` and `TIOCSPGRP` read and name the foreground process group.
+  On the console anybody may name one, and it lasts as long as the program
+  that named it; on a pty only a member of the terminal's session may.
+  `TIOCSCTTY` makes a pty the caller's session's terminal.
+
+## Pipes
+
+`pipe()` (and `pipe2()` with `O_NONBLOCK` and `O_CLOEXEC`) makes a pipe with
+a buffer of 4 KiB (`src/kernel/pipe.c`):
+
+- A read returns what is there, up to the size asked, and waits while the
+  pipe is empty. It returns 0, the end of input, once every write end is
+  closed.
+- A write of up to 512 bytes (`PIPE_BUF`) is never split. A longer one
+  goes in pieces as room appears. A write with no read end left fails
+  with `EPIPE`. There is no `SIGPIPE`: a signal can only end a program
+  here, and a server would be ended by a client going away.
+- `O_NONBLOCK` turns both waits into `EAGAIN`. `poll()` reports `POLLIN`,
+  `POLLOUT` (512 bytes of room), `POLLHUP` on the read end without writers
+  and `POLLERR` on the write end without readers. `fstat()` says `S_IFIFO`.
+
+## Pseudo-terminals
+
+`openpty()` makes a pair: the **master**, which a terminal emulator or an
+SSH server holds, and the **slave**, which is the terminal of the program
+on it (`src/kernel/pty.c`). Each slave is a terminal of its own with the
+line discipline of the console (`src/kernel/tty.c` keeps one `struct tty`
+per terminal), so termios, Ctrl+C and poll work on it exactly as on the
+console. Up to 16 pairs exist at once.
+
+- Bytes written to the master are what was typed: they go through the
+  slave's line discipline, with echo, editing and Ctrl+C.
+- Bytes written to the slave, and the echo, come out of the master, with
+  `OPOST`/`ONLCR` (a line end is CR LF).
+- A pty starts in canonical mode with `ECHOCTL` on (Ctrl+C is echoed as
+  `^C`) and `VERASE` = 127, which is what a terminal sends for Backspace.
+- `TIOCSWINSZ` on the master (or the slave) sets the size, which
+  `TIOCGWINSZ` on the slave reads. The default is 80 by 24.
+- When every descriptor of the slave is closed, the master reads the end
+  of input. When the master is closed, the terminal **hangs up**: the
+  session's leader and the foreground group get `SIGHUP`, and the slave
+  reads the end of input and fails writes with `EIO`.
+
+## Process groups and sessions
+
+Every program is in a process group, and every group in a session, as on
+Unix, so that Ctrl+C ends a whole pipeline and nothing else:
+
+- A program the kernel starts leads a group and a session of its own. Any
+  other is born into its parent's.
+- `spawnv` with `TOS_SPAWN_PGROUP` puts the child into group `opts.pgid`
+  of the caller's session (0: a new group the child leads), and
+  `TOS_SPAWN_SETSID` makes the child the leader of a new session whose
+  controlling terminal is the pty it gets as descriptor 0. Both happen
+  before the child runs its first instruction.
+- `setpgid()`, `getpgid()` and `setsid()` work as in POSIX. `setsid()` is
+  refused to a group leader -- which every program the kernel starts is,
+  so a server starts its logins with `TOS_SPAWN_SETSID` instead.
+- A pty that is a session's terminal has a foreground group
+  (`tcsetpgrp()`). Ctrl+C (`VINTR`) typed into it ends that group with
+  `SIGINT`, Ctrl+\ (`VQUIT`) with `SIGQUIT`.
+
+Because a signal only ends a program, there is no job control beyond
+this: nothing can be stopped, so there is no background job to bring back,
+and no `SIGTTIN` or `SIGTTOU`.
 
 ## Waiting on several descriptors: poll
 
@@ -496,13 +575,13 @@ clock may be re-based during the sleep.
 - **Signal delivery.** `kill()` ends a program, and that is all a signal
   does. No handlers run on behalf of another program, no system call is
   interrupted, and there is no `EINTR`.
-- **Process groups, sessions and job control.** Ctrl+C ends one program,
-  and stop signals are refused.
+- **Job control.** There are process groups and sessions, and Ctrl+C ends
+  the group in front, but nothing can be stopped and resumed: stop
+  signals are refused, and a shell has no background jobs.
 - **Users.** Every program runs as user 0. `getuid()` and friends answer 0,
   and there is no permission check anywhere.
 - **Threads.** One task per program, and newlib is built without locking.
   The descriptor table is only ever changed by the program's own task
   (rule 1 in `src/include/proc.h`), which is what lets the kernel change it
   without a lock.
-- **Pipes.** Call number 60 is reserved for `pipe()`, and libtomatos
-  answers `ENOSYS` until it exists.
+- **`SIGPIPE`.** A write to a pipe nobody reads fails with `EPIPE`.
