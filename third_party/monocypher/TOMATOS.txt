@@ -1,0 +1,51 @@
+Monocypher 4.0.2 in TomatOS
+===========================
+
+What this is
+------------
+Monocypher 4.0.2 by Loup Vaillant and contributors, a small cryptographic
+library in one C file. Dual-licensed CC-0 or 2-clause BSD, see LICENCE.md.
+https://monocypher.org/
+
+Taken from the release tarball
+
+    https://monocypher.org/download/monocypher-4.0.2.tar.gz
+    SHA-256 38d07179738c0c90677dba3ceb7a7b8496bcfea758ba1a53e803fed30ae0879c
+
+and checked against the copy GitHub serves for the same release
+(github.com/LoupVaillant/Monocypher, releases/4.0.2): the same bytes.
+
+UNMODIFIED. src/monocypher.c and .h, src/optional/monocypher-ed25519.c and
+.h, LICENCE.md, README.md and AUTHORS.md are byte for byte what the tarball
+holds. An update is: unpack the new release, replace these files, check the
+SHA-256 against two sources, and update this file.
+
+Left out of the tarball, because nothing here builds or runs them: doc/,
+tests/, the makefile, change-prefix.sh, monocypher.pc and CHANGELOG.md.
+
+Why Monocypher, next to BearSSL
+-------------------------------
+SSH (v0.10) needs Ed25519: it is the host key every OpenSSH server offers
+first and the key type ssh-keygen makes by default. BearSSL has X25519 for
+the key exchange but no Ed25519 signatures at all. Monocypher has them, in
+the form SSH wants -- RFC 8032 Ed25519 with SHA-512 lives in the optional
+monocypher-ed25519.c; the main file's own EdDSA uses BLAKE2b, which no SSH
+peer speaks -- and it has Argon2, which sshd uses to keep the login password
+as a hash rather than in clear (docs/ssh.md).
+
+The two libraries split the work by what each does best. BearSSL keeps
+the key exchange (X25519), the ciphers (ChaCha20, Poly1305, AES-GCM), the
+hashes and HMAC, and the RSA and ECDSA checks a client needs to accept any
+server's host key -- it is already here, constant-time and reviewed for
+TLS. Monocypher adds Ed25519 and Argon2 and nothing else of it is called.
+
+Like BearSSL it allocates nothing (Argon2's work area is the caller's),
+does no I/O, needs only a C compiler, and is constant-time where it
+matters.
+
+How it is built
+---------------
+mk/ssh.mk compiles both .c files into build/user/libmonocypher.a with the
+programs' flags, -O2, and no -Wall: the code is not ours to change, so a
+warning in it is not ours to fix. A program that links it gets only the
+functions it calls, since every function has its own section.
