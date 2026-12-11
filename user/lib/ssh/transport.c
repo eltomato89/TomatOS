@@ -333,9 +333,22 @@ static int send_kexinit(ssh_conn *c)
 	return pkt_end(c, &w);
 }
 
-/* The first name in the client's list that is in the server's too. */
+static int kex_known(const char *name, size_t len);
+
+/* The first name in the client's list that is in the server's too, and
+*  that is an algorithm (known, if given, says which are).
+*
+*  The key exchange list carries names that are not algorithms but flags:
+*  ext-info-c, ext-info-s and the kex-strict-*-v00@openssh.com markers, in
+*  both directions. Both sides put their own markers into their own list,
+*  so a peer that also puts ours into its list -- by mistake or on purpose
+*  -- would have "agreed" on a flag, and the exchange would have gone on
+*  as curve25519 regardless, with an algorithm the peer never named. Only
+*  real methods are chosen; a peer that names none is told there is
+*  nothing in common, as RFC 4253 7.1 says. */
 static int choose(const unsigned char *clist, size_t clen,
                   const unsigned char *slist, size_t slen,
+                  int (*known)(const char *, size_t),
                   const char **name, size_t *nlen)
 {
 	size_t i = 0;
@@ -350,7 +363,8 @@ static int choose(const unsigned char *clist, size_t clen,
 		{
 			memcpy(one, clist + i, j - i);
 			one[j - i] = 0;
-			if(namelist_has((const char *)slist, slen, one))
+			if((known == 0 || known(one, j - i) >= 0) &&
+			   namelist_has((const char *)slist, slen, one))
 			{
 				*name = (const char *)clist + i;
 				*nlen = j - i;
@@ -432,7 +446,7 @@ static int on_kexinit(ssh_conn *c, const unsigned char *payload, size_t plen,
 			i  = cats[k];
 			cl = client ? mine[i] : l[i];  cll = client ? mlen[i] : n[i];
 			sl = client ? l[i] : mine[i];  sll = client ? n[i] : mlen[i];
-			if(choose(cl, cll, sl, sll, &name, &nlen) != 0)
+			if(choose(cl, cll, sl, sll, i == 0 ? kex_known : 0, &name, &nlen) != 0)
 			{
 				static const char *what[] = { "key exchange", "host key",
 				                              "cipher", "cipher",
