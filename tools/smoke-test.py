@@ -504,7 +504,7 @@ class TestServers(object):
     network delivers the guest's 10.0.2.2 there, and nothing else needs to
     reach them."""
 
-    def __init__(self, workdir, guest_ssh_port=None):
+    def __init__(self, workdir, guest_ssh_port=None, guest_listen_port=None):
         self.servers = []
         self.note = None
         self.tls_port = None
@@ -512,6 +512,10 @@ class TestServers(object):
         # The host's loopback port QEMU forwards to the guest's port 22 --
         # where the host's ssh and sftp reach the guest's sshd (v0.10).
         self.guest_ssh_port = guest_ssh_port
+        # And the one it forwards to the guest's port 7, where listentest
+        # listens (tools/smoke_steps/listen.py). A port of its own because
+        # the guest's sshd holds 22 from the boot on.
+        self.guest_listen_port = guest_listen_port
         # The host's sshd, for the guest's ssh and sftp; .port is None and
         # .note says why when there is none.
         self.sshd = _HostSshd(workdir)
@@ -1179,13 +1183,19 @@ def main():
     # runs over UHCI only) -- so the kernel has nothing but the RAM disk
     # stage 2 loaded, which is the situation on real hardware.
     # The network card, named rather than left to QEMU's default -- the same
-    # e1000 on the same user network, but with a port forward, which the
+    # e1000 on the same user network, but with port forwards, which the
     # default card cannot carry: the host's ssh and sftp reach the guest's
-    # sshd on 127.0.0.1:<guest_ssh_port> (v0.10). Forwarded connections
-    # arrive from 10.0.2.2, as everything from the host does.
+    # sshd on 127.0.0.1:<guest_ssh_port> (v0.10), and listentest, which
+    # cannot share port 22 with a running sshd, is reached on
+    # 127.0.0.1:<guest_listen_port> at the guest's port 7. Forwarded
+    # connections arrive from 10.0.2.2, as everything from the host does.
     guest_ssh_port = free_port()
-    net_args = ["-nic", "user,model=e1000,hostfwd=tcp:127.0.0.1:%d-:22"
-                % guest_ssh_port]
+    guest_listen_port = free_port()
+    while guest_listen_port == guest_ssh_port:
+        guest_listen_port = free_port()
+    net_args = ["-nic", "user,model=e1000,hostfwd=tcp:127.0.0.1:%d-:22,"
+                "hostfwd=tcp:127.0.0.1:%d-:7"
+                % (guest_ssh_port, guest_listen_port)]
 
     if args.boot == "usb":
         drive_args = [
@@ -1224,16 +1234,17 @@ def main():
     # The servers for the network steps, before QEMU: their ports have to
     # be known before anything is typed, and a certificate that cannot be
     # made is better reported before the boot than after it.
-    servers = TestServers(sockdir, guest_ssh_port)
+    servers = TestServers(sockdir, guest_ssh_port, guest_listen_port)
     step_files = load_step_files()
     commands = (COMMANDS + servers.commands()
                 + step_lists(step_files, "console", servers, args.boot))
     print("  servers : http on %d, %s"
           % (servers.http_port, "https on %d" % servers.tls_port
              if servers.tls_port is not None else servers.note))
-    print("  ssh     : %s; the guest's port 22 is 127.0.0.1:%d"
+    print("  ssh     : %s; the guest's port 22 is 127.0.0.1:%d, its port 7 "
+          "127.0.0.1:%d"
           % ("sshd on %d" % servers.sshd.port if servers.sshd.port is not None
-             else servers.sshd.note, guest_ssh_port))
+             else servers.sshd.note, guest_ssh_port, guest_listen_port))
 
     # prepare() hooks put files onto the copy before it boots (mtools). In
     # USB mode that is also a test of stage 2: a file added after the build
