@@ -575,16 +575,30 @@ static const kfile_ops pty_master_ops =
 	master_release  /* release  */
 };
 
+/* The rule TIOCSCTTY has (tty.c): a terminal another session still
+*  controls is not taken from it. Without it, spawnv(TOS_SPAWN_SETSID)
+*  with the caller's own terminal as fd 0 -- a shell in a Terminal window
+*  starting a program "as a session" -- stole that terminal: the shell's
+*  Ctrl+C went to the new session, the shell's TIOCSPGRP failed with
+*  ENOTTY, and the hang-up ended the wrong leader. The child is not refused
+*  for it -- it is built and about to run, and a session without a
+*  controlling terminal is an ordinary thing on Unix (a daemon's) -- it
+*  simply leads a session that has none, as setsid() alone would leave it.
+*  A terminal whose session is gone, or never had one (a fresh pty, which
+*  is what a server passes), is taken as before. */
 void pty_make_ctty(kfile *f, int sid, int pgrp)
 {
 	unsigned long irq;
 	pty *p;
+	int old;
 
 	if (f == 0 || f->ops != &pty_slave_ops) return;
 	p = (pty *)f->obj;
 
 	irq = pty_irq_save();
-	tty_set_ctty(&p->t, sid, pgrp);
+	old = tty_session(&p->t);
+	if (old == 0 || old == sid || !sysproc_session_alive(old))
+		tty_set_ctty(&p->t, sid, pgrp);
 	pty_irq_restore(irq);
 }
 
