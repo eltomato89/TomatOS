@@ -332,8 +332,15 @@ static void tty_canonical(tty *t, unsigned char c)
 
 	if (c == '\n' || (m->cc[TOS_VEOL] != 0 && c == m->cc[TOS_VEOL]))
 	{
-		/* Always room: an ordinary character stops one byte short. */
-		t->buf[t->len++] = c;
+		/* Usually room: an ordinary character stops one byte short. But
+		*  not always -- raw mode fills the buffer to the last byte, and a
+		*  switch to canonical mode keeps what is there as the start of
+		*  the next line (tty_ioctl()). A newline into a full buffer would
+		*  land on len, the field behind buf, and from then on every take
+		*  would copy past the end. So the line ends without its newline
+		*  then: a read gets the 512 bytes that are there, which is what a
+		*  line that long amounts to anyway. */
+		if (t->len < TTY_BUF_MAX) t->buf[t->len++] = c;
 		if (m->lflag & TOS_ECHO)
 			tty_echo(t, c);
 		else if (c == '\n' && (m->lflag & TOS_ECHONL))
