@@ -5,12 +5,14 @@ ptytest is typed at the console like any command and prints "ptytest: OK"
 when every check held: it drives a pty's master itself, so it needs no keys.
 
 Then /BIN/SH.ELF at the console (console_session): a pipeline, redirections
-into a file and back, $? and || after a command that is not there -- every
-word typed with sendkey, the shell's own line editor echoing it -- and
-Ctrl+C on a job, a fetch from the server that never answers: the console's
-foreground group is the job's, so the kernel shell ends the job and not
-the shell (run_wait() and tty_console_fg()), and the shell's prompt comes
-back. "exit" gives the console back to the kernel shell.
+into a file and back, $? and || after a command that is not there, a
+builtin feeding a program ("export | cat") -- every word typed with
+sendkey, the shell's own line editor echoing it -- and Tab after "ls."
+(which used to end the shell). Then Ctrl+C on a job, a fetch from the
+server that never answers: the console's foreground group is the job's,
+so the kernel shell ends the job and not the shell (run_wait() and
+tty_console_fg()), and the shell's prompt comes back. "exit" gives the
+console back to the kernel shell.
 
 In the Terminal (desktop): the up arrow brings the last line back -- a key
 without a character, from the keyboard through the desktop to the window,
@@ -43,6 +45,9 @@ SH_LINES = [
     ("hello >/H.TXT; echo st$?us; cat /H.TXT", ["st42us", "Goodbye"]),
     ("nosuch || echo o\"\"k$?", ["nosuch: command not found", "ok127"]),
     ("hello && echo n\"\"o || echo y\"\"es", ["yes"]),
+    # A builtin with a program to its right: it runs once cat is running
+    # (it used to run first, writing into a pipe nobody read yet).
+    ("export | cat", ["PATH=/BIN"]),
 ]
 
 
@@ -68,6 +73,19 @@ def console_session(ctx):
             ctx.expect("the output of \"%s\" in sh" % line, needle, since)
         ctx.expect("sh's prompt after \"%s\"" % line, SH_PROMPT, since)
         ctx.report("sh", line)
+
+    # Tab after "ls.": LS.ELF used to be offered as "ls", shorter than
+    # the word, and the editor was asked to insert -1 characters, which
+    # ended the shell. Now the whole name is the completion, and it runs.
+    since = ctx.mark()
+    for char in "ls.":
+        ctx.monitor.command("sendkey " + _keys.key_for(char), settle=0.08)
+    ctx.monitor.command("sendkey tab", settle=0.2)
+    ctx.monitor.command("sendkey ret", settle=0.08)
+    ctx.expect("ls run from \"ls.\" and Tab -- the completion is the "
+               "whole file name", "entries", since)
+    ctx.expect("sh's prompt after \"ls.\" and Tab", SH_PROMPT, since)
+    ctx.report("sh tab", "ls. -> ls.elf")
 
     # Ctrl+C on a job: fetch from the server that takes the request and
     # never answers.
