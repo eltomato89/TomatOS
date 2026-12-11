@@ -52,7 +52,7 @@
 #define WAIT_MS      10000
 
 /* Connections the kernel keeps at once: tcp.h's TCP_MAX_CONNS. */
-#define TCP_SLOTS    8
+#define TCP_SLOTS    16
 
 static int failures;
 
