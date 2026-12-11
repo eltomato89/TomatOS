@@ -4,10 +4,12 @@ Until v0.8 Files, the Calculator, the Clock, Activity, About and the help
 window were compiled into the desktop, `/BIN/GUI.ELF`. Since v0.9 each of
 them is a program of its own in `/BIN`, with a window like any other
 program's ([windows.md](windows.md)). The desktop keeps the menu bar, the
-dock, the desktop icons and one window of its own, the Terminal. An app
-that crashes takes only its own window with it, an app can be started from
-the Terminal like any command, and a new app needs no change to the
-desktop.
+dock, the desktop icons and one window of its own, the Console, which
+shows what the kernel's console prints. Since v0.10 the Terminal is an app
+too, `/BIN/TERM.ELF` with a shell on a pseudo-terminal
+([terminal.md](terminal.md)). An app that crashes takes only its own
+window with it, an app can be started from the Terminal like any command,
+and a new app needs no change to the desktop.
 
 This file describes what an app is made of, how the desktop finds and
 starts it, and libtk, the small library the apps share. The desktop's
@@ -60,10 +62,13 @@ dock     = files calc clock activity welcome
 terminal = no
 ```
 
-`dock` lists the apps in the dock, left to right, by id. The Terminal is
-always last, past the separator. Without the file the dock is the list
-above. `terminal = yes` opens the Terminal when the desktop starts, the way
-`gui -t` does once; otherwise the desktop opens Welcome. `/ETC` is the
+`dock` lists the apps in the dock, left to right, by id. The Terminal
+(`/SHARE/APPS/TERM.APP`) is always last, past the separator. Without the
+file the dock is the list above. `terminal = yes` opens a Terminal when the
+desktop starts, the way `gui -t` does once; otherwise the desktop opens
+Welcome. That Terminal is started with `-l`, which also copies what its
+shell prints to the console. **New Terminal Window** in the tomato menu
+opens another, and **Console Messages** shows the console. `/ETC` is the
 user's: an update replaces `/BIN` and `/SHARE`, never `/ETC`.
 
 A click on an icon brings the app's window to the front, restoring it if it
