@@ -185,6 +185,7 @@ static tty tty_con =
 	0, 0, 0,
 	-1, -1,                    /* setter, reader */
 	0, 0, -1,                  /* sid, pgrp, pgrp_setter */
+	0, 0,                      /* sid_gen, pgrp_gen */
 	{ 0, 0, 0, 0 },
 	0
 };
@@ -212,6 +213,26 @@ void tty_init(tty *t, const tty_ops *ops, const void *chan, void *obj)
 	t->setter      = -1;
 	t->reader      = -1;
 	t->pgrp_setter = -1;
+}
+
+int tty_session(tty *t)
+{
+	if (t->sid <= 0 || taskmgr_task_gen(t->sid) != t->sid_gen) return 0;
+	return t->sid;
+}
+
+int tty_foreground(tty *t)
+{
+	if (t->pgrp <= 0 || taskmgr_task_gen(t->pgrp) != t->pgrp_gen) return 0;
+	return t->pgrp;
+}
+
+void tty_set_ctty(tty *t, int sid, int pgrp)
+{
+	t->sid      = sid;
+	t->sid_gen  = taskmgr_task_gen(sid);
+	t->pgrp     = pgrp;
+	t->pgrp_gen = taskmgr_task_gen(pgrp);
 }
 
 static unsigned long tty_irq_save(void)
@@ -747,6 +768,7 @@ static int tty_job_ioctl(tty *t, uint32_t request, uint32_t arg)
 	unsigned long irq;
 	int32_t pg;
 	proc *p;
+	int sid;
 	int rc;
 
 	p = proc_self();
@@ -761,15 +783,14 @@ static int tty_job_ioctl(tty *t, uint32_t request, uint32_t arg)
 		*  terminal, and a shell there uses TIOCSPGRP alone. */
 		if (t->console) return -TOS_EPERM;
 		irq = tty_irq_save();
+		sid = tty_session(t);
 		if (p->sid != p->pid)
 			rc = -TOS_EPERM;
-		else if (t->sid != 0 && t->sid != p->sid &&
-		         sysproc_session_alive(t->sid))
+		else if (sid != 0 && sid != p->sid && sysproc_session_alive(sid))
 			rc = -TOS_EPERM;
 		else
 		{
-			t->sid  = p->sid;
-			t->pgrp = p->pgid;
+			tty_set_ctty(t, p->sid, p->pgid);
 			rc = 0;
 		}
 		tty_irq_restore(irq);
@@ -781,7 +802,7 @@ static int tty_job_ioctl(tty *t, uint32_t request, uint32_t arg)
 		if (t->console)
 			pg = tty_console_fg();
 		else
-			pg = t->pgrp;
+			pg = tty_foreground(t);
 		/* Nobody in front of the console: whoever asks is, which is
 		*  what a shell started by the kernel shell needs to hear. */
 		if (pg == 0 && t->console) pg = p->pgid;
@@ -800,18 +821,20 @@ static int tty_job_ioctl(tty *t, uint32_t request, uint32_t arg)
 				rc = -TOS_EPERM;
 			else
 			{
-				t->pgrp = pg;
+				t->pgrp        = pg;
+				t->pgrp_gen    = taskmgr_task_gen(pg);
 				t->pgrp_setter = p->pid;
 				rc = 0;
 			}
 		}
-		else if (t->sid == 0 || t->sid != p->sid)
+		else if ((sid = tty_session(t)) == 0 || sid != p->sid)
 			rc = -TOS_ENOTTY;           /* not the caller's terminal */
-		else if (!sysproc_pgrp_alive(pg, t->sid))
+		else if (!sysproc_pgrp_alive(pg, sid))
 			rc = -TOS_EPERM;
 		else
 		{
-			t->pgrp = pg;
+			t->pgrp     = pg;
+			t->pgrp_gen = taskmgr_task_gen(pg);
 			rc = 0;
 		}
 		tty_irq_restore(irq);
@@ -963,9 +986,11 @@ void tty_hangup(tty *t)
 
 int tty_console_fg(void)
 {
-	if (tty_con.pgrp <= 0) return 0;
-	if (!sysproc_pgrp_alive(tty_con.pgrp, -1)) return 0;
-	return tty_con.pgrp;
+	int pg;
+
+	pg = tty_foreground(&tty_con);
+	if (pg <= 0 || !sysproc_pgrp_alive(pg, -1)) return 0;
+	return pg;
 }
 
 int tty_console_claimed(int pid)

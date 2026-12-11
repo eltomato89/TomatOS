@@ -155,10 +155,16 @@ static void pty_out(tty *t, unsigned char c)
 	pty_put((pty *)t->obj, c);
 }
 
-/* Ctrl+C or Ctrl+\ typed into the terminal: the group in front ends. */
+/* Ctrl+C or Ctrl+\ typed into the terminal: the group in front ends --
+*  its members in the terminal's own session, and only while both numbers
+*  still mean what they meant when they were set (tty_foreground(),
+*  tty_session()). */
 static void pty_sig(tty *t, int sig)
 {
-	if (t->pgrp > 0) sysproc_signal_group(t->pgrp, sig, 1);
+	int fg;
+
+	fg = tty_foreground(t);
+	if (fg > 0) sysproc_signal_group(fg, tty_session(t), sig, 1);
 }
 
 static void pty_isig(tty *t, int on)
@@ -517,6 +523,8 @@ static void master_release(kfile *f)
 	unsigned long irq;
 	pty *p;
 	int gone;
+	int sid;
+	int fg;
 
 	p = (pty *)f->obj;
 
@@ -526,8 +534,10 @@ static void master_release(kfile *f)
 	irq = pty_irq_save();
 	p->master_open = 0;
 	p->t.hungup    = 1;
-	if (p->t.pgrp > 0) sysproc_signal_group(p->t.pgrp, TOS_SIGHUP, 0);
-	if (p->t.sid > 0) sysproc_signal_leader(p->t.sid, TOS_SIGHUP);
+	sid = tty_session(&p->t);
+	fg  = tty_foreground(&p->t);
+	if (fg > 0 && sid > 0) sysproc_signal_group(fg, sid, TOS_SIGHUP, 0);
+	if (sid > 0) sysproc_signal_leader(sid, TOS_SIGHUP);
 	gone = pty_both_gone(p);
 	pty_irq_restore(irq);
 
@@ -574,8 +584,7 @@ void pty_make_ctty(kfile *f, int sid, int pgrp)
 	p = (pty *)f->obj;
 
 	irq = pty_irq_save();
-	p->t.sid  = sid;
-	p->t.pgrp = pgrp;
+	tty_set_ctty(&p->t, sid, pgrp);
 	pty_irq_restore(irq);
 }
 

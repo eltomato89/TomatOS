@@ -97,10 +97,20 @@ struct tty
 	*  session this is the controlling terminal of, 0 for none; pgrp the
 	*  foreground process group, 0 for none. On the console pgrp is a
 	*  courtesy for a shell that runs there, set by whoever asks and
-	*  forgotten when that program ends (pgrp_setter). */
+	*  forgotten when that program ends (pgrp_setter).
+	*
+	*  Both are pids, which are slot numbers and come round again, so each
+	*  is kept with the generation its slot had when it was set (sid_gen,
+	*  pgrp_gen). A slot whose number is a live group's or session's id is
+	*  not handed out (tasks.c), so while the group or session lives the
+	*  generation stays; once the slot has a new program, the number means
+	*  something else and the terminal's is read as none -- tty_session()
+	*  and tty_foreground(), which everything goes through. */
 	int            sid;
 	int            pgrp;
 	int            pgrp_setter;
+	uint32_t       sid_gen;
+	uint32_t       pgrp_gen;
 
 	tos_winsize    ws;        /* a pty's size; the console works its out  */
 	int            hungup;    /* the master is gone: reads end, writes fail */
@@ -113,6 +123,16 @@ extern void tty_init(tty *t, const tty_ops *ops, const void *chan, void *obj);
 
 /* The console's. */
 extern tty *tty_console(void);
+
+/* The session t is the controlling terminal of, and its foreground group;
+*  0 for none, and 0 too when the number was set for a program whose slot
+*  has since gone to another one (see struct tty). Interrupts off. */
+extern int  tty_session(tty *t);
+extern int  tty_foreground(tty *t);
+
+/* Makes t session sid's controlling terminal with group pgrp in front,
+*  both of them live. Interrupts off. */
+extern void tty_set_ctty(tty *t, int sid, int pgrp);
 
 /* The descriptor operations, for any terminal. read() and ioctl() follow
 *  proc.h's rules; poll() answers POLLIN and POLLHUP only -- whether a write

@@ -484,7 +484,12 @@ Unix, so that Ctrl+C ends a whole pipeline and nothing else:
   so a server starts its logins with `TOS_SPAWN_SETSID` instead.
 - A pty that is a session's terminal has a foreground group
   (`tcsetpgrp()`). Ctrl+C (`VINTR`) typed into it ends that group with
-  `SIGINT`, Ctrl+\ (`VQUIT`) with `SIGQUIT`.
+  `SIGINT`, Ctrl+\ (`VQUIT`) with `SIGQUIT`, as soon as the key is
+  written into the pty -- also when the program in front is not reading.
+- A pid that is the id of a group or a session with a running member is
+  not given to a new program, as POSIX requires: a pipeline whose first
+  program has ended is still the group Ctrl+C goes to. Only when every
+  free task slot is such a pid does `spawnv` fail with `EAGAIN`.
 
 Because a signal only ends a program, there is no job control beyond
 this: nothing can be stopped, so there is no background job to bring back,

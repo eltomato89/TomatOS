@@ -294,8 +294,16 @@ extern void tty_task_gone(int pid);
 extern int  sysproc_pgrp_alive(int pgid, int sid);
 extern int  sysproc_session_alive(int sid);
 
+/* Whether id is the process group id or the session id of a running
+*  program: a dead slot with that number is not handed out again
+*  (find_free_slot() in tasks.c). Interrupts off. */
+extern int  sysproc_id_in_use(int id);
+
 /* Ends every program in group pgid -- or, for the second, the session
-*  sid's leader -- with sig, as kill() would. For a terminal, which sends
+*  sid's leader -- with sig, as kill() would. sid >= 0 limits the first to
+*  members of that session, which a terminal asks for: its foreground group
+*  is one of its own session's, and a number that has since come to mean a
+*  group somewhere else must not be hit; -1 is any session, kill()'s. For a terminal, which sends
 *  them from inside its line discipline: interrupts off, and nothing waits.
 *  The calling task is never one of them: it is in the middle of a system
 *  call that may yet block, and a wait would make an aborted task runnable
@@ -306,7 +314,8 @@ extern int  sysproc_session_alive(int sid);
 *  read its own ^C, or wrote one into the master of the terminal it is in
 *  front of, outlived its own Ctrl+C. Answers how many there were, the
 *  caller included when it is one. */
-extern int  sysproc_signal_group(int pgid, int sig, int self_later);
+extern int  sysproc_signal_group(int pgid, int sid, int sig,
+                                 int self_later);
 extern int  sysproc_signal_leader(int sid, int sig);
 
 /* Ends the caller with a signal sysproc_signal_group() kept for it, if
