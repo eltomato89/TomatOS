@@ -191,7 +191,7 @@ and leave about 22 KB out. The small commands (`hello`, `ls`, `cat`, `rm`,
 | waiting | `poll`; `select` and `pselect` built on it |
 | terminal | `tcgetattr`, `tcsetattr`, `cfmakeraw`, the speed functions, `TIOCGWINSZ` |
 | processes | `posix_spawn`, `posix_spawnp` (PATH search, which also finds `NAME.ELF`), `waitpid`, `wait`, `getpid`, `getppid`, `kill`, `uname`, `sysconf` |
-| network | TCP clients: `socket`, `connect`, `send`, `recv`, `shutdown`, socket options, `getsockname`, `getpeername`; `getaddrinfo` (numeric or one DNS answer), `getnameinfo` (numeric), `gethostbyname`, `inet_pton`/`ntop`/`aton`/`addr`/`ntoa` |
+| network | TCP clients and servers: `socket`, `connect`, `bind`, `listen`, `accept`, `accept4`, `send`, `recv`, `shutdown`, socket options, `getsockname`, `getpeername`; `getaddrinfo` (numeric or one DNS answer), `getnameinfo` (numeric), `gethostbyname`, `inet_pton`/`ntop`/`aton`/`addr`/`ntoa` |
 | other | `getentropy` and `arc4random` (the kernel's ChaCha20), `setjmp`/`longjmp`, constructors and destructors |
 
 All of these reach the kernel's v0.8 calls; `nltest` exercises the file,
@@ -225,7 +225,7 @@ side behaves is in [files.md](files.md), [processes.md](processes.md),
   `basename`/`dirname`, `posix_memalign`, `timegm`, and `getpwnam` and the
   rest of the user database. (`getopt` and `getopt_long` are there.) A port that needs one of
   these brings its own copy for now.
-- **Network:** no servers (`bind`, `listen`, `accept` are `ENOSYS`), no UDP,
+- **Network:** no UDP,
   no IPv6, no Unix domain sockets, no `socketpair`, no pipes (`pipe()` is
   `ENOSYS`).
 - **Files:** no symbolic or hard links (`link()` is `EMLINK`), no

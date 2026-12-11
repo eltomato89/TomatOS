@@ -67,6 +67,9 @@ extern int sys_sock_getopt(struct regs *r);
 extern int sys_sock_setopt(struct regs *r);
 extern int sys_sock_name(struct regs *r);
 extern int sys_resolve4(struct regs *r);
+extern int sys_sock_bind(struct regs *r);
+extern int sys_sock_listen(struct regs *r);
+extern int sys_sock_accept(struct regs *r);
 
 /* syskinfo.c */
 extern int sys_kinfo(struct regs *r);
