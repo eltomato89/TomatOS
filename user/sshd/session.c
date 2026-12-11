@@ -21,7 +21,9 @@
 *               passwords end the connection ("Too many authentication
 *               failures"), as do ten failed attempts of any kind.
 *
-*  A login has two minutes. The hash is computed for a wrong user too, so
+*  A login has a minute, and 20 seconds of it for the key exchange. The
+*  listener is told once it has succeeded (tell_listener()), since it
+*  limits the connections that have not. The hash is computed for a wrong user too, so
 *  that how long the answer takes does not say whether the name was
 *  right. The log says who logged in how, with the key's fingerprint --
 *  never a password, never a whole key.
@@ -72,6 +74,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -83,7 +86,14 @@
 
 #include "sshd.h"
 
-#define LOGIN_SECONDS     120
+/* A connection that has not logged in holds one of the listener's few
+*  places for it (sshd.c, admit()), so it gets little time: 20 seconds to
+*  get through the version lines and the key exchange, which take a
+*  fraction of a second, and 60 in all to log in -- time to type a
+*  password, not to hold the place. OpenSSH gives 120 (LoginGraceTime) on
+*  machines with a hundred places. */
+#define KEX_SECONDS       20
+#define LOGIN_SECONDS     60
 #define PASSWORD_TRIES    3
 #define AUTH_ATTEMPTS     10
 #define RELAY_BUF         4096
@@ -893,6 +903,28 @@ static int poll_set(struct pollfd *p, int max, int *child_running)
 /* The connection                                                      */
 /* ------------------------------------------------------------------ */
 
+/* The listener gave this process the write end of a pipe as descriptor
+*  1, and is told on it once the client has logged in: one byte, 'A'
+*  (sshd.c, read_status()). Closing it says the session is over, a moment
+*  before the process is, so that the place is free for a client that
+*  connects again at once. "sshd -i" started another way has something
+*  else on 1, or nothing, and is told nothing: only a pipe is written to. */
+static int listener_pipe(void)
+{
+	struct stat st;
+
+	return fstat(1, &st) == 0 && S_ISFIFO(st.st_mode);
+}
+
+static void tell_listener(int logged_in)
+{
+	if(!listener_pipe()) return;
+	if(logged_in)
+		write(1, "A", 1);
+	else
+		close(1);
+}
+
 static void addresses(void)
 {
 	struct sockaddr_in peer, me;
@@ -918,7 +950,8 @@ int sshd_session(int debug)
 	ssh_config sc;
 	ssh_request r;
 	struct pollfd p[1 + 3 * SSH_MAX_CHANNELS];
-	time_t deadline;
+	time_t deadline, kex_deadline;
+	size_t idlen;
 	char desc[200];
 	int rc, n, i, running, logged = 0;
 
@@ -943,6 +976,7 @@ int sshd_session(int debug)
 		return 1;
 	}
 	sshd_log("connection from %s", who);
+	kex_deadline = time(0) + KEX_SECONDS;
 	deadline = time(0) + LOGIN_SECONDS;
 
 	for(;;)
@@ -955,6 +989,14 @@ int sshd_session(int debug)
 
 		if(!ssh_authenticated(conn))
 		{
+			ssh_session_id(conn, &idlen);
+			if(idlen == 0 && time(0) > kex_deadline)
+			{
+				sshd_log("%s: no key exchange within %d seconds, disconnected",
+				         who, KEX_SECONDS);
+				ssh_disconnect(conn, "Key exchange grace time exceeded");
+				break;
+			}
 			if(time(0) > deadline)
 			{
 				sshd_log("%s: no login within %d seconds, disconnected", who,
@@ -966,6 +1008,7 @@ int sshd_session(int debug)
 		else if(!logged)
 		{
 			logged = 1;
+			tell_listener(1);
 			if(sshd_debug)
 			{
 				ssh_describe(conn, desc, sizeof(desc));
@@ -988,6 +1031,7 @@ int sshd_session(int debug)
 		poll(p, (nfds_t)(1 + n), running ? CHILD_POLL_MS : 1000);
 	}
 
+	tell_listener(0);                         /* the place is free */
 	if(rc == SSH_E_DISCONNECT || rc == SSH_E_CLOSED)
 		sshd_log("%s: closed%s", who, logged ? "" : " before logging in");
 	else
