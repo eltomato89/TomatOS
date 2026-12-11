@@ -7,7 +7,7 @@
 *  That last icon used to leave the desktop for the console. The Terminal
 *  is the same shell without leaving, so it took the icon over -- the
 *  picture always was a prompt -- and the full-screen console is now
-*  Escape or the tomato menu. Since v0.10 the Terminal is a program like
+*  Ctrl+Shift+Backspace (Escape until v0.10) or the tomato menu. Since v0.10 the Terminal is a program like
 *  the apps (/BIN/TERM.ELF, /SHARE/APPS/TERM.APP), so the icon is an app's
 *  icon that merely sits apart; the console's own output has a window of
 *  the desktop's, the Console, in the tomato menu.

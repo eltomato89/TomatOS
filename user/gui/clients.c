@@ -35,8 +35,8 @@
 *  What the user does to a program's window
 *  ------------------------------------------------------------------------
 *  The frame is the desktop's: dragging the title bar, the minimise button
-*  and the Window menu work exactly as for the Terminal, and Escape
-*  and Tab stay the desktop's keys. What happens INSIDE goes to the program,
+*  and the Window menu work exactly as for the Terminal, and Tab
+*  stays the desktop's key (Escape is the window's since v0.10). What happens INSIDE goes to the program,
 *  through wm_post(): presses, releases and moves relative to the window's
 *  top left, keys while it has the focus, focus coming and going, being
 *  minimised and shown again. The close button and Close Window send

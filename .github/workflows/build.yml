@@ -239,7 +239,7 @@ jobs:
         # block of shell that only exists in this file: the test lives in
         # tools/smoke-test.py, which reads the boot through COM1, asserts on
         # the banner, a 1920x1080 framebuffer, the desktop coming up (and
-        # photographs it), Escape giving the console back, the boot RAM disk,
+        # photographs it), Ctrl+Shift+Backspace giving the console back, the boot RAM disk,
         # the mounted filesystem and the prompt, then types "ls" and "hello"
         # at that prompt and asserts on their output. What it prints on failure is the entire boot log, because a
         # red X with nothing under it tells the person reading it nothing.

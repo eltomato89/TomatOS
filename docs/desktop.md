@@ -94,7 +94,7 @@ The menu bar names the app in front. Its only item is "Quit <name>",
 which sends the window `TOS_EV_CLOSE_REQ`; the app decides what to do.
 About TomatOS, Help and Open Startup Disk start or bring forward `about`,
 `welcome` and `files /`. Clicking the clock in the menu bar does the same
-for `clock`. Escape ends the desktop, and with it every app, which gets
+for `clock`. Ctrl+Shift+Backspace ends the desktop, and with it every app, which gets
 `TOS_EV_DESKTOP_GONE` and exits.
 
 ## The apps

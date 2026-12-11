@@ -1171,6 +1171,16 @@ static void on_keymod(int key, int mods)
 	}
 	if(key >= TOS_KEY_F1 && key < TOS_KEY_F1 + 12)
 		reply(fkeys[key - TOS_KEY_F1]);
+
+	/* Ctrl+Backspace: ^H, as xterm sends it -- plain Backspace is DEL
+	*  above, so a program can tell the two apart (emacs, readline's
+	*  backward-kill-word on some setups). Ctrl+Shift+Backspace never gets
+	*  here; the desktop keeps it to leave. */
+	if(key == TOS_KEY_BACKSPACE)
+	{
+		ch = 8;
+		send(&ch, 1);
+	}
 }
 
 /* ------------------------------------------------------------------ */

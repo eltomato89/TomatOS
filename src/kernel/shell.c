@@ -642,8 +642,8 @@ void run_autostart(const char *line)
 	if(path == 0 || !fat_mounted() || fat_size(path, &size) != 0)
 		return;
 
-	printf("Starting the desktop -- its Terminal is this shell, and Escape\n");
-	printf("returns to the console.\n");
+	printf("Starting the desktop -- Ctrl+Shift+Backspace returns to the\n");
+	printf("console.\n");
 	kb_flush();
 	getchn();
 

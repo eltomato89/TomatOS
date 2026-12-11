@@ -31,8 +31,8 @@
 *  with con_write(), and nothing is echoed here: the shell echoes what it
 *  reads, and the echo comes back through the stream like everything else,
 *  so what the window shows is exactly what the console printed. Ctrl+C is
-*  key 3 and stops what the shell is running. The desktop keeps Escape (back
-*  to the console) and Tab (next window) for itself, and the keyboard has no
+*  key 3 and stops what the shell is running. The desktop keeps Tab (next
+*  window) for itself, and the keyboard has no
 *  arrows yet, so there is no history to scroll through and the scrollback
 *  is moved with the scroll bar.
 *

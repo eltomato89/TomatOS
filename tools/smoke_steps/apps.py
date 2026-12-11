@@ -15,7 +15,7 @@ the shell:
      raises the window at the bottom, and the Terminal sits just below the
      newest app with every earlier one beneath it, so after the k-th app
      (counting from 0) it takes k + 1 presses.
-  4. Escape ends the desktop, and every app ends with it, saying
+  4. Ctrl+Shift+Backspace ends the desktop, and every app ends with it, saying
      "<app>: desktop gone". The desktop then comes back with the Terminal
      ("gui -t"), the state the steps after this one expect.
 
@@ -85,10 +85,11 @@ def desktop(ctx):
             ctx.monitor.command("sendkey tab", settle=0.1)
         time.sleep(0.3)
 
-    # Escape: the desktop goes, and every app with it.
+    # Ctrl+Shift+Backspace: the desktop goes, and every app with it.
     since = ctx.mark()
-    ctx.monitor.command("sendkey esc", settle=0.1)
-    ctx.expect("the shell prompt on the console after Escape closed the "
+    ctx.monitor.command("sendkey ctrl-shift-backspace", settle=0.1)
+    ctx.expect("the shell prompt on the console after Ctrl+Shift+Backspace "
+               "closed the "
                "desktop with the apps open", ctx.prompt, since)
     for name, _ in APPS:
         ctx.expect("%s to end when the desktop went (TOS_EV_DESKTOP_GONE)"

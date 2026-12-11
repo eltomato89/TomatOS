@@ -142,6 +142,11 @@ WANTED_MODE = (1920, 1080)
 #    event loop; the screenshot taken next is what it drew.
 DESKTOP_UP = "gui: desktop up"
 
+# What the desktop prints as it ends, whichever way it was left: its frame
+# statistics (user/gui/gui.c, main). Used to show that Escape does NOT
+# end it any more.
+DESKTOP_GONE = " damage rectangles, "
+
 # 7. The prompt. The shell is at scan(), waiting for the keyboard, which means
 #    the keyboard IRQ arrived and the console task is not spinning somewhere.
 #    It is also what we have to see before it is any use pressing keys.
@@ -149,7 +154,7 @@ DESKTOP_UP = "gui: desktop up"
 #    The shell runs BESIDE the desktop: it prints its prompt as soon as the
 #    desktop has the screen, and reads what is typed into the desktop's
 #    Terminal window. So the prompt that matters here is the one after
-#    Escape -- the shell prints it again on the console when the screen comes
+#    Ctrl+Shift+Backspace -- the shell prints it again on the console when the screen comes
 #    back (the Ctrl+R that getch() hands scan() in src/drivers/input/kb.c),
 #    which proves both the way back and that the shell noticed it.
 PROMPT = "@TomatOS>"
@@ -1375,10 +1380,23 @@ def main():
         else:
             print("  note    : %-14s QEMU could not write one" % "screenshot")
 
+        # Escape is the window's since v0.10, so vi in the Terminal can
+        # have it: pressed here it must NOT end the desktop. The desktop
+        # says how many frames it drew when it ends (DESKTOP_GONE), so
+        # that line not appearing within two seconds is the check.
         mark = len(read_log(log_path))
         monitor.command("sendkey esc", settle=0.1)
-        text = expect("the shell prompt after Escape closed the desktop",
-                      PROMPT, since=mark)
+        time.sleep(2.0)
+        if DESKTOP_GONE in read_log(log_path)[mark:]:
+            fail("Escape ended the desktop; since v0.10 it belongs to the "
+                 "window in front and only Ctrl+Shift+Backspace leaves",
+                 read_log(log_path))
+        print("  ok      : %-14s %s" % ("escape", "the desktop stayed"))
+
+        mark = len(read_log(log_path))
+        monitor.command("sendkey ctrl-shift-backspace", settle=0.1)
+        text = expect("the shell prompt after Ctrl+Shift+Backspace closed "
+                      "the desktop", PROMPT, since=mark)
         print("  ok      : %-14s %.1f s" % ("shell prompt", time.time() - started))
 
         # --- the version -------------------------------------------------
@@ -1543,9 +1561,10 @@ def main():
             print("  ok      : %-14s %s" % ("screenshot", terminal_path))
 
         mark = len(read_log(log_path))
-        monitor.command("sendkey esc", settle=0.1)
-        text = expect("the prompt on the console again after Escape closed "
-                      "the desktop with the Terminal open", PROMPT, since=mark)
+        monitor.command("sendkey ctrl-shift-backspace", settle=0.1)
+        text = expect("the prompt on the console again after "
+                      "Ctrl+Shift+Backspace closed the desktop with the "
+                      "Terminal open", PROMPT, since=mark)
         print("  ok      : %-14s %.1f s" % ("console again", time.time() - started))
 
         # The hooks that look at the disk afterwards want the image as the
