@@ -11,9 +11,11 @@ it and why). On top of the library sit the programs:
 | `ssh` | `SSH.ELF` | the client: log in, or run a command |
 | `sshkeygen` | `SSHKEYGEN.ELF` (8.3 alias `SSHKEY~1.ELF`) | make an Ed25519 key, print fingerprints |
 | `sshtest` | `SSHTEST.ELF` | the cryptography against published vectors |
+| `sshd` | `SSHD.ELF` | the server: logins, commands, SFTP and scp |
+| `sftp` | `SFTP.ELF` | the SFTP client: copy files to and from another machine |
 
-This file describes the client side. The server, `sshd`, is described in
-its own section when it arrives.
+The client comes first, then the server (`sshd`) and SFTP from
+"The server" on.
 
 ## Using ssh
 
@@ -102,6 +104,9 @@ passphrase off there first: `ssh-keygen -p -N "" -f key` (on a copy). Only
 | `ID_ED25519` | the client's private key (OpenSSH format, unencrypted) |
 | `ID_ED25519.PUB` | its public key, one line, for a server's authorized_keys |
 | `KNOWNHST` | known hosts, OpenSSH's known_hosts format |
+| `HOSTKEY`, `HOSTKEY.PUB` | the server's host key and its public half, made by sshd when missing |
+| `AUTHKEYS` | the public keys that may log into this machine, OpenSSH's authorized_keys format |
+| `SSHD.CFG` | the server's settings: user, port, password hash |
 
 `KNOWNHST` lines are `host keytype base64`, where host is the name as typed
 -- `10.0.2.2`, `build.example.org` -- or `[name]:port` for a port other
@@ -210,6 +215,189 @@ What it is not given:
 - No agent, no forwarding of any kind (ports, X11, agent), no
   certificates, no GSSAPI, no `~/.ssh/config` file.
 
+## The server
+
+    sshd                 start the server in the background and return
+    sshd -d              the same in the foreground, with debug lines
+    sshd -P              set the login password (asked twice, not shown)
+
+With `sshd = on` in `/ETC/SYSTEM.CFG` the kernel starts it at boot
+([configuration.md](configuration.md)). Either way it logs short lines to
+the console -- and with it the serial port:
+
+    sshd: started at boot (pid 5)
+    sshd: host key ED25519 SHA256:wQ048UJ6Zp8rlhQomdKjBpL2Zxi7IDDZYdAakZGUy9U
+    sshd: listening on 10.0.2.15 port 22, user tomatos
+    sshd: connection from 10.0.2.2:39518
+    sshd: 10.0.2.2:39518: tomatos logged in with key ED25519 SHA256:wby+...
+    sshd: 10.0.2.2:39518: closed
+
+`kill PID` with the pid it printed ends it. Passwords and keys are never
+logged, only a key's fingerprint.
+
+### Setting it up
+
+1. A way to log in. Either put your public key -- the line of your
+   `~/.ssh/id_ed25519.pub` -- into `/ETC/SSH/AUTHKEYS` (one key a line,
+   `#` for comments, OpenSSH's authorized_keys format; options in front
+   of a key are skipped, not obeyed), or type `sshd -P` at the console
+   and choose a password.
+2. `sshd = on` in `/ETC/SYSTEM.CFG` and a reboot, or just `sshd`.
+3. From the other machine: `ssh tomatos@ADDRESS`. The first login asks
+   about the host key; compare it with the `host key` line on the console.
+
+Under QEMU the guest's port 22 is not reachable from the host until it
+is forwarded:
+
+    make run HOSTFWD=2222
+    ssh -p 2222 tomatos@127.0.0.1
+    sftp -P 2222 tomatos@127.0.0.1
+    scp -P 2222 file.txt tomatos@127.0.0.1:/
+
+### The host key
+
+`/ETC/SSH/HOSTKEY` (Ed25519, OpenSSH's private key format) is made the
+first time sshd starts without one, with `HOSTKEY.PUB` beside it, and is
+then kept. A machine booted from USB runs from the boot RAM disk, where
+every write is gone at the next boot -- the key too, so clients see a new
+host key after every boot and refuse it until the old line is removed
+from their known_hosts. sshd says so:
+
+    sshd: new host key in /ETC/SSH/HOSTKEY -- on the boot RAM disk, so a new one every boot
+
+To keep a key, install TomatOS on a disk, or copy a `HOSTKEY` made
+elsewhere (`ssh-keygen -t ed25519 -N "" -f HOSTKEY`) onto the image.
+
+### Processes
+
+The listener (`sshd -D`, which is what the kernel and a plain `sshd`
+start) accepts on port 22 and starts `/BIN/SSHD.ELF -i` for every
+connection, with the socket as its descriptor 0, in a process group of
+its own. That process speaks SSH for the one connection and starts what
+the client asks for. There is no fork, so the per-connection process is
+a new program, not a copy: it reads the host key and `SSHD.CFG` itself.
+At most four connections are served at a time; a fifth is told
+"Too many sessions" and closed. The listener collects its children's
+exit statuses every second (there is no SIGCHLD).
+
+What a session channel may ask for:
+
+| Request | What happens |
+|---|---|
+| `pty-req` | a pseudo-terminal of the size and with the control characters (Ctrl+C, erase, ...) the client sends |
+| `shell` | `/BIN/SH.ELF` with the terminal as its controlling one (`TOS_SPAWN_SETSID`), or on pipes without a pty |
+| `exec` | `sh -c COMMAND`, on the pty if there is one, else on three pipes: stdout as data, stderr as extended data |
+| `subsystem sftp` | the SFTP server, inside the session process |
+| `window-change` | `TIOCSWINSZ` on the pty |
+| `env` | `LANG` and `TERM`; everything else is refused |
+| `signal` | the signal to the program's group |
+
+Anything else (X11, agent and port forwarding) is refused. The program
+gets `PATH=/BIN`, `HOME=/`, `USER`, `LOGNAME`, `SHELL`, `TERM` (`dumb`
+without a pty), `LANG`, `TZ` and `SSH_CONNECTION`. When it ends the
+client gets `exit-status` (or `exit-signal`), then EOF, then CLOSE, in
+that order, which is what OpenSSH's `ssh` waits for. A client that closes
+the channel first hangs the terminal up: the shell gets SIGHUP.
+
+### Logging in
+
+Only the user named in `SSHD.CFG` (`tomatos` by default) may log in.
+Everything runs as root on TomatOS, so the name is a lock, not an
+identity.
+
+- **publickey**: an Ed25519 key in `AUTHKEYS` (read again at every
+  attempt, so a key added counts at once), with its signature over the
+  session checked.
+- **password**: only when `SSHD.CFG` has a hash. Three wrong passwords
+  end the connection with "Too many authentication failures", as do ten
+  failed attempts of any kind. The hash is computed before the user name
+  is compared, so a wrong name takes as long as a wrong password.
+- Two minutes without a login end the connection.
+
+`sshd -P` writes the hash as a PHC string,
+`$argon2i$v=19$m=1024,t=3,p=1$SALT$HASH`: Argon2i (Monocypher's
+`crypto_argon2`) over 1 MiB in 3 passes with one lane, a 16-byte salt
+from `getentropy()`, a 32-byte hash, both in unpadded base64. A login with it costs well
+under a second under QEMU. The memory is small on purpose: a 64 MiB
+machine may check four logins at once. The
+check accepts `argon2i` and `argon2id` with up to 16 MiB, 64 passes and 8
+lanes, so a stronger hash made elsewhere works, and compares the 32 bytes
+in constant time. The library's `ssh_password_hash()` and
+`ssh_password_check()` (`tomatos/ssh.h`) are the two halves.
+
+### SFTP
+
+The server speaks SFTP version 3, the one OpenSSH's `sftp` and, since
+OpenSSH 9.0, `scp` speak. It runs inside the session process
+(`user/sshd/sftpd.c`), on the channel's bytes, with at most 16 open files
+or directories at a time.
+
+| Message | Notes |
+|---|---|
+| `INIT` / `VERSION` | version 3, extensions `posix-rename@openssh.com`, `statvfs@openssh.com`, `fsync@openssh.com` |
+| `OPEN`, `CLOSE`, `READ`, `WRITE` | read and write at any offset; a read returns at most 32 KiB |
+| `STAT`, `LSTAT`, `FSTAT` | size, permissions, times; uid and gid 0 |
+| `SETSTAT`, `FSETSTAT` | the size (truncation); permissions and times are accepted and ignored, FAT has none of the one and keeps the others itself |
+| `OPENDIR`, `READDIR` | 64 names an answer, each with an `ls -l` line |
+| `REMOVE`, `MKDIR`, `RMDIR`, `RENAME` | `RENAME` refuses an existing target, the extension replaces it |
+| `REALPATH` | `.` and relative paths against `/`, `..` resolved |
+| `readlink`, `symlink` | `OP_UNSUPPORTED`: FAT has no links |
+
+What OpenSSH needed besides the obvious: `sftp` sends `REALPATH .` first
+and `STAT`s every target of `cd`; `scp` (SFTP mode) `STAT`s the target to
+see whether it is a directory, opens with `CREAT|TRUNC`, `FSETSTAT`s the
+times after writing, and uses `posix-rename` when present. Errors map to
+`NO_SUCH_FILE`, `PERMISSION_DENIED` and `FAILURE` with the C library's
+text.
+
+FAT names are case-insensitive: `get readme.txt` finds `README.TXT`. A
+listing shows the names as FAT keeps them -- long names as written, short
+ones in capitals.
+
+### The sftp client
+
+    sftp [-v] [-P port] [-i key] [-b batchfile] [-o option=value] [user@]host
+
+Connecting and logging in are ssh's own (the shared code is
+`user/lib/ssh/cli.c`, `tomatos/sshcli.h`): the same `KNOWNHST`, the same
+question about a new key, the same `-o` options. The commands:
+
+| Command | What |
+|---|---|
+| `ls [-l] [path]` | list a remote directory, sorted |
+| `cd path`, `pwd` | the remote working directory |
+| `lcd path`, `lpwd` | the local one |
+| `get remote [local]` | copy a file here |
+| `put local [remote]` | copy a file there |
+| `mkdir`, `rmdir`, `rm path` | |
+| `rename old new` | |
+| `help`, `quit`, `exit`, `bye` | |
+
+With `-b FILE` the commands come from the file and are echoed after
+`sftp> `; the first that fails ends the run with exit status 1, unless the
+line starts with `-`. As in OpenSSH, `-b` means nothing is asked, so the
+login must work with the key and a known host key (or
+`-o stricthostkeychecking=accept-new`). The client waits for each 32 KiB
+block before asking for the next -- simple, and fast enough where a round
+trip takes a millisecond.
+
+### Sizes and limits
+
+`SSHD.ELF` is about 250 KiB, `SFTP.ELF` about 185 KiB; most of it is the
+library and its cryptography. The listener holds little beyond its
+program. A connection's process holds the library's 110-140 KiB plus 64
+KiB per channel, 8 KiB of buffers per session, and with SFTP about 100
+KiB for its message buffers -- under half a megabyte including the
+program, so four at once fit in a 64 MiB machine beside the desktop. A
+connection takes one of the sixteen TCP slots ([sockets.md](sockets.md));
+the listener with its backlog of four holds five.
+
+Not there: more than one user, `~/.ssh` per user, `authorized_keys`
+options (`command=`, `from=`, ...), keyboard-interactive, port, X11 and
+agent forwarding, `ssh-rsa` and ECDSA user keys (Ed25519 only), and
+SFTP's `symlink` and `readlink`. Every program started over SSH runs as
+root, as everything does: whoever logs in owns the machine.
+
 ## Tests
 
 `sshtest` checks every piece against vectors before anything is trusted to
@@ -233,3 +421,20 @@ server does not know refused, sshkeygen's fingerprint compared with
 ssh-keygen's, and -- after the run -- the files the guest wrote read back
 on the host. The host sshd's log is kept beside the boot log as
 `sshd.log`.
+
+`tools/smoke_steps/sshd.py` tests the server the other way round: it
+switches `sshd = on` in the image, puts the harness's client key into
+`AUTHKEYS`, and checks the boot's `sshd:` lines -- the fingerprint against
+`ssh-keyscan`'s. It types `sshd -P` at the console, then logs in from the
+host with OpenSSH: commands with output on both streams and an exit
+status, a password through `sshpass`, three wrong ones ending in "Too many
+authentication failures", an `sftp -b` batch moving a 300 KB file both
+ways (compared by SHA-256), `scp` both ways, and `ssh -tt` with a shell on
+a pty. Last the guest's own `sftp` fetches a file from the host's sshd,
+and the host fetches it back from the guest to compare.
+
+QEMU forwards a free port of the host to the guest's port 22 for this.
+`listentest`'s step used to use that forward; it now listens on the
+guest's port 7, with a second forward of its own, so the two never meet.
+The step is skipped when the host has no OpenSSH, the password checks
+when it has no `sshpass`.

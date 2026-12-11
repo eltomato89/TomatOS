@@ -8,8 +8,9 @@ than constants in the kernel. Two places matter:
 | `/SHARE/...` | the system's | replaced |
 | `/ETC/...` | the user's | never touched |
 
-This page covers `/ETC/SYSTEM.CFG` (read by the kernel), the time zone, the
-keyboard layouts and the TLS root certificates. `/ETC/DESKTOP.CFG` belongs
+This page covers `/ETC/SYSTEM.CFG` (read by the kernel), the SSH server's
+`/ETC/SSH/SSHD.CFG`, the time zone, the keyboard layouts and the TLS root
+certificates. `/ETC/DESKTOP.CFG` belongs
 to the desktop and is described with it.
 
 ## /ETC/SYSTEM.CFG
@@ -31,6 +32,7 @@ the last line wins. The file may be at most 4 KiB.
 | `netmask` | | With `network = static`. Required, and a run of ones followed by zeros; without a usable one the kernel uses DHCP and says so. |
 | `gateway` | | With `network = static`. |
 | `dns` | | With `network = static`: the name server. |
+| `sshd` | `off` | `on` starts the SSH server, `/BIN/SSHD.ELF -D`, at boot, in the background, with or without a desktop. It waits for the network's address itself and logs to the console. Its own settings are in `/ETC/SSH/SSHD.CFG`, below; [ssh.md](ssh.md) says how to set it up. |
 
 The image ships the file with every value at its default, as comments
 explain, so a volume with the shipped file and one without boot alike.
@@ -44,8 +46,9 @@ volume (`config_load()` in `src/kernel/config.c`), and prints one line:
 
 `sysconf -r` (kctl `TOS_KC_CONFIG_RELOAD`) reads it again: every setting
 goes back to what the file says, or to its default where the file says
-nothing. `network`, the addresses and `autostart` mean something only at
-boot; reading them again changes nothing until the next one.
+nothing. `network`, the addresses, `autostart` and `sshd` mean something
+only at boot; reading them again changes nothing until the next one. (A
+server wanted now is started by typing `sshd`.)
 
 ### When something is wrong
 
@@ -91,6 +94,24 @@ written to `/ETC/SYSTEM.CFG.new` and renamed over the file, so a write that
 fails half way leaves the old file whole. On a machine running from the
 boot RAM disk (`ram0`) the change is lost at reboot like every other write.
 The writer is `tos_conf_write()` in libtomatos (`tomatos/conf.h`).
+
+## /ETC/SSH/SSHD.CFG
+
+The SSH server's own settings, in the same `key = value` form, read by
+`sshd` when it starts and again for every connection -- a change counts
+from the next login, without a restart (only `port` needs one). A line
+that cannot be used is reported as `sshd: /ETC/SSH/SSHD.CFG: line N: ...`
+and costs that line.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `user` | `tomatos` | The one user name that may log in. Everything runs as root on TomatOS; the name is what the other machine's ssh sends. |
+| `port` | `22` | The port the server listens on. |
+| `password` | none | An Argon2 hash, written by `sshd -P`: `$argon2i$v=19$m=1024,t=3,p=1$salt$hash`. Without one, only keys in `/ETC/SSH/AUTHKEYS` log in. `none` is the same as no line. |
+
+The image ships the file with the defaults and comments. `/ETC/SSH/`
+holds the server's other files too -- `HOSTKEY`, `HOSTKEY.PUB`,
+`AUTHKEYS` -- and the client's; [ssh.md](ssh.md) lists them.
 
 ## The time zone
 
