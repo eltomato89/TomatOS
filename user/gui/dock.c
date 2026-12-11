@@ -7,7 +7,10 @@
 *  That last icon used to leave the desktop for the console. The Terminal
 *  is the same shell without leaving, so it took the icon over -- the
 *  picture always was a prompt -- and the full-screen console is now
-*  Escape or the tomato menu.
+*  Escape or the tomato menu. Since v0.10 the Terminal is a program like
+*  the apps (/BIN/TERM.ELF, /SHARE/APPS/TERM.APP), so the icon is an app's
+*  icon that merely sits apart; the console's own output has a window of
+*  the desktop's, the Console, in the tomato menu.
 *
 *  It is drawn after the windows, so a window dragged down slides behind it
 *  and shows through, and it does not move or magnify -- the macOS default,
@@ -18,9 +21,8 @@
 *  darkened while the button is down, so that pressing on the wrong icon can
 *  still be undone by moving off it. What the click does depends on the
 *  app's window: none, the app is started; minimised, it comes back;
-*  behind another, it comes to the front (apps_open(), and wm_open() for
-*  the Terminal). While an app is starting its icon is dimmed and a click
-*  on it does nothing.
+*  behind another, it comes to the front (apps_open()). While an app is
+*  starting its icon is dimmed and a click on it does nothing.
 *
 *  WHAT IS IN IT since v0.9: the apps /ETC/DESKTOP.CFG lists, in its
 *  order, as apps.c read them, and the Terminal. An icon is the app's
@@ -33,11 +35,9 @@
 #define TIP_H           24
 #define TIP_GAP         10      /* between the tooltip and the dock        */
 #define DOCK_SLOTS      (12 + 1)  /* DESKTOP.CFG's apps, and the Terminal  */
-#define TERM_ENTRY      (-1)
 
-static int      dock_apps[DOCK_SLOTS];   /* apps.c's index, or TERM_ENTRY  */
+static int      dock_apps[DOCK_SLOTS];   /* apps.c's index                 */
 static int      dock_n;
-static gfx_image *term_icon;
 
 static gfx_rect dock;
 static int      icon_x[DOCK_SLOTS];
@@ -48,22 +48,16 @@ static gfx_rect tip;            /* where the tooltip is, w == 0 for none  */
 
 static const gfx_image *icon_of(int i)
 {
-	if(dock_apps[i] == TERM_ENTRY)
-		return term_icon;
 	return apps_icon(dock_apps[i]);
 }
 
 static const char *name_of(int i)
 {
-	if(dock_apps[i] == TERM_ENTRY)
-		return S(STR_DESKTOP_TERMINAL);
 	return apps_name(dock_apps[i]);
 }
 
 static int running(int i)
 {
-	if(dock_apps[i] == TERM_ENTRY)
-		return wm_is_open(APP_TERM);
 	return apps_running(dock_apps[i]);
 }
 
@@ -75,15 +69,9 @@ void dock_layout(void)
 	dock_n = 0;
 	for(i = 0; i < apps_dock_count() && dock_n < DOCK_SLOTS - 1; i++)
 		dock_apps[dock_n++] = apps_dock_at(i);
-	dock_apps[dock_n++] = TERM_ENTRY;
-	if(term_icon == 0)
-		term_icon = tk_image("TERMINAL.BMP");
-	if(term_icon != 0 &&
-	   (term_icon->w != DOCK_ICON || term_icon->h != DOCK_ICON))
-	{
-		gfx_image_free(term_icon);
-		term_icon = 0;
-	}
+	dock_apps[dock_n] = apps_find("term");
+	if(dock_apps[dock_n] >= 0)
+		dock_n++;
 
 	for(i = 0; i < dock_n; i++)
 	{
@@ -190,10 +178,7 @@ void dock_release(int x, int y)
 	if(i != was)
 		return;
 
-	if(dock_apps[i] == TERM_ENTRY)
-		gui_action(ACT_TERM, 0);
-	else
-		apps_open(dock_apps[i], 0);
+	apps_open(dock_apps[i], 0);
 	gui_check_focus();
 	dock_damage();
 }
@@ -263,8 +248,7 @@ void dock_paint(gfx_surface *c)
 			continue;
 
 		dim = (i == pressed && hover == i) ? 90 : 0;
-		starting = dock_apps[i] != TERM_ENTRY &&
-		           apps_starting(dock_apps[i]);
+		starting = apps_starting(dock_apps[i]);
 		if(icon_of(i))
 			gfx_draw_image(c, icon_x[i], dock.y + DOCK_PAD_TOP, icon_of(i),
 			               starting ? 140 : 255, dim);

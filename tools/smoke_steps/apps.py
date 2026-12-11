@@ -100,7 +100,6 @@ def desktop(ctx):
     ctx.monitor.type_line("gui -t")
     ctx.expect("the desktop to come up again after the apps' run",
                DESKTOP_UP, since)
-    ctx.expect("the shell's prompt beside the desktop again", ctx.prompt,
-               since)
+    ctx.expect_terminal(since)
     time.sleep(1.0)
     ctx.report("gui -t", "again")

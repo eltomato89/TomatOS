@@ -34,7 +34,13 @@
 *      drag      the pointer moved with the button held, after a press
 *      release   the button came up
 *      key       a key, as the console delivers it (Escape and Tab are the
-*                desktop's and never arrive)
+*                desktop's and never arrive -- Tab does for a window made
+*                with TOS_WIN_F_KEYS)
+*      keymod    (v0.10) instead of key, every key with its modifiers:
+*                the characters, and the keys without one as TOS_KEY_*
+*                with TOS_KMOD_* (abi.h) -- for a terminal
+*      watch     (v0.10) watch_fd is readable, or hung up: for a program
+*                that also listens to something else, a pty's master
 *      tick      every tick_ms milliseconds
 *      resize    the desktop gave the window a new size (zoom); the
 *                buffer already has it
@@ -165,6 +171,11 @@ extern void fmt_mem(char *buf, int size, unsigned long long bytes);
 extern void fmt_tenths(char *buf, int size, unsigned long tenths);
 
 
+/* The 8x16 CP437 glyphs of the kernel's console (tkfont.c): one byte per
+*  row, top first, the leftmost pixel in the top bit. For a terminal. */
+extern const unsigned char tk_font8x16[256][16];
+
+
 /* ------------------------------------------------------------------ */
 /* The app loop (tkapp.c)                                              */
 /* ------------------------------------------------------------------ */
@@ -184,6 +195,12 @@ typedef struct
 	int  (*key)(int key);
 	void (*tick)(int now_ms);
 	void (*resize)(int w, int h);
+
+	/* v0.10. An app that leaves them out of its initialiser has them 0,
+	*  and watch 0 means watch_fd is not looked at -- 0 is stdin. */
+	void (*keymod)(int key, int mods);
+	int         watch_fd;
+	void (*watch)(void);
 } tk_app;
 
 /* Opens the window titled title, runs it until it is closed or the desktop
@@ -202,6 +219,9 @@ extern void tk_redraw_rect(int x, int y, int w, int h);
 
 extern void tk_set_title(const char *title);
 extern void tk_quit(void);
+
+/* Stops looking at watch_fd: it has ended, and would only say so again. */
+extern void tk_unwatch(void);
 
 /* The window's size now. */
 extern int  tk_width(void);

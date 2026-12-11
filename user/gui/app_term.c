@@ -1,7 +1,14 @@
-/* TomatOS - gui: Terminal
-*  Desc: The shell in a window. The kernel's console goes on running while
-*        the desktop has the screen; this window shows what it prints and
-*        types into it, which is what a terminal emulator does for a shell.
+/* TomatOS - gui: Console
+*  Desc: The kernel's console in a window. The console goes on running
+*        while the desktop has the screen; this window shows what it prints
+*        and types into it.
+*
+*  Until v0.10 this was the Terminal, and the kernel shell on the console
+*  was the shell the desktop offered. The Terminal is now a program of its
+*  own with a shell of its own on a pseudo-terminal (user/term, user/sh,
+*  docs/terminal.md); this window stays, as "Console Messages" in the
+*  tomato menu, for what the kernel and the programs started at the console
+*  print -- and for the kernel shell, which still reads what is typed here.
 *
 *  WHERE THE TEXT COMES FROM. Not from the console's screen: that is as wide
 *  as the monitor and keeps only what fits on it. The kernel also keeps what
@@ -57,7 +64,6 @@
 
 #define DEFAULT_ATTR   0x07         /* light grey on black, until told      */
 
-extern const unsigned char term_font[256][16];
 
 /* The console's sixteen colours (src/video/fbcon.c), as the canvas wants
 *  them. Index 0 as a background is TERM_BG instead, so that the window is
@@ -460,7 +466,7 @@ void term_pump(void)
 
 static void draw_cell(gfx_surface *c, int x, int y, unsigned short cell)
 {
-	const unsigned char *g = term_font[cell & 0xFF];
+	const unsigned char *g = tk_font8x16[cell & 0xFF];
 	int a = cell >> 8;
 	int bg = (a >> 4) & 0x0F;
 	gfx_color fg = palette[a & 0x0F];

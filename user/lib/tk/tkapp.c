@@ -61,6 +61,7 @@ static char          early_title[TOS_WIN_TITLE_MAX];
 static gfx_surface   surf;
 static int           running;
 static int           active;
+static int           watching;        /* app->watch_fd is polled          */
 
 static int           dirty;
 static int           dx0, dy0, dx1, dy1;
@@ -116,6 +117,11 @@ void tk_set_title(const char *title)
 void tk_quit(void)
 {
 	running = 0;
+}
+
+void tk_unwatch(void)
+{
+	watching = 0;
 }
 
 int tk_width(void)
@@ -212,7 +218,12 @@ static void on_event(const tos_win_event *ev)
 	switch(ev->type)
 	{
 		case TOS_EV_KEY:
-			if(app->key)
+			/* A key without a character (TOS_KEY_*) only for an app
+			*  that asked for them: an older one would take 0x102 for
+			*  something it is not. */
+			if(app->keymod)
+				app->keymod((int)ev->key, (int)ev->a);
+			else if(app->key && ev->key < 0x100)
 				app->key((int)ev->key);
 			break;
 		case TOS_EV_MOUSE_DOWN:
@@ -275,6 +286,30 @@ static int wait_ms(int next_tick)
 	return left;
 }
 
+/* twin_next_event() for an app with watch_fd: the window's descriptor
+*  and that one in one poll(), watch() called when the other is ready, and
+*  then whatever event the window has, without waiting again. */
+static int next_or_watch(tos_win_event *ev, int timeout_ms)
+{
+	tos_pollfd p[2];
+	int rc;
+
+	rc = twin_next_event(&win, ev, 0);
+	if(rc != 0)
+		return rc;
+
+	p[0].fd = win.fd;
+	p[0].events = TOS_POLLIN;
+	p[0].revents = 0;
+	p[1].fd = app->watch_fd;
+	p[1].events = TOS_POLLIN;
+	p[1].revents = 0;
+	rc = tos_poll(p, 2, timeout_ms);
+	if(rc > 0 && p[1].revents != 0)
+		app->watch();
+	return twin_next_event(&win, ev, 0);
+}
+
 int tk_run(const tk_app *a, const char *title)
 {
 	tos_win_event ev;
@@ -324,10 +359,14 @@ int tk_run(const tk_app *a, const char *title)
 	if(first == 1)
 		on_event(&ev);
 
+	watching = (app->watch != 0);
 	next_tick = now_ms() + app->tick_ms;
 	while(running)
 	{
-		rc = twin_next_event(&win, &ev, wait_ms(next_tick));
+		if(watching)
+			rc = next_or_watch(&ev, wait_ms(next_tick));
+		else
+			rc = twin_next_event(&win, &ev, wait_ms(next_tick));
 		if(rc < 0)
 			break;                   /* the window is gone */
 		if(rc == 1)

@@ -1,5 +1,5 @@
 /* TomatOS - gui: the apps
-*  Desc: The Terminal's descriptor, and the apps that are programs: what
+*  Desc: The Console's descriptor, and the apps that are programs: what
 *        /SHARE/APPS says about each, which ones the dock shows
 *        (/ETC/DESKTOP.CFG), starting them, and knowing their windows when
 *        the kernel announces them.
@@ -85,7 +85,7 @@ extern int  term_key(int key);
 *  writes for. */
 static const app_desc term_desc =
 {
-	STR_DESKTOP_TERMINAL, 666, 412, TITLE_H, APPF_DARK | APPF_ZOOM,
+	STR_DESKTOP_CONSOLE, 666, 412, TITLE_H, APPF_DARK | APPF_ZOOM,
 	380, 420,
 	term_open, term_paint, term_press, term_drag, term_release, term_key
 };
@@ -335,9 +335,13 @@ void apps_load(void)
 	terminal_first = tos_conf_bool(&conf, "terminal", 0);
 	tos_conf_free(&conf);
 
-	/* Only the dock's apps have their icons loaded: the menus show none. */
+	/* Only the dock's apps have their icons loaded: the menus show none.
+	*  The Terminal is the dock's too, past the separator (dock.c). */
 	for(i = 0; i < n_dock; i++)
 		apps[dock[i]].icon = load_icon(apps[dock[i]].icon_file);
+	i = apps_find("term");
+	if(i >= 0 && apps[i].icon == 0)
+		apps[i].icon = load_icon(apps[i].icon_file);
 }
 
 int apps_terminal_first(void)
@@ -374,10 +378,7 @@ int apps_running(int i)
 
 void apps_open(int i, const char *arg)
 {
-	char *argv[3];
-	pid_t pid;
 	int a;
-	int rc;
 
 	if(i < 0 || i >= n_apps)
 		return;
@@ -389,6 +390,17 @@ void apps_open(int i, const char *arg)
 		return;
 	}
 	if(apps_starting(i))
+		return;
+	apps_new(i, arg);
+}
+
+void apps_new(int i, const char *arg)
+{
+	char *argv[3];
+	pid_t pid;
+	int rc;
+
+	if(i < 0 || i >= n_apps)
 		return;
 
 	argv[0] = apps[i].id;
