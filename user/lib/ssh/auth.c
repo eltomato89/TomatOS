@@ -213,6 +213,9 @@ static int on_info_request(ssh_conn *c, ssh_rbuf *r)
 	rb_string(r, &len);                      /* language */
 	n = rb_u32(r);
 	if(r->err || n > 16) return SSH_E_PROTOCOL;
+	/* All three are the server's words for the person's terminal. */
+	ssh_printable(name, 1);
+	ssh_printable(instruction, 1);
 
 	pkt_begin(c, &w);
 	wb_u8(&w, SSH_MSG_USERAUTH_INFO_RESPONSE);
@@ -222,6 +225,7 @@ static int on_info_request(ssh_conn *c, ssh_rbuf *r)
 		rb_cstring(r, prompt, sizeof(prompt));
 		echo = rb_bool(r);
 		if(r->err) return SSH_E_PROTOCOL;
+		ssh_printable(prompt, 1);
 		answer[0] = 0;
 		if(c->kbd_fn == 0 ||
 		   c->kbd_fn(c->kbd_arg, i == 0 ? name : "", i == 0 ? instruction : "",
@@ -262,6 +266,7 @@ int auth_dispatch(ssh_conn *c, int type, ssh_rbuf *r)
 		rb_cstring(r, c->auth_methods, sizeof(c->auth_methods));
 		rb_bool(r);                          /* partial success */
 		if(r->err) return SSH_E_PROTOCOL;
+		ssh_printable(c->auth_methods, 0);  /* "Permission denied (...)" */
 		c->auth = AUTH_FAILURE;
 		return 0;
 
@@ -273,7 +278,7 @@ int auth_dispatch(ssh_conn *c, int type, ssh_rbuf *r)
 			if(len >= sizeof(text)) len = sizeof(text) - 1;
 			memcpy(text, p, len);
 			text[len] = 0;
-			if(c->cfg.banner) c->cfg.banner(c->cfg.arg, text);
+			if(c->cfg.banner) c->cfg.banner(c->cfg.arg, ssh_printable(text, 1));
 			return 0;
 		}
 

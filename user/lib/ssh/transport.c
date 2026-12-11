@@ -860,6 +860,7 @@ static int dispatch(ssh_conn *c)
 	case SSH_MSG_DISCONNECT:
 		rb_u32(&r);
 		rb_cstring(&r, c->peer_msg, sizeof(c->peer_msg));
+		ssh_printable(c->peer_msg, 0);
 		return conn_fail(c, SSH_E_DISCONNECT);
 
 	case SSH_MSG_IGNORE:
@@ -922,6 +923,16 @@ static int read_version(ssh_conn *c)
 
 	if(len >= 4 && memcmp(c->ibuf, "SSH-", 4) == 0)
 	{
+		size_t i;
+
+		/* RFC 4253 4.2: printable US-ASCII and spaces. The line is part
+		*  of the exchange hash, so it cannot be cleaned up for showing
+		*  (ssh -v, sshd -d print it); one with control characters in it
+		*  -- an escape sequence for the person's terminal -- is refused
+		*  instead, as no real implementation sends one. */
+		for(i = 0; i < len; i++)
+			if(c->ibuf[i] < 32 || c->ibuf[i] == 127)
+				return conn_fail(c, SSH_E_VERSION);
 		if(len > SSH_VERSION_MAX ||
 		   !((len >= 8 && memcmp(c->ibuf, "SSH-2.0-", 8) == 0) ||
 		     (len >= 9 && memcmp(c->ibuf, "SSH-1.99-", 9) == 0)) ||

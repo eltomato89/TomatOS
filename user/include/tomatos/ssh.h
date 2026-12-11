@@ -75,6 +75,18 @@
 /* The error as a sentence without a full stop, for errno values too. */
 const char *ssh_strerror(int err);
 
+/* Erases a secret (a password, a key) in a way the compiler may not
+*  optimise away, as it may a memset() of memory nobody reads again. */
+void ssh_wipe(void *p, size_t len);
+
+/* Makes text that came from the other side safe to print, in place:
+*  every control character becomes '?' -- line ends and tabs too, unless
+*  lines is set. The library does it to everything it hands out as text
+*  (DISCONNECT reasons, the methods list, keyboard-interactive prompts,
+*  banners); a program does it to what it takes out of the data itself,
+*  such as SFTP file names, and a server to what it logs of a client's. */
+char *ssh_printable(char *s, int lines);
+
 /* ------------------------------------------------------------------ */
 /* Keys                                                                */
 /* ------------------------------------------------------------------ */

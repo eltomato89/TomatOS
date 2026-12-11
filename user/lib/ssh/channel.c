@@ -237,6 +237,7 @@ static int on_channel_request(ssh_conn *c, ssh_channel *h, ssh_rbuf *r)
 		h->exit_status = -1;
 		strncpy(h->exit_signal, sig, sizeof(h->exit_signal) - 1);
 		h->exit_signal[sizeof(h->exit_signal) - 1] = 0;
+		ssh_printable(h->exit_signal, 0);   /* ssh prints the name */
 		rb_bool(r);
 		rb_string(r, &len);
 	}
@@ -346,6 +347,7 @@ int chan_dispatch(ssh_conn *c, int type, ssh_rbuf *r)
 		if(h->state != CH_OPENING) return SSH_E_PROTOCOL;
 		code = rb_u32(r);
 		rb_cstring(r, c->peer_msg, sizeof(c->peer_msg));
+		ssh_printable(c->peer_msg, 0);
 		(void)code;
 		h->state = CH_FAILED;
 		chan_maybe_release(h);

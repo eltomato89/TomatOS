@@ -261,6 +261,7 @@ static int status_of(rd *r, const char *what)
 	uint32_t code = rd_u32(r);
 
 	rd_text(r, text, sizeof(text));
+	ssh_printable(text, 0);                  /* the server's words */
 	if(code != SSH_FX_OK && code != SSH_FX_EOF && what)
 		fprintf(stderr, "%s: %s\n", what, text[0] ? text : "failed");
 	return (int)code;
@@ -476,8 +477,12 @@ static int cmd_ls(int argc, char **argv)
 		count = rd_u32(&r);
 		for(k = 0; k < count && !r.err; k++)
 		{
+			/* Names are only printed here, so they are made printable:
+			*  a file name on the server may hold anything but '/'. */
 			rd_text(&r, name, sizeof(name));
 			rd_text(&r, ln, sizeof(ln));
+			ssh_printable(name, 0);
+			ssh_printable(ln, 0);
 			rd_attrs(&r, &at);
 			if(strcmp(name, ".") == 0 || strcmp(name, "..") == 0 || n >= LS_MAX)
 				continue;

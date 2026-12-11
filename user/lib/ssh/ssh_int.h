@@ -187,7 +187,7 @@ int      namelist_has(const char *list, size_t list_len, const char *name);
 *  they differ. */
 int      ct_differ(const void *a, const void *b, size_t len);
 
-void     ssh_wipe(void *p, size_t len);
+/* ssh_wipe() is in tomatos/ssh.h: programs wipe their secrets with it. */
 
 /* ------------------------------------------------------------------ */
 /* Packet ciphers (cipher.c)                                           */
