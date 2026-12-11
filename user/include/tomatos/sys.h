@@ -157,6 +157,14 @@ static __inline__ int tos_ioctl(int fd, uint32_t request, void *arg)
 static __inline__ int tos_poll(tos_pollfd *fds, uint32_t n, int timeout_ms)
 { return tos_syscall3(TOS_SYS_POLL, TOS_P(fds), (int)n, timeout_ms); }
 
+/* flags: TOS_O_NONBLOCK and TOS_O_CLOEXEC, for both ends. */
+static __inline__ int tos_pipe(int32_t fds[2], int flags)
+{ return tos_syscall2(TOS_SYS_PIPE, TOS_P(fds), flags); }
+
+/* fds[0] the master, fds[1] the slave; ws may be 0. */
+static __inline__ int tos_openpty(int32_t fds[2], const tos_winsize *ws)
+{ return tos_syscall2(TOS_SYS_OPENPTY, TOS_P(fds), TOS_P(ws)); }
+
 /* --- processes and time ------------------------------------------------ */
 
 static __inline__ int tos_spawnv(const char *path, char *const *argv,
@@ -178,6 +186,15 @@ static __inline__ int tos_clock_gettime(int clock, tos_timespec *out)
 
 static __inline__ int tos_nanosleep(const tos_timespec *req, tos_timespec *rem)
 { return tos_syscall2(TOS_SYS_NANOSLEEP, TOS_P(req), TOS_P(rem)); }
+
+static __inline__ int tos_setpgid(int pid, int pgid)
+{ return tos_syscall2(TOS_SYS_SETPGID, pid, pgid); }
+
+static __inline__ int tos_getpgid(int pid)
+{ return tos_syscall1(TOS_SYS_GETPGID, pid); }
+
+static __inline__ int tos_setsid(void)
+{ return tos_syscall0(TOS_SYS_SETSID); }
 
 /* --- sockets ------------------------------------------------------------ */
 
@@ -215,6 +232,17 @@ static __inline__ int tos_sockname(int fd, int which, tos_sockaddr_in *addr,
 /* *addr in network byte order. */
 static __inline__ int tos_resolve4(const char *name, uint32_t *addr)
 { return tos_syscall2(TOS_SYS_RESOLVE4, TOS_P(name), TOS_P(addr)); }
+
+static __inline__ int tos_bind(int fd, const tos_sockaddr_in *addr, uint32_t len)
+{ return tos_syscall3(TOS_SYS_BIND, fd, TOS_P(addr), (int)len); }
+
+static __inline__ int tos_listen(int fd, int backlog)
+{ return tos_syscall2(TOS_SYS_LISTEN, fd, backlog); }
+
+/* addr and len may both be 0; flags: TOS_SOCK_NONBLOCK, TOS_SOCK_CLOEXEC. */
+static __inline__ int tos_accept(int fd, tos_sockaddr_in *addr, uint32_t *len,
+                                 int flags)
+{ return tos_syscall4(TOS_SYS_ACCEPT, fd, TOS_P(addr), TOS_P(len), flags); }
 
 /* --- windows ------------------------------------------------------------ */
 

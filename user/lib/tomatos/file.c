@@ -116,19 +116,26 @@ int dup3(int fd, int newfd, int flags)
 	return __tomatos_ret(tos_dup(fd, newfd, (flags & O_CLOEXEC) ? FD_CLOEXEC : 0));
 }
 
-/* The number is reserved in the ABI; until it is filled, a pipe is one
-*  thing a program asks for and cannot have. */
-int pipe(int fds[2])
-{
-	(void)fds;
-	return __tomatos_fail(ENOSYS);
-}
-
+/* fds[0] is read from, fds[1] written to. The kernel takes O_NONBLOCK and
+*  O_CLOEXEC for both ends at once; anything else is refused here, so that
+*  a flag the kernel would ignore does not pass for one it honoured. */
 int pipe2(int fds[2], int flags)
 {
-	(void)fds;
-	(void)flags;
-	return __tomatos_fail(ENOSYS);
+	int32_t k[2];
+	int r;
+
+	if(fds == 0) return __tomatos_fail(EFAULT);
+	if((flags & ~(O_NONBLOCK | O_CLOEXEC)) != 0) return __tomatos_fail(EINVAL);
+	r = tos_pipe(k, flags);
+	if(r < 0) return __tomatos_fail(-r);
+	fds[0] = (int)k[0];
+	fds[1] = (int)k[1];
+	return 0;
+}
+
+int pipe(int fds[2])
+{
+	return pipe2(fds, 0);
 }
 
 /* FAT has one permission, the read-only attribute, and the kernel reports

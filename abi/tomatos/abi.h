@@ -85,8 +85,10 @@
 #define TOS_SYS_FCNTL         57   /* fcntl(fd, cmd, arg)                       */
 #define TOS_SYS_IOCTL         58   /* ioctl(fd, request, arg)                   */
 #define TOS_SYS_POLL          59   /* poll(tos_pollfd *, n, timeout_ms) -> ready */
-#define TOS_SYS_PIPE          60   /* reserved: pipe(int fds[2])                */
-/* 61 .. 63 reserved */
+#define TOS_SYS_PIPE          60   /* pipe(int fds[2], flags) -- O_NONBLOCK/O_CLOEXEC */
+#define TOS_SYS_OPENPTY       61   /* openpty(int fds[2], const tos_winsize * or 0) -- master, slave */
+#define TOS_SYS_SETPGID       62   /* setpgid(pid or 0, pgid or 0)              */
+#define TOS_SYS_SETSID        63   /* setsid() -> the new session's id          */
 
 /* Processes and time */
 #define TOS_SYS_SPAWNV        64   /* spawnv(path, argv, envp, tos_spawn_opts *) -> pid */
@@ -107,7 +109,7 @@
 #define TOS_SYS_KINFO         76   /* kinfo(kind, index, void *buf, len) -> bytes */
 #define TOS_SYS_KCTL          77   /* kctl(op, const void *arg, len)            */
 #define TOS_SYS_ICMP_ECHO     78   /* icmp_echo(tos_icmp_echo *) -- one ping    */
-/* 79 reserved */
+#define TOS_SYS_GETPGID       79   /* getpgid(pid or 0) -> pgid; getsid via kinfo */
 
 /* Sockets */
 #define TOS_SYS_SOCKET        80   /* socket(domain, type, protocol) -> fd      */
@@ -119,9 +121,9 @@
 #define TOS_SYS_SETSOCKOPT    86   /* setsockopt(fd, level, name, const void *, len) */
 #define TOS_SYS_SOCKNAME      87   /* sockname(fd, which, tos_sockaddr_in *, uint32_t *len) */
 #define TOS_SYS_RESOLVE4      88   /* resolve4(name, uint32_t *addr) -- network order */
-#define TOS_SYS_BIND          89   /* reserved for the SSH milestone            */
-#define TOS_SYS_LISTEN        90   /* reserved                                  */
-#define TOS_SYS_ACCEPT        91   /* reserved                                  */
+#define TOS_SYS_BIND          89   /* bind(fd, const tos_sockaddr_in *, len)    */
+#define TOS_SYS_LISTEN        90   /* listen(fd, backlog) -- at most TOS_LISTEN_MAX */
+#define TOS_SYS_ACCEPT        91   /* accept(fd, tos_sockaddr_in * or 0, uint32_t *len, flags) -> fd */
 /* 92 .. 95 reserved (UDP) */
 
 /* Windows for programs */
@@ -352,8 +354,22 @@ typedef struct
 	int32_t  fd_in;
 	int32_t  fd_out;
 	int32_t  fd_err;
-	uint32_t flags;        /* none defined yet; must be 0                 */
+	uint32_t flags;        /* TOS_SPAWN_*, 0 for none                     */
+	/* Read by the kernel only when flags has TOS_SPAWN_PGROUP; a program
+	*  built before v0.10 passes the 16 bytes above and never sets it. */
+	int32_t  pgid;         /* the group to join, 0 for a new one: the child's pid */
+	uint32_t reserved;     /* 0                                           */
 } tos_spawn_opts;
+
+/* The child is put into a process group, or a session, before it runs a
+*  single instruction -- which a parent's setpgid() after spawnv() cannot
+*  promise, since spawnv() has started the child by the time it returns.
+*  A shell starts a pipeline with PGROUP (pgid 0 for the first, then the
+*  first's pid); a server starts a login shell on a pty with SETSID, and
+*  the pty given as fd_in becomes the new session's controlling terminal. */
+#define TOS_SPAWN_PGROUP     0x0001
+#define TOS_SPAWN_SETSID     0x0002
+#define TOS_SPAWN_ALL        0x0003
 
 /* ===========================================================================
 *  poll() -- Linux's values, newlib has no poll.h
@@ -381,7 +397,11 @@ typedef struct
 #define TOS_TCSETS      0x5402
 #define TOS_TCSETSW     0x5403
 #define TOS_TCSETSF     0x5404
+#define TOS_TIOCSCTTY   0x540E   /* make this tty the session's controlling one */
+#define TOS_TIOCGPGRP   0x540F   /* int *: the foreground process group     */
+#define TOS_TIOCSPGRP   0x5410   /* const int *: set it                      */
 #define TOS_TIOCGWINSZ  0x5413
+#define TOS_TIOCSWINSZ  0x5414   /* const tos_winsize *: a pty's master or slave */
 #define TOS_FIONREAD    0x541B
 #define TOS_FIONBIO     0x5421
 
@@ -452,6 +472,11 @@ typedef struct
 #define TOS_SOCK_DGRAM       2
 #define TOS_SOCK_NONBLOCK    TOS_O_NONBLOCK   /* or'ed into socket()'s type */
 #define TOS_SOCK_CLOEXEC     TOS_O_CLOEXEC
+
+/* listen()'s backlog is clipped to this: every queued connection holds
+*  its receive and send buffers from the moment listen() is called, since
+*  the network's receive path may not allocate (src/net/tcp.c). */
+#define TOS_LISTEN_MAX       4
 
 #define TOS_SOL_SOCKET       1
 #define TOS_SO_REUSEADDR     2
@@ -554,10 +579,33 @@ typedef struct
 	int32_t  x;            /* mouse: relative to the window's top left    */
 	int32_t  y;
 	uint32_t buttons;      /* mouse: bit 0 left, 1 right, 2 middle        */
-	uint32_t key;          /* KEY: the character, as the console gives it */
-	uint32_t a;            /* RESIZE: new width; otherwise 0              */
+	uint32_t key;          /* KEY: the character, as the console gives it,
+	                          or a TOS_KEY_* for a key without one       */
+	uint32_t a;            /* RESIZE: new width; KEY: TOS_KMOD_*; else 0  */
 	uint32_t b;            /* RESIZE: new height                          */
 } tos_win_event;
+
+/* Keys that have no character, in a KEY event's key field (v0.10). A
+*  character is below 0x100 -- the console speaks Latin-1 -- so the two
+*  never meet. The console's line discipline never sees these: a program
+*  that reads fd 0 gets characters only, as before; a window gets both,
+*  and a terminal turns these into the escape sequences a remote program
+*  expects (user/term). */
+#define TOS_KEY_UP        0x100
+#define TOS_KEY_DOWN      0x101
+#define TOS_KEY_LEFT      0x102
+#define TOS_KEY_RIGHT     0x103
+#define TOS_KEY_HOME      0x104
+#define TOS_KEY_END       0x105
+#define TOS_KEY_PGUP      0x106
+#define TOS_KEY_PGDN      0x107
+#define TOS_KEY_INS       0x108
+#define TOS_KEY_DEL       0x109
+#define TOS_KEY_F1        0x110     /* .. TOS_KEY_F1 + 11 for F12 */
+/* In a KEY event's a field: what was held. */
+#define TOS_KMOD_SHIFT    0x01
+#define TOS_KMOD_CTRL     0x02
+#define TOS_KMOD_ALT      0x04
 
 #define TOS_EV_KEY           1
 #define TOS_EV_MOUSE_MOVE    2
