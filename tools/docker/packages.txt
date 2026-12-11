@@ -34,3 +34,6 @@ curl                # downloads newlib (tools/build-newlib.sh) and mtools
 ca-certificates     # ... over HTTPS
 python3-pil         # "make assets" (tools/gen-assets.py), run by hand
 unzip               # ... which unpacks the font releases it downloads
+openssh-client      # the smoke test logs into the guest's sshd (v0.10)
+openssh-server      # ... and runs an unprivileged sshd for the guest's ssh
+sshpass             # ... and types a password into ssh, for password login
