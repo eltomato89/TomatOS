@@ -431,6 +431,9 @@ int  auth_server_dispatch(ssh_conn *c, int type, ssh_rbuf *r);
 /* channel.c */
 int  chan_dispatch(ssh_conn *c, int type, ssh_rbuf *r);
 void chan_free_all(ssh_conn *c);
+/* Sends the WINDOW_ADJUST of every channel that is due one and has room
+*  for it now (conn_pump() calls it every round). */
+void chan_adjust_all(ssh_conn *c);
 int  chan_accept(ssh_conn *c, uint32_t remote_id, uint32_t window,
                  uint32_t packet);
 

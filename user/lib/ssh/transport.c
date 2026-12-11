@@ -967,6 +967,17 @@ int conn_pump(ssh_conn *c)
 		rc = flush_out(c, &moved);
 		if(rc < 0) return conn_fail(c, rc);
 
+		/* Window adjustments that were due while the output buffer was
+		*  full go as soon as there is room (channel.c, maybe_adjust()).
+		*  One that is sent counts as movement, so it is flushed below. */
+		if(c->authed && c->state == ST_RUNNING)
+		{
+			uint32_t before = c->out.seq;
+
+			chan_adjust_all(c);
+			if(c->out.seq != before) moved = 1;
+		}
+
 		if(!c->eof && c->ilen < SSH_IBUF_SIZE)
 		{
 			n = net_recv(c, c->ibuf + c->ilen, SSH_IBUF_SIZE - c->ilen);
