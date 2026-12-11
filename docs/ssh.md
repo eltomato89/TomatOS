@@ -255,9 +255,12 @@ logged, only a key's fingerprint.
 
 1. A way to log in. Either put your public key -- the line of your
    `~/.ssh/id_ed25519.pub` -- into `/ETC/SSH/AUTHKEYS` (one key a line,
-   `#` for comments, OpenSSH's authorized_keys format; options in front
-   of a key are skipped, not obeyed), or type `sshd -P` at the console
-   and choose a password.
+   `#` for comments, OpenSSH's authorized_keys format), or type `sshd -P`
+   at the console and choose a password. A line with options in front of
+   its key (`from=`, `command=`, `restrict`, ...) is not used at all:
+   sshd obeys no options, and a key whose line restricts it must not get
+   everything because of that. The log says so when such a key is
+   offered.
 2. `sshd = on` in `/ETC/SYSTEM.CFG` and a reboot, or just `sshd`.
 3. From the other machine: `ssh tomatos@ADDRESS`. The first login asks
    about the host key; compare it with the `host key` line on the console.
@@ -332,8 +335,9 @@ Everything runs as root on TomatOS, so the name is a lock, not an
 identity.
 
 - **publickey**: an Ed25519 key in `AUTHKEYS` (read again at every
-  attempt, so a key added counts at once), with its signature over the
-  session checked.
+  attempt, so a key added counts at once, and read for a wrong user name
+  too, so the answer takes as long), with its signature over the session
+  checked. Lines with options are skipped.
 - **password**: only when `SSHD.CFG` has a hash. Three wrong passwords
   end the connection with "Too many authentication failures", as do ten
   failed attempts of any kind. The hash is computed before the user name
@@ -421,7 +425,8 @@ the listener with its four sessions, one connection waiting for a place
 and a backlog of four holds ten at most.
 
 Not there: more than one user, `~/.ssh` per user, `authorized_keys`
-options (`command=`, `from=`, ...), keyboard-interactive, port, X11 and
+options (`command=`, `from=`, ...; a line with any is refused),
+keyboard-interactive, port, X11 and
 agent forwarding, `ssh-rsa` and ECDSA user keys (Ed25519 only), and
 SFTP's `symlink` and `readlink`. Every program started over SSH runs as
 root, as everything does: whoever logs in owns the machine.
