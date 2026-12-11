@@ -129,8 +129,9 @@ int main(int argc, char **argv)
 	rc = tos_fb_map(&fb);
 	if (rc == -TOS_EBUSY)
 	{
-		iprintf("gfx: the desktop has the screen. Escape, or \"Return to\n");
-		iprintf("     Console\" in its tomato menu, gives it back; run it there.\n");
+		iprintf("gfx: the desktop has the screen. Ctrl+Shift+Backspace, or\n");
+		iprintf("     \"Return to Console\" in its tomato menu, gives it back;\n");
+		iprintf("     run it there.\n");
 		return 1;
 	}
 	if (rc < 0)

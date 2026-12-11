@@ -249,7 +249,12 @@ unsigned char keymap_char(int flags, unsigned int code)
 *  when Num Lock is off -- which keymap_char() takes for the digits, as
 *  this console always has, so only the prefixed ones are arrows here. The
 *  function keys have no prefix: F1-F10 are 3B-44, F11 and F12 came later
-*  and sit at 57 and 58. */
+*  and sit at 57 and 58.
+*
+*  Backspace (0E) is asked about here only when it made no character, which
+*  is with Ctrl or AltGr held: keymap_char() gives Ctrl a character for the
+*  letters alone. Ctrl+Shift+Backspace is how the desktop is left (gui.c),
+*  and Ctrl+Backspace is ^H in the Terminal, as in xterm. */
 unsigned int keymap_special(unsigned int code)
 {
 	if(code & KEYMAP_E0)
@@ -273,6 +278,7 @@ unsigned int keymap_special(unsigned int code)
 	if(code >= 0x3B && code <= 0x44) return TOS_KEY_F1 + (code - 0x3B);
 	if(code == 0x57) return TOS_KEY_F1 + 10;
 	if(code == 0x58) return TOS_KEY_F1 + 11;
+	if(code == 0x0E) return TOS_KEY_BACKSPACE;
 	return 0;
 }
 

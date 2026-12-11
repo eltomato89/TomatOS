@@ -9,4 +9,4 @@ WINDOWS = Fenster lassen sich an der Titelleiste verschieben. Die drei Knöpfe i
 HEAD_MENUS = Menüs
 MENUS = Die Menüleiste gehört der vordersten App; ihr Menü beendet sie. Im Tomatenmenü stehen „Über TomatOS“, das Terminal und der Weg zurück zur Konsole. Rechts zeigt sie Tastaturbelegung, Netzwerk und Uhr.
 HEAD_KEYS = Tastatur
-KEYS = Escape schließt ein offenes Menü und führt sonst zurück zur Konsole, was alle Apps beendet. Tab holt das nächste Fenster nach vorne. Der Rechner nimmt Ziffern und + - * / = direkt von der Tastatur.
+KEYS = Strg+Umschalt+Rücktaste führt zurück zur Konsole, was alle Apps beendet. Escape schließt ein offenes Menü und gehört sonst dem Fenster vorne. Tab holt das nächste Fenster nach vorne. Der Rechner nimmt Ziffern und + - * / = direkt von der Tastatur.

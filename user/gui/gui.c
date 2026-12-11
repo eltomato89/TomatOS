@@ -85,13 +85,22 @@
 *  ------------------------------------------------------------------------
 *  Leaving
 *  ------------------------------------------------------------------------
-*  Escape (with no menu open), the tomato menu's "Return to Console" and the
+*  Ctrl+Shift+Backspace, the tomato menu's "Return to Console" and the
 *  console icon in the dock all end the loop, and every way out goes through
 *  gfx_close(), which gives the screen back and makes the kernel repaint its
 *  console. A program that left without that would leave a screen nobody
 *  owns and nobody repaints. While this program holds the screen the shell
 *  waits for it however long that is (run_wait() in src/kernel/main.c), so
 *  the desktop keeps the keyboard until it gives the screen back.
+*
+*  Until v0.10 Escape was the way out. That made it a key no window could
+*  have, and since the Terminal became a real one, with vi and less on the
+*  far end of an ssh, Escape is what those programs live on: one press
+*  meant for vi closed the desktop and every app with it. So Escape now
+*  closes an open menu and otherwise goes to the window in front, and
+*  leaving is a chord nobody types by accident and no program wants --
+*  Ctrl+Shift+Backspace, which arrives as TOS_KEY_BACKSPACE because Ctrl
+*  makes no character of Backspace (keymap_special() in the kernel).
 */
 #include <stdlib.h>
 #include "ui.h"
@@ -372,16 +381,14 @@ static void on_release(void)
 
 static void on_key(int key)
 {
-	if(key == 27)
+	/* Escape closes an open menu, and is the window's otherwise; see
+	*  "Leaving" at the top for why it no longer ends the desktop. */
+	if(menu_is_open())
 	{
-		if(menu_is_open())
+		if(key == 27)
 			menu_close();
-		else
-			gui_running = 0;
 		return;
 	}
-	if(menu_is_open())
-		return;
 	/* Tab is the way to the next window -- unless the window in front
 	*  takes it itself, as a terminal does (TOS_WIN_F_KEYS). */
 	if(key == '\t' && !clients_wants_tab(wm_focused()))
@@ -395,16 +402,22 @@ static void on_key(int key)
 static void on_event(const tos_input_event *ev)
 {
 	int key;
+	int mods;
 
 	if(ev->type == TOS_INPUT_KEY)
 	{
 		/* A character, or since v0.10 a key without one -- an arrow, F5
 		*  -- as a TOS_KEY_* with its modifiers above it (abi.h). */
 		key = (int)(ev->key & 0xFFFF);
-		if(key < 0x100)
+		mods = (int)((ev->key >> 16) & 0xFF);
+		if(key == TOS_KEY_BACKSPACE &&
+		   (mods & (TOS_KMOD_CTRL | TOS_KMOD_SHIFT)) ==
+		   (TOS_KMOD_CTRL | TOS_KMOD_SHIFT))
+			gui_running = 0;
+		else if(key < 0x100)
 			on_key(key);
 		else if(!menu_is_open())
-			wm_key_ext(key, (int)((ev->key >> 16) & 0xFF));
+			wm_key_ext(key, mods);
 	}
 	else if(ev->type == TOS_INPUT_MOUSE)
 	{
@@ -486,7 +499,7 @@ static int usage(const char *why)
 	printf("        -l   the language of the desktop and its apps (en, de),\n");
 	printf("             $LANG by default\n");
 	printf("        -t   open the Terminal instead of the welcome window\n");
-	printf("        Escape gives the screen back.\n");
+	printf("        Ctrl+Shift+Backspace gives the screen back.\n");
 	return GUI_FAILED;
 }
 

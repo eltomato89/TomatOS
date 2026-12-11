@@ -33,9 +33,9 @@
 *                double click
 *      drag      the pointer moved with the button held, after a press
 *      release   the button came up
-*      key       a key, as the console delivers it (Escape and Tab are the
-*                desktop's and never arrive -- Tab does for a window made
-*                with TOS_WIN_F_KEYS)
+*      key       a key, as the console delivers it (Tab is the desktop's
+*                and never arrives, except for a window made with
+*                TOS_WIN_F_KEYS; Escape does since v0.10)
 *      keymod    (v0.10) instead of key, every key with its modifiers:
 *                the characters, and the keys without one as TOS_KEY_*
 *                with TOS_KMOD_* (abi.h) -- for a terminal

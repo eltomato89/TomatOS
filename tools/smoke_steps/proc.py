@@ -37,7 +37,7 @@ def console(servers):
 
 # (what ttytest prints, the keys for it, what it prints once it read them).
 # sendkey names; the keymap is German, so no y or z here (see KEYMAP in
-# smoke-test.py). Escape and Tab belong to the desktop and are not used.
+# smoke-test.py). Tab belongs to the desktop and is not used.
 TTY_STEPS = [
     ("ttytest: step 1:", ["a", "b", "d", "backspace", "c", "ret"],
      "ttytest: line [abc]"),

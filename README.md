@@ -796,10 +796,11 @@ has the files, the dock and how to add an app.
 
 The shell starts the desktop by itself once it is up, if the console is on a
 framebuffer — or whatever the `autostart` setting names instead.
-**Escape** (or *Return to Console* in the tomato menu) ends it and every app
-with it, and gives the console back with its scrollback intact; `gui` at the
+**Ctrl+Shift+Backspace** (or *Return to Console* in the tomato menu) ends it
+and every app with it, and gives the console back with its scrollback intact; `gui` at the
 prompt starts it again, `gui -l de` starts it and its apps in German and
-`gui -t` with the Terminal open. Tab brings the next window forward. Text
+`gui -t` with the Terminal open. Tab brings the next window forward; Escape belongs to the window in front
+(until v0.10 it left the desktop, which took it from vi over ssh). Text
 mode never starts it, so `make run` and a shift-held boot go straight to the
 prompt, and so does `nogui` on the kernel command line — the ISO's GRUB menu
 has a second entry with it.

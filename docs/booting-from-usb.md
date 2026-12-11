@@ -463,11 +463,11 @@ panel's own 1366x768 or 1600x900.
 
 **The boot does not stop at the prompt.** The shell starts what the
 `autostart` setting names — the desktop, by default — as soon as it is up,
-with `Starting the desktop -- its Terminal is this shell, and Escape` /
-`returns to the console.`, and a moment later the screen shows a menu bar, a
+with `Starting the desktop -- Ctrl+Shift+Backspace returns to the` /
+`console.`, and a moment later the screen shows a menu bar, a
 dock and a Welcome window. Nothing above is lost — the console keeps its
-scrollback while the desktop has the screen. Press **Escape** and the console
-is back with the boot log and the prompt under it; `gui` starts the desktop
+scrollback while the desktop has the screen. Press **Ctrl+Shift+Backspace** and
+the console is back with the boot log and the prompt under it; `gui` starts the desktop
 again.
 
 The desktop adapts to the mode rather than needing 1920x1080: at 1366x768
@@ -579,12 +579,12 @@ the long-term answer is then to look at why the EDID path did not catch the
 mode rather than to keep holding shift.
 
 If the console came up and showed the boot log, and the screen changed only
-when the desktop started — black, garbled, or frozen — **press Escape**. The
+when the desktop started — black, garbled, or frozen — **press Ctrl+Shift+Backspace**. The
 desktop draws into the very mode the console was already using, so a mode the
 panel cannot show would have been black from the start; a fault that appears
-only with the desktop is the desktop's, and Escape hands the screen back to
+only with the desktop is the desktop's, and Ctrl+Shift+Backspace hands the screen back to
 the console for as long as the program is still reading the keyboard. If
-Escape does nothing, power off and boot with shift held, which never starts
+that does nothing, power off and boot with shift held, which never starts
 it.
 
 If the screen went black **before** `vbe`, so you saw `a20`/`e820`/`load`/

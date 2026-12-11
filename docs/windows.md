@@ -133,7 +133,7 @@ same buttons merge into one entry, so a moving pointer costs one slot.
 
 | Event | Meaning |
 |---|---|
-| `TOS_EV_KEY` | A key, while the window has the focus. `key` is the character, as the console gives it, or (v0.10) a `TOS_KEY_*` for an arrow, Home, End, Page Up or Down, Insert, Delete or F1-F12; `a` has the `TOS_KMOD_*` held for those. Escape stays with the desktop, and so does Tab unless the window was made with `TOS_WIN_F_KEYS`. |
+| `TOS_EV_KEY` | A key, while the window has the focus. `key` is the character, as the console gives it, or (v0.10) a `TOS_KEY_*` for an arrow, Home, End, Page Up or Down, Insert, Delete, F1-F12 or Ctrl+Backspace (`TOS_KEY_BACKSPACE`); `a` has the `TOS_KMOD_*` held for those. Escape is the window's too (since v0.10); Ctrl+Shift+Backspace stays with the desktop, which it leaves, and so does Tab unless the window was made with `TOS_WIN_F_KEYS`. |
 | `TOS_EV_MOUSE_DOWN`, `TOS_EV_MOUSE_UP` | A press or release. `x` and `y` are relative to the window's top left. `buttons`: bit 0 left, bit 1 right, bit 2 middle. |
 | `TOS_EV_MOUSE_MOVE` | With no button down: the pointer over the window, each position once. With a button held after a press in the window: every move, wherever the pointer is, so coordinates can lie outside the window or be negative. |
 | `TOS_EV_FOCUS_IN`, `TOS_EV_FOCUS_OUT` | The window got or lost the keyboard. |

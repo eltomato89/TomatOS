@@ -45,8 +45,9 @@ started at the console print.
   lines that scrolled off the top. Any other key goes back to the bottom.
 - **Tab** is the shell's (completion), not the desktop's way to the next
   window: the Terminal's window is made with `TOS_WIN_F_KEYS`. Click
-  another window, or use the dock, to leave it. **Escape** is still the
-  desktop's, and goes back to the full-screen console.
+  another window, or use the dock, to leave it. **Escape** goes to the
+  Terminal too (vi, less); **Ctrl+Shift+Backspace** is the desktop's,
+  and goes back to the full-screen console. Ctrl+Backspace sends ^H.
 - Ctrl+C ends the job in front, Ctrl+D on an empty line ends the shell,
   and the window closes when the shell ends.
 

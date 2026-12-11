@@ -10,4 +10,4 @@ WINDOWS = Drag a window by its title bar. The three buttons in its corner close,
 HEAD_MENUS = Menus
 MENUS = The menu bar belongs to the frontmost app; its menu quits it. The tomato menu holds About TomatOS, the Terminal and the way back to the console. On the right are the keyboard layout, the network and the clock.
 HEAD_KEYS = Keyboard
-KEYS = Escape closes an open menu and otherwise returns to the console, which ends every app. Tab brings the next window to the front. The Calculator takes digits and + - * / = straight from the keyboard.
+KEYS = Ctrl+Shift+Backspace returns to the console, which ends every app. Escape closes an open menu and otherwise belongs to the window in front. Tab brings the next window to the front. The Calculator takes digits and + - * / = straight from the keyboard.

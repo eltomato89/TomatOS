@@ -605,6 +605,11 @@ typedef struct
 #define TOS_KEY_PGDN      0x107
 #define TOS_KEY_INS       0x108
 #define TOS_KEY_DEL       0x109
+/* Backspace with Ctrl held, which makes no character (plain Backspace is
+*  '\b', as ever). Ctrl+Shift+Backspace never reaches a window: it is how
+*  the desktop is left, a chord no program asks for, so that Escape can
+*  belong to the window in front -- to vi on the far end of an ssh. */
+#define TOS_KEY_BACKSPACE 0x10A
 #define TOS_KEY_F1        0x110     /* .. TOS_KEY_F1 + 11 for F12 */
 /* In a KEY event's a field: what was held. */
 #define TOS_KMOD_SHIFT    0x01
