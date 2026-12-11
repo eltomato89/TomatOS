@@ -127,6 +127,44 @@ static int check_host_key(void *arg, const ssh_pubkey *key)
 		        type, fp, type, o->known_hosts, line, label);
 		return -1;
 
+	case SSH_HOST_OTHER:
+		/* Known, with a key of another type: OpenSSH's warning, and the
+		*  question even under accept-new -- which adds keys for hosts
+		*  never seen, and this one has been seen. A man in the middle
+		*  without the server's Ed25519 key can offer an RSA key of his
+		*  own (hostkey_order() asks for the known type first, so a real
+		*  server that has it uses it); answering this question is the
+		*  only way such a key gets in. */
+		{
+			ssh_pubkey known;
+
+			memset(&known, 0, sizeof(known));
+			known.type = ssh_known_host_type(o->known_hosts, o->host, o->port);
+			fprintf(stderr,
+			        "The authenticity of host '%s' can't be established\n"
+			        "but keys of different type are already known for this host:\n"
+			        "%s key in %s:%d\n"
+			        "%s key fingerprint is %s.\n",
+			        label, ssh_pubkey_short_name(&known), o->known_hosts, line,
+			        type, fp);
+		}
+		if(o->strict != SSHCLI_STRICT_ASK || o->batch)
+		{
+			fprintf(stderr, "Host key verification needs a person here: a %s key "
+			        "for a host known by another key type is never added "
+			        "without asking.\n", type);
+			return -1;
+		}
+		rc = sshcli_ask("Are you sure you want to continue connecting (yes/no)? ",
+		                answer, sizeof(answer), 0);
+		for(;;)
+		{
+			if(rc < 0 || strcasecmp(answer, "no") == 0) return -1;
+			if(strcasecmp(answer, "yes") == 0) break;
+			rc = sshcli_ask("Please type 'yes' or 'no': ", answer, sizeof(answer), 0);
+		}
+		goto add;
+
 	default:
 		break;
 	}
@@ -150,6 +188,7 @@ static int check_host_key(void *arg, const ssh_pubkey *key)
 			rc = sshcli_ask("Please type 'yes' or 'no': ", answer, sizeof(answer), 0);
 		}
 	}
+add:
 	rc = ssh_known_host_add(o->known_hosts, o->host, o->port, key);
 	if(rc != 0)
 		fprintf(stderr, "%s: could not add the host key to %s: %s\n",

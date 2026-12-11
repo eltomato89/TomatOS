@@ -213,11 +213,19 @@ int  ssh_password_check(const char *password, const char *hash);
 *    SSH_HOST_UNKNOWN   no line for the host with a key of this type
 *    SSH_HOST_CHANGED   a line for the host holds a different key of the
 *                       same type: the warning case. *line is its number.
-*  A missing file is UNKNOWN. A key of another type for the same host
-*  counts as UNKNOWN, as in OpenSSH: the server may have several. */
+*    SSH_HOST_OTHER     no key of this type, but the host is known with a
+*                       key of another type. *line is the first such line.
+*  A missing file is UNKNOWN. OTHER is not CHANGED -- a server may have
+*  keys of several types, and offer another one after an upgrade -- but
+*  it is not a host never seen either: a man in the middle who has no
+*  Ed25519 key of the server's can still offer an RSA key of his own, and
+*  to a client that treated that as a new host the first warning would be
+*  a question it is used to answering with yes. ssh asks with OpenSSH's
+*  warning, and never adds such a key without asking (cli.c). */
 #define SSH_HOST_KNOWN    0
 #define SSH_HOST_UNKNOWN  1
 #define SSH_HOST_CHANGED  2
+#define SSH_HOST_OTHER    3
 int  ssh_known_host(const char *path, const char *host, int port,
                     const ssh_pubkey *k, int *line);
 /* The key type the file knows for the host first, or 0 -- so a client can

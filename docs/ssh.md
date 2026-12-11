@@ -65,6 +65,15 @@ A host key that is **different** from the one known_hosts has for the host
 is refused whatever the options say, with OpenSSH's warning and the line
 that holds the old key. If the change is expected, remove that line.
 
+A key of a **type** the file has no line for, for a host it knows with
+another type (an RSA key from a host known by its Ed25519 key), is not
+taken for a new host: ssh shows OpenSSH's "keys of different type are
+already known for this host" with the line that has the other one, and
+asks -- under `accept-new`, `no` and `BatchMode` too, where it refuses
+instead, since asking is the only way such a key gets in. A real server
+with several keys is asked for the known type first and never gets
+here.
+
 **Logging in.** ssh tries, in order: the key in `/ETC/SSH/ID_ED25519` (or
 `-i`), then -- if the server offers them -- keyboard-interactive and
 password, asking at the console without echo, three times at most. A
