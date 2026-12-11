@@ -73,6 +73,16 @@
 *  Nothing here prints, on any path -- dhcp.c had one leftover printf in its
 *  handler and it interleaved into the middle of the shell's output.
 *
+*  Listening is where this rule bites hardest, because a passive open is a
+*  connection that BEGINS on the receive path: the SYN arrives, and the
+*  connection it asks for needs a slot and 36 KiB of buffers before the
+*  SYN,ACK can carry a window. So nothing is created there. tcp_listen()
+*  takes the slots and the buffers for its whole backlog up front, in task
+*  context, as spares; a SYN only turns a spare into a connection, a failed
+*  handshake only turns it back, and the spare an accepted connection took
+*  with it is replaced in tcp_accept() or tcp_poll() -- task context again.
+*  See "Listening" below.
+*
 *  4. SENDING FROM THE INTERRUPT MAY FAIL, AND THAT IS NOT AN ERROR.
 *
 *  ip.c builds every packet in one shared buffer and refuses a second writer
@@ -316,7 +326,39 @@ typedef struct
 
     uint32_t bytes_sent;           /* irq:  acknowledged by the peer        */
     volatile uint32_t bytes_received; /* irq: delivered into the ring       */
+
+    /* Listening. A slot is one of four things, see TCP_ROLE_*; everything a
+    *  passive open needs besides the fields above is here. */
+    uint8_t  role;                 /* both: TCP_ROLE_*                      */
+    uint8_t  parent;               /* task: CHILD, SPARE -- the listener's
+                                   *  index in tcp_conns                    */
+    uint8_t  backlog;              /* task: LISTEN -- children it may hold  */
+    uint32_t local_ip;             /* task: LISTEN -- IP_ADDR_ANY or ours   */
+    uint32_t accept_seq;           /* irq:  CHILD -- order the handshakes
+                                   *  completed in, for tcp_accept()        */
 } tcp_conn;
+
+/* What a slot is, besides its TCP state.
+*
+*    CONN    a connection somebody holds or has disowned -- every slot before
+*            v0.10, and an accepted one from tcp_accept() on. 0, so that a
+*            slot cleared with memset is one.
+*    LISTEN  a listener: a local port and address, state TCP_LISTEN, no peer
+*            and no buffers. Its handle is its owner's.
+*    CHILD   a connection the listener has not handed over yet, in
+*            SYN_RECEIVED or after it: the handshake runs, data may already
+*            arrive, but no handle to it exists outside this file.
+*    SPARE   a slot and both buffers reserved for the listener's next SYN,
+*            state TCP_CLOSED. Invisible to everything but the listener's
+*            own code -- it is not a connection.
+*
+*  CHILD and SPARE together are never more than the listener's backlog, and
+*  tcp_alloc_slot() never takes any of the last three: they are the reason a
+*  SYN can be answered without allocating. */
+#define TCP_ROLE_CONN     0
+#define TCP_ROLE_LISTEN   1
+#define TCP_ROLE_CHILD    2
+#define TCP_ROLE_SPARE    3
 
 static tcp_conn tcp_conns[TCP_MAX_CONNS];
 
@@ -324,6 +366,12 @@ static tcp_conn tcp_conns[TCP_MAX_CONNS];
 *  reused does not resolve to the connection now living there. It may wrap;
 *  what matters is only that consecutive uses of one slot differ. */
 static uint16_t tcp_next_generation = 1;
+
+/* Stamped on a child when its handshake completes, so tcp_accept() hands
+*  connections out in the order they arrived rather than in slot order. A
+*  counter, not a sequence number; four billion handshakes is not a wrap
+*  this machine will see. */
+static uint32_t tcp_next_accept = 1;
 
 /* Segments under construction.
 *
@@ -581,7 +629,7 @@ static int tcp_outstanding(const tcp_conn *c)
 *
 *  The two buffers become useless at different moments and are freed at those
 *  moments rather than both at the end, because between them they are 36 KB
-*  and there are eight connections:
+*  and there are sixteen slots:
 *
 *    The send ring is dead once our FIN has been acknowledged. Nothing can
 *    ever be queued after a close and nothing unacknowledged is left, so
@@ -651,12 +699,29 @@ static void tcp_release_all(tcp_conn *c)
 *  past the end of its connection and uses it after the slot has been given
 *  to somebody else gets TCP_ENOCONN rather than somebody else's stream.
 *
-*  Four bits of index, which is room for sixteen connections -- more than
-*  TCP_MAX_CONNS will plausibly become, and the assertion is the mask in
-*  tcp_lookup(). The generation starts at 1, so no handle is ever 0 and a
-*  caller cannot confuse one with a null. */
+*  Four bits of index, which is room for sixteen connections -- exactly
+*  TCP_MAX_CONNS since listening took it there, and the line below refuses
+*  to compile the day it is raised past what four bits can say. The
+*  generation starts at 1, so no handle is ever 0 and a caller cannot
+*  confuse one with a null. */
 #define TCP_HANDLE_INDEX_BITS   4
 #define TCP_HANDLE_INDEX_MASK   0x0F
+
+typedef char tcp_max_conns_fits_the_handle
+             [(TCP_MAX_CONNS <= (1 << TCP_HANDLE_INDEX_BITS)) ? 1 : -1];
+
+/* A fresh generation for a slot that is starting a new life. Never 0, which
+*  would make handle 0 for index 0. */
+static uint16_t tcp_new_generation(void)
+{
+    uint16_t g;
+
+    g = tcp_next_generation++;
+    if (g == 0)
+        g = tcp_next_generation++;
+
+    return g;
+}
 
 static int tcp_handle_of(int index)
 {
@@ -724,7 +789,14 @@ static void tcp_free_slot(tcp_conn *c)
 *  a handle that no longer resolved, which a socket can only report as a
 *  reset. The holder gives the slot back when it is done (tcp_abort(),
 *  tcp_disown()). A machine whose every slot is held is out of connections,
-*  as one whose every descriptor is open is out of descriptors. */
+*  as one whose every descriptor is open is out of descriptors.
+*
+*  A listener's slots are never taken either: not the listener, not its
+*  children, not its spares. A spare looks idle -- CLOSED, nobody's handle
+*  -- but it is the promise listen() made that the next SYN can be answered
+*  without allocating, and a connect() that took it would break that promise
+*  silently. None of them is ever an orphan, which is what the second loop
+*  goes by; the role test there says so rather than rely on it. */
 static tcp_conn *tcp_alloc_slot(void)
 {
     tcp_conn *best;
@@ -743,7 +815,7 @@ static tcp_conn *tcp_alloc_slot(void)
 
     for (i = 0; i < TCP_MAX_CONNS; i++)
     {
-        if (!tcp_conns[i].orphan)
+        if (!tcp_conns[i].orphan || tcp_conns[i].role != TCP_ROLE_CONN)
             continue;
 
         age = tcp_ms_since(tcp_conns[i].state_ms);
@@ -935,6 +1007,17 @@ static void tcp_ack(tcp_conn *c, int from_irq)
 static int tcp_send_syn(tcp_conn *c)
 {
     return tcp_transmit(c, tcp_tx_task, c->iss, TCP_SYN, 1, 0);
+}
+
+/* A passive open's answer: our SYN and the acknowledgement of theirs in one
+*  segment, with our MSS. From both contexts -- the receive path answers the
+*  SYN at once, tcp_poll() retransmits it -- so the caller says which buffer;
+*  tcp_tx_irq has room for the option and needs no more, there is no
+*  payload. */
+static int tcp_send_synack(tcp_conn *c, int from_irq)
+{
+    return tcp_transmit(c, from_irq ? tcp_tx_irq : tcp_tx_task, c->iss,
+                        (uint8_t)(TCP_SYN | TCP_ACK), 1, 0);
 }
 
 /* Answers a segment that belongs to no connection.
@@ -1318,6 +1401,12 @@ static void tcp_retransmit(tcp_conn *c)
         return;
     }
 
+    if (c->state == TCP_SYN_RECEIVED)
+    {
+        tcp_send_synack(c, 0);
+        return;
+    }
+
     c->snd_nxt = c->snd_una;
 
     if (c->snd_wnd == 0)
@@ -1646,11 +1735,14 @@ static void tcp_receive_syn_sent(tcp_conn *c, const tcp_header *th,
     }
 
     /* A SYN with no acknowledgement is a simultaneous open: the peer is
-    *  trying to connect to us at the same moment. That needs SYN_RECEIVED,
-    *  which tcp.h says this stack does not have -- it never listens, so the
-    *  case can only arise from a peer that is confused or hostile. Reset it
-    *  and report the failure rather than leave the caller waiting on a state
-    *  machine that has nowhere to go. */
+    *  trying to connect to us at the same moment. That needs this connection
+    *  to move to SYN_RECEIVED, and tcp.h rules the case out: the state exists
+    *  since v0.10, but only for a passive open, a child of a listener, which
+    *  is set up from scratch by tcp_listen_syn(). An active open never goes
+    *  there -- the two ends would have to pick each other's ports at the
+    *  same moment, which only a peer that is confused or hostile does. Reset
+    *  it and report the failure rather than leave the caller waiting on a
+    *  state machine that has nowhere to go. */
     tcp_ctl(c, (uint8_t)(TCP_RST), 1);
     tcp_error = "the peer answered with a SYN of its own";
     tcp_kill(c, 1);
@@ -1950,6 +2042,310 @@ static void tcp_receive_conn(tcp_conn *c, const tcp_header *th,
         tcp_ack(c, 1);
 }
 
+/* ------------------------------------------------------------------ */
+/* Listening: the receive path                                         */
+/* ------------------------------------------------------------------ */
+
+/* A passive open, as this file does it.
+*
+*  A LISTENER is a slot of its own: a local port and address in
+*  TCP_LISTEN, no peer, no buffers, nothing to time. Around it sit its
+*  backlog's worth of slots, each a SPARE or a CHILD of it (TCP_ROLE_*):
+*
+*    listen()           1 listener + backlog spares, each with both buffers
+*    SYN                a spare becomes a child in SYN_RECEIVED, SYN,ACK out
+*    the peer's ACK     the child is ESTABLISHED and stamped for accept()
+*    accept()           the oldest such child becomes an ordinary connection
+*                       and leaves the listener; a new spare is taken
+*    no ACK, a reset    the child becomes a spare again, buffers and all
+*
+*  so the receive path only ever moves a slot between SPARE and CHILD and
+*  never allocates (rule 3). Children are matched by their four tuple like
+*  any connection, before any listener is looked at, so everything after
+*  the SYN goes to the right child without the listener being involved.
+*
+*  What a child's four tuple is NOT checked against: an existing connection
+*  of ours with the same peer and port, which would have matched first and
+*  never reached the listener. */
+
+/* Clears a child or a spare for its next use, keeping what makes it the
+*  listener's: the slot, its buffers, its parent and its handle's
+*  generation. Either context -- no allocation, no free. */
+static void tcp_child_clear(tcp_conn *c)
+{
+    uint8_t *snd;
+    uint8_t *rcv;
+    uint16_t generation;
+    uint8_t parent;
+
+    snd        = c->snd_buf;
+    rcv        = c->rcv_buf;
+    generation = c->generation;
+    parent     = c->parent;
+
+    memset((void *)c, 0, (size_t)sizeof(tcp_conn));
+
+    c->snd_buf    = snd;
+    c->rcv_buf    = rcv;
+    c->generation = generation;
+    c->parent     = parent;
+    c->state      = TCP_CLOSED;
+    c->used       = 1;
+}
+
+/* A child whose handshake failed, or that ended before anybody accepted it:
+*  back to the backlog as a spare. Either context. The generation moves on,
+*  so nothing that might have learnt the child's handle -- nothing should --
+*  can reach the next connection through it. */
+static void tcp_child_recycle(tcp_conn *c)
+{
+    tcp_child_clear(c);
+    c->role       = TCP_ROLE_SPARE;
+    c->generation = tcp_new_generation();
+}
+
+/* The listener for a SYN to dst_ip:dst_port, or 0. One per port: bind()
+*  refuses a second (tcp_port_in_use()), so the first found is the one. */
+static tcp_conn *tcp_find_listener(uint32_t dst_ip, uint16_t dst_port)
+{
+    tcp_conn *l;
+    int i;
+
+    for (i = 0; i < TCP_MAX_CONNS; i++)
+    {
+        l = &tcp_conns[i];
+
+        if (!l->used || l->role != TCP_ROLE_LISTEN)
+            continue;
+        if (l->local_port != dst_port)
+            continue;
+        if (l->local_ip != IP_ADDR_ANY && l->local_ip != dst_ip)
+            continue;
+
+        return l;
+    }
+
+    return 0;
+}
+
+/* A segment for a listener -- one that matched no connection. Only a SYN
+*  is the start of anything; what else to do with the rest is RFC 793's
+*  LISTEN case: a reset is ignored (there is nothing to reset), an
+*  acknowledgement is answered with a reset (it belongs to a connection that
+*  is not here, perhaps one the listener's close just reset), anything else
+*  is dropped. */
+static void tcp_listen_segment(tcp_conn *l, uint32_t src_ip, uint16_t src_port,
+                               const tcp_header *th, const uint8_t *segment,
+                               uint32_t data_off, uint32_t len,
+                               uint32_t seg_seq, uint8_t flags)
+{
+    tcp_conn *c;
+    int index;
+    int i;
+
+    if (flags & TCP_RST)
+    {
+        stat_drop++;
+        return;
+    }
+
+    if (flags & TCP_ACK)
+    {
+        tcp_reset_stranger(src_ip, src_port, l->local_port, th,
+                           (len - data_off) +
+                           ((flags & TCP_SYN) ? 1UL : 0UL) +
+                           ((flags & TCP_FIN) ? 1UL : 0UL));
+        stat_drop++;
+        return;
+    }
+
+    if (!(flags & TCP_SYN))
+    {
+        stat_drop++;
+        return;
+    }
+
+    /* A spare of this listener's with both buffers -- which every spare
+    *  has, tcp_listen_replenish() makes no other kind. */
+    index = (int)(l - tcp_conns);
+    c = 0;
+    for (i = 0; i < TCP_MAX_CONNS; i++)
+    {
+        if (!tcp_conns[i].used || tcp_conns[i].role != TCP_ROLE_SPARE)
+            continue;
+        if ((int)tcp_conns[i].parent != index)
+            continue;
+        if (tcp_conns[i].snd_buf == 0 || tcp_conns[i].rcv_buf == 0)
+            continue;
+
+        c = &tcp_conns[i];
+        break;
+    }
+
+    if (c == 0)
+    {
+        /* The backlog is full. No answer at all, rather than a reset: a
+        *  reset would tell the peer nobody listens here, which is false,
+        *  and silence makes it send the SYN again on its own schedule --
+        *  by which time accept() may have made room. Linux does the same
+        *  with a full queue. */
+        stat_drop++;
+        return;
+    }
+
+    stat_rx++;
+
+    tcp_child_clear(c);
+    c->role       = TCP_ROLE_CHILD;
+    c->peer_ip    = src_ip;
+    c->peer_port  = src_port;
+    c->local_port = l->local_port;
+
+    /* Their SYN occupies their ISN, so the first byte of theirs is one past
+    *  it -- the mirror of what tcp_connect() does with ours. Any data the
+    *  SYN carried is not taken: it is legal, nobody sends it, and leaving
+    *  it unacknowledged makes the peer send it again once the handshake is
+    *  done. */
+    c->irs     = seg_seq;
+    c->rcv_nxt = seg_seq + 1UL;
+    c->rcv_end = c->rcv_nxt;
+    c->rcv_rd  = c->rcv_nxt;
+
+    c->iss      = tcp_initial_sequence(src_ip, src_port, l->local_port);
+    c->snd_una  = c->iss;
+    c->snd_nxt  = c->iss + 1UL;
+    c->snd_end  = c->iss + 1UL;
+    c->snd_high = c->snd_nxt;
+
+    /* The peer's window as its SYN states it, until its ACK says more. The
+    *  SYN's sequence number is the one this window was sent with, so the
+    *  WL1/WL2 test in tcp_window_update() starts from it. */
+    c->snd_wnd = (uint32_t)ntohs(th->window);
+    c->snd_wl1 = seg_seq;
+    c->snd_wl2 = c->iss;
+
+    tcp_apply_mss(c, tcp_option_mss(segment, data_off));
+
+    c->rto      = TCP_RTO_INIT;
+    c->state    = TCP_SYN_RECEIVED;
+    c->state_ms = (uint32_t)timer_get_ticks();
+
+    c->rtt_active   = 1;
+    c->rtt_start_ms = (uint32_t)timer_get_ticks();
+    c->rtt_seq      = c->snd_nxt;
+
+    /* Armed before the SYN,ACK goes, for the reason tcp_connect() gives:
+    *  the answer can be processed before the send returns. If the send
+    *  never leaves the machine -- ARP, or ip.c busy with a task's packet --
+    *  tcp_transmit() marks it unsent and tcp_poll() tries again in 50 ms. */
+    tcp_timer_arm(c);
+
+    tcp_send_synack(c, 1);
+
+    if (c->unsent_tries > 0)
+        c->rtx_timeout = TCP_UNSENT_MS;
+}
+
+/* One segment for a child in SYN_RECEIVED: its handshake's last step.
+*
+*  RFC 793 again, cut down to the one end this state has here (it is only
+*  ever reached from LISTEN): a segment has to be inside the window first,
+*  a reset ends the attempt, a SYN that is their first one again means our
+*  SYN,ACK was lost, and the acknowledgement that names our SYN completes
+*  the open. Anything the same segment carries -- the client's first bytes
+*  ride on the ACK often enough -- is then the established connection's,
+*  and tcp_receive_conn() takes it. */
+static void tcp_receive_syn_rcvd(tcp_conn *c, const tcp_header *th,
+                                 const uint8_t *segment, uint32_t data_off,
+                                 uint32_t len, uint32_t seg_seq,
+                                 uint32_t seg_ack, uint8_t flags)
+{
+    /* Their own SYN again, at their ISN: our SYN,ACK did not arrive, or not
+    *  yet. Answer it again now rather than wait for our timer -- the peer
+    *  has just told us it is waiting. Checked before the window, because it
+    *  sits one below rcv_nxt and would fail it. */
+    if ((flags & TCP_SYN) && !(flags & (TCP_ACK | TCP_RST)) &&
+        seg_seq == c->irs)
+    {
+        stat_rx++;
+        tcp_send_synack(c, 1);
+        return;
+    }
+
+    if (!tcp_acceptable(c, seg_seq, len - data_off, (uint32_t)tcp_window(c)))
+    {
+        if (!(flags & TCP_RST))
+            tcp_ack(c, 1);
+        stat_drop++;
+        return;
+    }
+
+    if (flags & TCP_RST)
+    {
+        /* Exactly at rcv_nxt, as RFC 5961 asks of every reset; one merely
+        *  inside the window is not believed here either. The attempt is
+        *  over and the slot goes back to the backlog. */
+        if (seg_seq == c->rcv_nxt)
+        {
+            stat_rx++;
+            tcp_child_recycle(c);
+        }
+        else
+            stat_drop++;
+        return;
+    }
+
+    if (flags & TCP_SYN)
+    {
+        /* A different SYN inside the window: the peer restarted. This
+        *  attempt is dead; its retransmitted SYN will find a spare. */
+        stat_rx++;
+        tcp_ctl(c, TCP_RST, 1);
+        tcp_child_recycle(c);
+        return;
+    }
+
+    if (!(flags & TCP_ACK))
+    {
+        stat_drop++;
+        return;
+    }
+
+    if (seg_ack != c->iss + 1UL)
+    {
+        /* Not an acknowledgement of our SYN: a reset carrying their own
+        *  acknowledgement as its sequence, the one number they will
+        *  believe, and the child waits on for the real one. */
+        tcp_reset_stranger(c->peer_ip, c->peer_port, c->local_port, th, 0);
+        stat_drop++;
+        return;
+    }
+
+    c->snd_una = seg_ack;
+    c->snd_wnd = (uint32_t)ntohs(th->window);
+    c->snd_wl1 = seg_seq;
+    c->snd_wl2 = seg_ack;
+
+    if (c->rtt_active && seq_ge(seg_ack, c->rtt_seq))
+    {
+        c->rtt_active = 0;
+        tcp_rtt_sample(c, tcp_ms_since(c->rtt_start_ms));
+    }
+
+    c->state      = TCP_ESTABLISHED;
+    c->state_ms   = (uint32_t)timer_get_ticks();
+    c->accept_seq = tcp_next_accept++;
+    tcp_timer_stop(c);
+
+    /* What else the segment held -- data, a FIN -- is the established
+    *  connection's to take. A bare ACK is done with here. */
+    if (len > data_off || (flags & TCP_FIN))
+        tcp_receive_conn(c, th, segment, data_off, len, seg_seq, seg_ack,
+                         flags);
+    else
+        stat_rx++;
+}
+
 /* Called by ip.c for protocol 6, from the card's interrupt.
 *
 *  Nothing here prints, allocates or waits. Every field is checked before it
@@ -2016,14 +2412,18 @@ void tcp_receive(uint32_t src_ip, uint32_t dst_ip,
 
     /* Find the connection this belongs to. A slot in TCP_CLOSED is not one:
     *  it is a finished connection whose handle is still being held open for
-    *  its owner, and a segment arriving for it is a stray from a peer that
-    *  has not caught up. */
+    *  its owner, or a listener's spare, and a segment arriving for it is a
+    *  stray from a peer that has not caught up. A listener is not one
+    *  either -- it has no peer -- and is only asked once no connection has
+    *  claimed the segment, so that a listener on a port never sees what
+    *  belongs to a connection on it. */
     c = 0;
     for (i = 0; i < TCP_MAX_CONNS; i++)
     {
         if (!tcp_conns[i].used)
             continue;
-        if (tcp_conns[i].state == TCP_CLOSED)
+        if (tcp_conns[i].state == TCP_CLOSED ||
+            tcp_conns[i].role == TCP_ROLE_LISTEN)
             continue;
         if (tcp_conns[i].local_port != dst_port)
             continue;
@@ -2038,8 +2438,17 @@ void tcp_receive(uint32_t src_ip, uint32_t dst_ip,
 
     if (c == 0)
     {
+        c = tcp_find_listener(dst_ip, dst_port);
+        if (c != 0)
+        {
+            tcp_listen_segment(c, src_ip, src_port, th, segment, data_off,
+                               len, seg_seq, flags);
+            return;
+        }
+
         /* Nobody's. Reset it so the peer stops retransmitting into a machine
-        *  that has forgotten the connection ever existed. */
+        *  that has forgotten the connection ever existed -- or, for a SYN,
+        *  so that it learns nobody listens on that port: a refusal. */
         tcp_reset_stranger(src_ip, src_port, dst_port, th,
                            (len - data_off) +
                            ((flags & TCP_SYN) ? 1UL : 0UL) +
@@ -2050,8 +2459,127 @@ void tcp_receive(uint32_t src_ip, uint32_t dst_ip,
 
     if (c->state == TCP_SYN_SENT)
         tcp_receive_syn_sent(c, th, segment, data_off, seg_seq, seg_ack, flags);
+    else if (c->state == TCP_SYN_RECEIVED)
+        tcp_receive_syn_rcvd(c, th, segment, data_off, len, seg_seq, seg_ack,
+                             flags);
     else
         tcp_receive_conn(c, th, segment, data_off, len, seg_seq, seg_ack, flags);
+}
+
+/* ------------------------------------------------------------------ */
+/* Listening: task context                                             */
+/* ------------------------------------------------------------------ */
+
+/* How many slots stand behind listener l right now: its children, whatever
+*  state they are in, and its spares. */
+static int tcp_listen_reserved(const tcp_conn *l)
+{
+    int index;
+    int count;
+    int i;
+
+    index = (int)(l - tcp_conns);
+    count = 0;
+
+    for (i = 0; i < TCP_MAX_CONNS; i++)
+    {
+        if (!tcp_conns[i].used)
+            continue;
+        if (tcp_conns[i].role != TCP_ROLE_CHILD &&
+            tcp_conns[i].role != TCP_ROLE_SPARE)
+            continue;
+        if ((int)tcp_conns[i].parent == index)
+            count++;
+    }
+
+    return count;
+}
+
+/* Tops the listener's backlog up to what listen() asked for: a free slot
+*  and both buffers for every child accept() has taken away. TASK CONTEXT
+*  ONLY -- this is the allocation the receive path is not allowed to make,
+*  made ahead of time.
+*
+*  May fall short, and that is not an error: a table whose every slot is
+*  held, or a heap that is out, leaves the backlog one smaller until a later
+*  call finds room. tcp_accept() calls this as it hands a child over, and
+*  tcp_poll() on every pass, which the drain task runs after every frame --
+*  so the SYN that found no spare is followed by a poll that makes one, and
+*  the peer's retransmission of it finds it. */
+static void tcp_listen_replenish(tcp_conn *l)
+{
+    tcp_conn *c;
+    uint8_t *snd;
+    uint8_t *rcv;
+    int have;
+
+    have = tcp_listen_reserved(l);
+
+    while (have < (int)l->backlog)
+    {
+        c = tcp_alloc_slot();
+        if (c == 0)
+            return;
+
+        snd = (uint8_t *)malloc((size_t)TCP_SND_BUF);
+        rcv = (uint8_t *)malloc((size_t)TCP_RCV_BUF);
+
+        if (snd == 0 || rcv == 0)
+        {
+            if (snd != 0)
+                free(snd);
+            if (rcv != 0)
+                free(rcv);
+            return;
+        }
+
+        memset((void *)c, 0, (size_t)sizeof(tcp_conn));
+
+        c->snd_buf    = snd;
+        c->rcv_buf    = rcv;
+        c->parent     = (uint8_t)(l - tcp_conns);
+        c->role       = TCP_ROLE_SPARE;
+        c->state      = TCP_CLOSED;
+        c->generation = tcp_new_generation();
+
+        /* Last: from here on the slot is taken. */
+        c->used = 1;
+
+        have++;
+    }
+}
+
+/* Ends a listener and everything that is still its: children are reset --
+*  their peers have done nothing wrong, but nobody will ever accept them, and
+*  a FIN would say the opposite -- and spares are freed with their buffers.
+*  Connections accepted earlier are not the listener's and are not touched.
+*  TASK CONTEXT: it frees. */
+static void tcp_listen_close(tcp_conn *l)
+{
+    tcp_conn *c;
+    int index;
+    int i;
+
+    index = (int)(l - tcp_conns);
+
+    for (i = 0; i < TCP_MAX_CONNS; i++)
+    {
+        c = &tcp_conns[i];
+
+        if (!c->used)
+            continue;
+        if (c->role != TCP_ROLE_CHILD && c->role != TCP_ROLE_SPARE)
+            continue;
+        if ((int)c->parent != index)
+            continue;
+
+        if (c->role == TCP_ROLE_CHILD && c->state != TCP_CLOSED)
+            tcp_ctl(c, TCP_RST, 0);
+
+        tcp_free_slot(c);
+    }
+
+    tcp_free_slot(l);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2063,9 +2591,32 @@ void tcp_receive(uint32_t src_ip, uint32_t dst_ip,
 *  patience is given up on. */
 static void tcp_poll_conn(tcp_conn *c)
 {
+    /* A listener has no timers of its own; what it has is a backlog that
+    *  accept() may have left short, and this is task context. A spare has
+    *  nothing to do at all. */
+    if (c->role == TCP_ROLE_LISTEN)
+    {
+        tcp_listen_replenish(c);
+        return;
+    }
+    if (c->role == TCP_ROLE_SPARE)
+        return;
+
+    /* A child that ended before anybody accepted it -- reset by its peer,
+    *  or given up on -- goes back to the backlog with its buffers. Nobody
+    *  holds it, so there is nobody to keep the end for. */
+    if (c->role == TCP_ROLE_CHILD && c->state == TCP_CLOSED)
+    {
+        tcp_child_recycle(c);
+        return;
+    }
+
     /* Whatever the receive path made releasable, release now -- it could not
-    *  do it itself. */
-    tcp_release(c);
+    *  do it itself. Not a child's: its buffers are the listener's promise
+    *  until somebody accepts it, and a peer that sent its FIN before that
+    *  would otherwise find the receive buffer gone. */
+    if (c->role != TCP_ROLE_CHILD)
+        tcp_release(c);
 
     /* An acknowledgement the interrupt owed and could not send, because ip.c
     *  was busy with somebody else's packet. */
@@ -2149,6 +2700,8 @@ static void tcp_poll_conn(tcp_conn *c)
 
         if (c->state == TCP_SYN_SENT)
             tcp_send_syn(c);
+        else if (c->state == TCP_SYN_RECEIVED)
+            tcp_send_synack(c, 0);
         else
         {
             c->snd_nxt = c->snd_una;
@@ -2176,6 +2729,19 @@ static void tcp_poll_conn(tcp_conn *c)
             tcp_error = "no answer from the peer";
             tcp_kill(c, 0);
             tcp_release(c);
+            return;
+        }
+    }
+    else if (c->state == TCP_SYN_RECEIVED)
+    {
+        /* The same patience for the passive half of a handshake: our
+        *  SYN,ACK on the 1/2/4/8 second schedule, then the attempt is
+        *  dropped without a reset -- a peer that never answered either went
+        *  away or never existed (a SYN with a forged source), and either way
+        *  the spare is wanted back for somebody who will. */
+        if (c->retries > TCP_SYN_RETRIES)
+        {
+            tcp_child_recycle(c);
             return;
         }
     }
@@ -2379,6 +2945,231 @@ int tcp_connect(uint32_t dst, uint16_t port)
     return r;
 }
 
+/* A port for a listener that was asked for none: from the ephemeral range,
+*  like a client's, and used by no slot of any kind -- a listener's port is
+*  every one of its connections' local port, so it must not be one a client
+*  connection already has. 0 when 32 draws found nothing free. */
+static uint16_t tcp_pick_listen_port(void)
+{
+    uint16_t port;
+    int attempt;
+    int taken;
+    int i;
+
+    for (attempt = 0; attempt < 32; attempt++)
+    {
+        port = (uint16_t)(TCP_PORT_FIRST + (tcp_mix(0x15) % TCP_PORT_COUNT));
+
+        taken = 0;
+        for (i = 0; i < TCP_MAX_CONNS; i++)
+        {
+            if (tcp_conns[i].used && tcp_conns[i].local_port == port)
+            {
+                taken = 1;
+                break;
+            }
+        }
+
+        if (!taken)
+            return port;
+    }
+
+    return 0;
+}
+
+static int tcp_listen_unlocked(uint32_t local_ip, uint16_t port, int backlog)
+{
+    tcp_conn *l;
+    int index;
+    int i;
+
+    if (backlog < 1)
+        backlog = 1;
+    if (backlog > TCP_LISTEN_MAX)
+        backlog = TCP_LISTEN_MAX;
+
+    if (port == 0)
+    {
+        port = tcp_pick_listen_port();
+        if (port == 0)
+        {
+            tcp_error = "no free local port";
+            return TCP_ENOCONN;
+        }
+    }
+    else
+    {
+        /* One listener per port, whatever address each would answer on:
+        *  this machine has one address, so two listeners on a port would
+        *  both want every SYN to it. */
+        for (i = 0; i < TCP_MAX_CONNS; i++)
+        {
+            if (tcp_conns[i].used && tcp_conns[i].role == TCP_ROLE_LISTEN &&
+                tcp_conns[i].local_port == port)
+            {
+                tcp_error = "something already listens on that port";
+                return TCP_EINUSE;
+            }
+        }
+    }
+
+    l = tcp_alloc_slot();
+    if (l == 0)
+    {
+        tcp_error = "all connections are in use";
+        return TCP_ENOCONN;
+    }
+
+    index = (int)(l - tcp_conns);
+
+    memset((void *)l, 0, (size_t)sizeof(tcp_conn));
+
+    l->generation = tcp_new_generation();
+    l->role       = TCP_ROLE_LISTEN;
+    l->state      = TCP_LISTEN;
+    l->state_ms   = (uint32_t)timer_get_ticks();
+    l->local_port = port;
+    l->local_ip   = local_ip;
+    l->backlog    = (uint8_t)backlog;
+
+    /* Taken before the spares are, so tcp_alloc_slot() does not hand the
+    *  same free slot out twice. No SYN can find it before the spares exist
+    *  -- the receive path does not run while this holds the network lock --
+    *  and one that finds it with fewer is simply one the backlog is full
+    *  for. */
+    l->used = 1;
+
+    /* All of the backlog now, or no listener: a listen() that succeeded
+    *  with a backlog it could not hold would be a promise broken by the
+    *  first busy moment, and the program would never be told. */
+    tcp_listen_replenish(l);
+
+    if (tcp_listen_reserved(l) < backlog)
+    {
+        tcp_listen_close(l);
+        tcp_error = "not enough connections or memory for the backlog";
+        return TCP_ENOCONN;
+    }
+
+    tcp_error = "";
+
+    return tcp_handle_of(index);
+}
+
+int tcp_listen(uint32_t local_ip, uint16_t port, int backlog)
+{
+    int r;
+
+    net_lock();
+    r = tcp_listen_unlocked(local_ip, port, backlog);
+    net_unlock();
+
+    return r;
+}
+
+static int tcp_accept_unlocked(int listener, uint32_t *peer_ip,
+                               uint16_t *peer_port)
+{
+    tcp_conn *l;
+    tcp_conn *c;
+    tcp_conn *best;
+    int index;
+    int i;
+
+    l = tcp_lookup(listener);
+    if (l == 0 || l->role != TCP_ROLE_LISTEN)
+    {
+        tcp_error = "not a listener";
+        return TCP_ENOCONN;
+    }
+
+    index = (int)(l - tcp_conns);
+    best = 0;
+
+    for (i = 0; i < TCP_MAX_CONNS; i++)
+    {
+        c = &tcp_conns[i];
+
+        if (!c->used || c->role != TCP_ROLE_CHILD)
+            continue;
+        if ((int)c->parent != index)
+            continue;
+
+        /* Ended before its turn: back to the backlog now rather than at the
+        *  next poll, so the count accept() and poll() see is the truth. */
+        if (c->state == TCP_CLOSED)
+        {
+            tcp_child_recycle(c);
+            continue;
+        }
+
+        /* Still in the handshake. A child is only ever ESTABLISHED or, if
+        *  its peer has sent its FIN already, CLOSE_WAIT after it -- it
+        *  sends nothing of its own until somebody holds it. */
+        if (c->state == TCP_SYN_RECEIVED)
+            continue;
+
+        if (best == 0 || c->accept_seq < best->accept_seq)
+            best = c;
+    }
+
+    if (best == 0)
+        return TCP_EWOULDBLOCK;
+
+    /* From here on it is an ordinary connection, held by whoever called. */
+    best->role   = TCP_ROLE_CONN;
+    best->parent = 0;
+
+    if (peer_ip != 0)
+        *peer_ip = best->peer_ip;
+    if (peer_port != 0)
+        *peer_port = best->peer_port;
+
+    tcp_listen_replenish(l);
+
+    tcp_error = "";
+
+    return tcp_handle_of((int)(best - tcp_conns));
+}
+
+int tcp_accept(int listener, uint32_t *peer_ip, uint16_t *peer_port)
+{
+    int r;
+
+    net_lock();
+    r = tcp_accept_unlocked(listener, peer_ip, peer_port);
+    net_unlock();
+
+    return r;
+}
+
+int tcp_port_in_use(uint16_t port, int any_connection)
+{
+    tcp_conn *c;
+    int used;
+    int i;
+
+    used = 0;
+
+    net_lock();
+    for (i = 0; i < TCP_MAX_CONNS && !used; i++)
+    {
+        c = &tcp_conns[i];
+
+        if (!c->used || c->local_port != port)
+            continue;
+
+        if (c->role == TCP_ROLE_LISTEN)
+            used = 1;
+        else if (any_connection && c->role == TCP_ROLE_CONN &&
+                 c->state != TCP_CLOSED)
+            used = 1;
+    }
+    net_unlock();
+
+    return used;
+}
+
 static int tcp_send_unlocked(int handle, const void *data, uint32_t len)
 {
     tcp_conn *c;
@@ -2548,6 +3339,14 @@ static int tcp_close_unlocked(int handle)
         return TCP_ENOCONN;
     }
 
+    /* A listener has no direction to close: RFC 793's CLOSE in LISTEN
+    *  deletes it, and its unaccepted connections with it. */
+    if (c->role == TCP_ROLE_LISTEN)
+    {
+        tcp_listen_close(c);
+        return 0;
+    }
+
     switch (c->state)
     {
     case TCP_SYN_SENT:
@@ -2607,6 +3406,12 @@ static void tcp_abort_unlocked(int handle)
     if (c == 0)
         return;
 
+    if (c->role == TCP_ROLE_LISTEN)
+    {
+        tcp_listen_close(c);
+        return;
+    }
+
     /* A reset, so the peer learns the connection failed rather than ended --
     *  which is a different thing to whoever is reading at the other end.
     *  Nothing is sent from TIME_WAIT or CLOSED: there is no peer left that
@@ -2637,8 +3442,10 @@ static void tcp_disown_unlocked(int handle)
 
     /* Over already, never begun, or with data the program did not read: no
     *  orderly close to finish. tcp_abort() sends the reset where one is
-    *  due and gives the slot back now. */
-    if (c->state == TCP_CLOSED || c->state == TCP_SYN_SENT ||
+    *  due and gives the slot back now. A listener has no close to finish
+    *  either, and tcp_abort() ends it the one way it can end. */
+    if (c->role == TCP_ROLE_LISTEN ||
+        c->state == TCP_CLOSED || c->state == TCP_SYN_SENT ||
         (c->rcv_buf != 0 && seq_diff(c->rcv_rd, c->rcv_end) > 0))
     {
         tcp_abort_unlocked(handle);
@@ -2669,10 +3476,36 @@ static int tcp_conn_info_unlocked(int handle, uint32_t *readable,
     tcp_conn *c;
     uint32_t r;
     uint32_t w;
+    int i;
 
     c = tcp_lookup(handle);
     if (c == 0)
         return TCP_ENOCONN;
+
+    if (c->role == TCP_ROLE_LISTEN)
+    {
+        /* What tcp_accept() would hand over: children past their
+        *  handshake. One that ended before its turn is not counted -- the
+        *  next accept() recycles it rather than hand it out. */
+        r = 0;
+        for (i = 0; i < TCP_MAX_CONNS; i++)
+        {
+            if (tcp_conns[i].used && tcp_conns[i].role == TCP_ROLE_CHILD &&
+                (int)tcp_conns[i].parent == (int)(c - tcp_conns) &&
+                tcp_conns[i].state != TCP_SYN_RECEIVED &&
+                tcp_conns[i].state != TCP_CLOSED)
+                r++;
+        }
+
+        if (readable != 0)
+            *readable = r;
+        if (writable != 0)
+            *writable = 0;
+        if (reset != 0)
+            *reset = 0;
+
+        return TCP_LISTEN;
+    }
 
     r = 0;
     if (c->rcv_buf != 0)
@@ -2716,7 +3549,8 @@ int tcp_busy(void)
     net_lock();
     for (i = 0; i < TCP_MAX_CONNS; i++)
     {
-        if (tcp_conns[i].used && tcp_conns[i].state != TCP_CLOSED)
+        if (tcp_conns[i].used && tcp_conns[i].state != TCP_CLOSED &&
+            tcp_conns[i].state != TCP_LISTEN)
         {
             busy = 1;
             break;
@@ -2762,6 +3596,8 @@ const char *tcp_state_name(int state)
     case TCP_TIME_WAIT:   return "TIME_WAIT";
     case TCP_CLOSE_WAIT:  return "CLOSE_WAIT";
     case TCP_LAST_ACK:    return "LAST_ACK";
+    case TCP_LISTEN:      return "LISTEN";
+    case TCP_SYN_RECEIVED: return "SYN_RECEIVED";
     default:              return "unknown";
     }
 }
@@ -2780,7 +3616,7 @@ static int tcp_conn_count_unlocked(void)
 
     for (i = 0; i < TCP_MAX_CONNS; i++)
     {
-        if (tcp_conns[i].used)
+        if (tcp_conns[i].used && tcp_conns[i].role != TCP_ROLE_SPARE)
             count++;
     }
 
@@ -2813,7 +3649,7 @@ static int tcp_conn_get_unlocked(int index, int *handle, uint32_t *peer, uint16_
 
     for (i = 0; i < TCP_MAX_CONNS; i++)
     {
-        if (!tcp_conns[i].used)
+        if (!tcp_conns[i].used || tcp_conns[i].role == TCP_ROLE_SPARE)
             continue;
 
         if (seen != index)

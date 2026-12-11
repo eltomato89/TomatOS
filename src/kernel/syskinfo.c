@@ -432,7 +432,9 @@ static uint32_t ki_tcp_state(int state)
 {
 	switch (state)
 	{
+	case TCP_LISTEN:      return 2;
 	case TCP_SYN_SENT:    return 3;
+	case TCP_SYN_RECEIVED: return 4;
 	case TCP_ESTABLISHED: return 5;
 	case TCP_FIN_WAIT_1:  return 6;
 	case TCP_FIN_WAIT_2:  return 7;

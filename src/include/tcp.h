@@ -30,30 +30,43 @@
 *  a FIN that would otherwise be answered by a machine that has forgotten the
 *  connection ever existed.
 *
-*  Scope, deliberately: active open only -- this connects, it does not listen,
-*  which halves the state machine and costs nothing we need. No out of order
-*  reassembly: a segment that arrives early is dropped and the peer resends it,
-*  which is legal, simple, and slow only on a lossy link. No Nagle, no delayed
-*  acknowledgement, no window scaling, no selective acknowledgement, no urgent
-*  data, no congestion control beyond a retransmission timer -- a hobby kernel
-*  fetching a page over a virtual network is not where any of those earn their
-*  complexity.
+*  Scope, deliberately: both opens, active (tcp_connect()) and passive
+*  (tcp_listen(), tcp_accept()), but not the simultaneous open in which two
+*  ends send each other a SYN at once -- that needs a SYN_SENT connection to
+*  turn into a SYN_RECEIVED one, and no program on this machine asks for it.
+*  No out of order reassembly: a segment that arrives early is dropped and
+*  the peer resends it, which is legal, simple, and slow only on a lossy
+*  link. No Nagle, no delayed acknowledgement, no window scaling, no
+*  selective acknowledgement, no urgent data, no congestion control beyond a
+*  retransmission timer -- a hobby kernel fetching a page over a virtual
+*  network is not where any of those earn their complexity.
 */
 #ifndef __TCP_H
 #define __TCP_H
 
 #include "typedefs.h"
 
-/* Connections open at once. Each one costs its buffers, and those come from
-*  the heap when it opens rather than from .bss, so this is a limit on
-*  simultaneous use and not a permanent cost.
+/* Slots in the connection table. Each connection costs its buffers, and
+*  those come from the heap when it opens rather than from .bss, so this is a
+*  limit on simultaneous use and not a permanent cost.
 *
-*  Eight, up from four: a web page is a document plus its pictures and style
-*  sheets, a browser fetches several at once, and connections a program has
-*  closed stay in the table for a while to finish the protocol (FIN, then
-*  TIME_WAIT). The handle packs the index into four bits, so sixteen is the
-*  ceiling this could grow to without touching tcp.c. */
-#define TCP_MAX_CONNS      8
+*  Sixteen, which is the ceiling: the handle packs the index into four bits.
+*  It was four, then eight -- a web page is a document plus its pictures, a
+*  browser fetches several at once, and connections a program has closed stay
+*  in the table for a while to finish the protocol (FIN, then TIME_WAIT).
+*  Listening (v0.10) is what took it to sixteen. A listening socket costs a
+*  slot of its own and one more for every connection its backlog may hold,
+*  reserved from listen() on (see tcp_listen()), and every connection it
+*  accepts is a slot like any other: an SSH server with its backlog full and
+*  two sessions open is already eight. */
+#define TCP_MAX_CONNS      16
+
+/* The largest backlog tcp_listen() reserves. abi.h promises programs the
+*  same number as TOS_LISTEN_MAX, and syssock.c refuses to compile if the
+*  two ever differ; this header does not include abi.h, which is why the
+*  number is written twice. Four is a listener and four spares, five of the
+*  sixteen slots and 144 KiB of heap, held for as long as it listens. */
+#define TCP_LISTEN_MAX      4
 
 /* The largest segment we will send or advertise. 1460 = the 1500 byte ethernet
 *  MTU less 20 bytes of IP and 20 of TCP header. There is no fragmentation in
@@ -74,12 +87,13 @@
 #define TCP_SND_BUF     4096
 #define TCP_RCV_BUF     32768
 
-/* The states, in the order a client passes through them. The names are the
-*  ones in RFC 793 because every description of TCP in the world uses them, and
-*  a private vocabulary here would only make this file harder to check against
-*  the specification.
-*
-*  LISTEN and SYN_RECEIVED are absent: this end never accepts a connection. */
+/* The states, in the order a client passes through them, then the two only
+*  a server's end of a connection has. The names are the ones in RFC 793
+*  because every description of TCP in the world uses them, and a private
+*  vocabulary here would only make this file harder to check against the
+*  specification. The numbers are this file's own (abi.h numbers them for
+*  programs, see syskinfo.c), and the two passive states are appended rather
+*  than slotted in so that none of the older ones moved. */
 #define TCP_CLOSED         0   /* no connection                                */
 #define TCP_SYN_SENT       1   /* our SYN is out, waiting for SYN,ACK          */
 #define TCP_ESTABLISHED    2   /* both directions open                         */
@@ -89,6 +103,8 @@
 #define TCP_TIME_WAIT      6   /* waiting in case our last ACK was lost        */
 #define TCP_CLOSE_WAIT     7   /* peer closed, we may still send              */
 #define TCP_LAST_ACK       8   /* we closed after the peer, waiting for its ACK*/
+#define TCP_LISTEN         9   /* a port waiting for SYNs, no peer at all      */
+#define TCP_SYN_RECEIVED  10   /* a peer's SYN answered, waiting for its ACK   */
 
 /* Header flags, in the order they sit in the byte. */
 #define TCP_FIN         0x01
@@ -116,6 +132,7 @@ typedef struct
 #define TCP_ECLOSED      (-2)   /* the connection is gone, or was reset         */
 #define TCP_EWOULDBLOCK  (-3)   /* nothing to read yet, or no room to write     */
 #define TCP_EFAILED      (-4)   /* the stack is down, or an argument is wrong   */
+#define TCP_EINUSE       (-5)   /* something already listens on that port       */
 
 /* Called once when the stack comes up. Safe with no card present. */
 extern void tcp_init(void);
@@ -132,6 +149,49 @@ extern void tcp_init(void);
 *  TCP_CLOSED with whatever arrived before the end, and nothing times out a
 *  held connection for being half open. */
 extern int tcp_connect(uint32_t dst, uint16_t port);
+
+/* Listens on a port: a handle for the listener, or a negative error.
+*
+*  local_ip is the address the listener answers on, host order, or
+*  IP_ADDR_ANY for whichever address the machine has; port 0 picks one from
+*  the ephemeral range. backlog (1 .. TOS_LISTEN_MAX, clipped) is how many
+*  connections may be in the handshake or waiting for tcp_accept() at once.
+*
+*  EVERY ONE OF THOSE IS PAID FOR NOW. The receive path may not allocate
+*  (rule 3 in tcp.c), and a SYN arrives on the receive path, so the slots and
+*  the buffers of the backlog are taken here, in task context, before any
+*  SYN can need them: a listener holds 1 + backlog slots and backlog times
+*  36 KiB of heap for as long as it listens. A SYN that finds them all in use
+*  is dropped without an answer, and the peer's own retransmission asks
+*  again a second or so later -- the same as Linux with a full queue.
+*  TCP_ENOCONN when the table or the heap cannot cover the backlog,
+*  TCP_EINUSE when another listener has the port.
+*
+*  The listener's handle is the caller's like a connection's. tcp_abort(),
+*  tcp_disown() and tcp_close() all end it, and with it every connection that
+*  has not been accepted yet: those are reset. Accepted ones are not the
+*  listener's any more and live on. */
+extern int tcp_listen(uint32_t local_ip, uint16_t port, int backlog);
+
+/* The oldest connection that has completed its handshake on this listener,
+*  as a handle of its own -- held by the caller exactly as one from
+*  tcp_connect() is -- or TCP_EWOULDBLOCK when there is none yet, or
+*  TCP_ENOCONN when the handle is not a listener. Never waits. The peer's
+*  address and port (host order) are stored where the pointers say; either
+*  may be 0.
+*
+*  The accepted connection keeps the slot and the buffers it was given at
+*  listen(), and the listener takes a new slot for its backlog in their
+*  place -- here, in task context. When the table is full that cannot
+*  happen at once and the backlog is one short until a later tcp_poll()
+*  finds room. */
+extern int tcp_accept(int listener, uint32_t *peer_ip, uint16_t *peer_port);
+
+/* Is the port taken, as bind() asks it? A listener on it always counts;
+*  with "any_connection", so does every connection of ours whose local end
+*  is that port and that has not ended -- closing ones in FIN_WAIT or
+*  TIME_WAIT included, which is what SO_REUSEADDR exists to step past. */
+extern int tcp_port_in_use(uint16_t port, int any_connection);
 
 /* Queues data. Returns how many bytes were taken, which can be fewer than
 *  offered when the send buffer is full -- a caller has to look at the number
@@ -173,12 +233,17 @@ extern void tcp_disown(int handle);
 /* What a program waiting on a connection needs to know without blocking:
 *  the state (returned, or a negative error), bytes tcp_recv() would hand over
 *  now, bytes tcp_send() would take now, and whether the connection ended in
-*  a reset or a refusal rather than an orderly close. Any pointer may be 0. */
+*  a reset or a refusal rather than an orderly close. Any pointer may be 0.
+*
+*  For a listener the state is TCP_LISTEN and "readable" is the number of
+*  connections tcp_accept() would hand over now -- which is what poll()'s
+*  POLLIN on a listening socket means. */
 extern int tcp_conn_info(int handle, uint32_t *readable, uint32_t *writable,
                          int *reset);
 
 /* Non-zero while any connection is in a state whose timers have to run --
-*  anything but CLOSED. The drain task polls faster while it is. */
+*  anything but CLOSED and LISTEN, which has none (its handshakes in
+*  SYN_RECEIVED do, and count). The drain task polls faster while it is. */
 extern int tcp_busy(void);
 
 /* Drives every connection's timers: retransmission, the handshake timeout,
@@ -195,7 +260,10 @@ extern const char *tcp_state_name(int state);
 extern const char *tcp_last_error(void);
 
 /* For a shell that wants to show what is open: how many connections exist and
-*  what each one is. Fills in nothing it is passed a null pointer for. */
+*  what each one is. Fills in nothing it is passed a null pointer for.
+*  Listeners are listed (TCP_LISTEN, peer 0) and so are their connections in
+*  the handshake or waiting to be accepted; the spare slots a listener holds
+*  for its backlog are not connections and are not. */
 extern int tcp_conn_count(void);
 extern int tcp_conn_get(int index, int *handle, uint32_t *peer, uint16_t *peer_port,
                         uint16_t *local_port, int *state,

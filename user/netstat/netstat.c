@@ -3,8 +3,10 @@
 *        from kinfo(TOS_KI_NETSTAT).
 *
 *  The question netstat answers is why a transfer has stopped, so it shows
-*  every connection the stack holds -- eight at most -- and the state each
-*  one is in, and nothing is filtered away. The states are RFC 793's, which
+*  every connection the stack holds -- sixteen at most, listeners included
+*  -- and the state each one is in, and nothing is filtered away. (The
+*  spare slots a listener reserves for its backlog are not connections, and
+*  the kernel does not list them.) The states are RFC 793's, which
 *  is how abi.h numbers them.
 */
 #include <stdio.h>
