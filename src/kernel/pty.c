@@ -158,13 +158,18 @@ static void pty_out(tty *t, unsigned char c)
 /* Ctrl+C or Ctrl+\ typed into the terminal: the group in front ends --
 *  its members in the terminal's own session, and only while both numbers
 *  still mean what they meant when they were set (tty_foreground(),
-*  tty_session()). */
+*  tty_session()). Never the session's leader, though: that is the shell
+*  the Terminal or sshd started, which cannot ignore SIGINT the way a Unix
+*  shell does (SYSPROC_SIG_SPARE_LEADER in proc.h). A hang-up still ends
+*  it (master_release()). */
 static void pty_sig(tty *t, int sig)
 {
 	int fg;
 
 	fg = tty_foreground(t);
-	if (fg > 0) sysproc_signal_group(fg, tty_session(t), sig, 1);
+	if (fg > 0)
+		sysproc_signal_group(fg, tty_session(t), sig,
+		                     SYSPROC_SIG_LATER | SYSPROC_SIG_SPARE_LEADER);
 }
 
 static void pty_isig(tty *t, int on)

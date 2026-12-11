@@ -134,11 +134,16 @@ group until the job ends. Ctrl+C typed meanwhile ends the whole pipeline,
 and only it. At the console the same works through the kernel shell, which
 ends the console's foreground group instead of `sh`.
 
-A signal on TomatOS only ever ends a program, so `sh` cannot catch Ctrl+C;
-instead it keeps `ISIG` off whenever its own group is in front, and turns
-it on only once the job's group is (unless the job has set the terminal
-up itself by then). Ctrl+C between jobs is therefore the editor's "drop
-the line", never the end of the shell. A program of a pipeline that ends
+A signal on TomatOS only ever ends a program, so `sh` cannot catch or
+ignore Ctrl+C. A pty therefore never ends its session's leader on
+Ctrl+C -- the shell the Terminal or `sshd` started, which is what a Unix
+shell ignoring `SIGINT` amounts to -- and that shell keeps `ISIG` on
+throughout; it learns that it is the leader with `tcgetsid()`. A shell
+that is not, one started from another shell, keeps `ISIG` off whenever
+its own group is in front and turns it on only once the job's group is
+(unless the job has set the terminal up itself by then). Either way
+Ctrl+C between jobs is the editor's "drop the line", never the end of
+the shell. A program of a pipeline that ends
 before the next one is started takes the job's group with it; the next
 one then founds the group anew, and the terminal goes to that.
 
