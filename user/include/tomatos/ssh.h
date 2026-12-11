@@ -169,6 +169,24 @@ int  ssh_pubkey_verify(const ssh_pubkey *k, const unsigned char *sig,
                        size_t siglen, const void *data, size_t len);
 
 /* ------------------------------------------------------------------ */
+/* Passwords                                                           */
+/* ------------------------------------------------------------------ */
+
+/* A login password as sshd keeps it: Argon2i over the password and 16
+*  random bytes of salt, written as a PHC string
+*  ("$argon2i$v=19$m=1024,t=3,p=1$salt$hash", base64 without padding).
+*  hash returns the length written (with a NUL after it) or SSH_E_ARG when
+*  out is too small (SSH_PASSWORD_HASH_MAX always does), SSH_E_ENTROPY,
+*  SSH_E_NOMEM. check computes the hash again with the salt and parameters
+*  the string names (Argon2i or Argon2id, version 19, at most 16 MiB) and
+*  compares in constant time: 0 for the right password, SSH_E_DENIED for a
+*  wrong one, SSH_E_ARG for a string that is not such a hash. Both take a
+*  quarter of a second or so and 1 MiB of memory (docs/ssh.md). */
+#define SSH_PASSWORD_HASH_MAX 128
+int  ssh_password_hash(const char *password, char *out, size_t cap);
+int  ssh_password_check(const char *password, const char *hash);
+
+/* ------------------------------------------------------------------ */
 /* Known hosts                                                         */
 /* ------------------------------------------------------------------ */
 
@@ -261,6 +279,11 @@ int  ssh_wants(ssh_conn *c);
 /* Ends the connection: a DISCONNECT if it can go out without waiting,
 *  then the socket is closed, every secret wiped and the memory freed. */
 void ssh_close(ssh_conn *c);
+
+/* Says goodbye with a reason ("Too many authentication failures"), as far
+*  as that goes out without waiting, and ends the connection: every call
+*  answers SSH_E_CLOSED from here on. ssh_close() is still due. */
+void ssh_disconnect(ssh_conn *c, const char *text);
 
 /* The socket, for poll(). */
 int  ssh_socket(ssh_conn *c);

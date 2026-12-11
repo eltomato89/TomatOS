@@ -40,52 +40,24 @@
 */
 #include <errno.h>
 #include <fcntl.h>
-#include <netdb.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <sys/ioctl.h>
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <tomatos/ssh.h>
+#include <tomatos/sshcli.h>
 
-#define KEY_DEFAULT    "/ETC/SSH/ID_ED25519"
-#define KNOWN_DEFAULT  "/ETC/SSH/KNOWNHST"
-
-#define STRICT_ASK     0
-#define STRICT_YES     1
-#define STRICT_NEW     2
-
-/* How long the steps before the session may take. */
-#define CONNECT_SECONDS  30
-#define LOGIN_SECONDS    120
-
-static struct
-{
-	const char *host;
-	int         port;
-	const char *user;
-	const char *identity;
-	int         identity_given;
-	const char *known_hosts;
-	int         strict;
-	int         batch;
-	int         verbose;
-	int         tty;               /* -1 automatic, 0 -T, 1 -t */
-	const char *ciphers;
-	const char *hostkey_algs;
-	const char *kex_algs;
-	unsigned long rekey_bytes;
-	unsigned long rekey_seconds;
-	char       *command;
-} opt;
+/* Connecting, the host key and the login are sftp's too, and live in the
+*  library (tomatos/sshcli.h, user/lib/ssh/cli.c); what is left here is
+*  the session. */
+static sshcli opt;
+static int    tty;                     /* -1 automatic, 0 -T, 1 -t */
+static char  *command;
 
 static struct termios saved_tty;
 static int raw_mode;
@@ -114,314 +86,8 @@ static void die(const char *what, int err)
 	exit(255);
 }
 
-/* ------------------------------------------------------------------ */
-/* Asking the person                                                   */
-/* ------------------------------------------------------------------ */
-
-/* A line from the console (fd 0, which is the console here: there is no
-*  /dev/tty to go round a redirected input). Without echo for a secret.
-*  Returns the length, or -1 at the end of input. */
-static int ask(const char *prompt, char *buf, size_t cap, int secret)
-{
-	struct termios t, old;
-	int have = tcgetattr(0, &old) == 0;
-	size_t n = 0;
-	char ch;
-
-	fputs(prompt, stderr);
-	fflush(stderr);
-	if(secret && have)
-	{
-		t = old;
-		t.c_lflag &= ~(tcflag_t)ECHO;
-		tcsetattr(0, TCSANOW, &t);
-	}
-	for(;;)
-	{
-		ssize_t r = read(0, &ch, 1);
-
-		if(r <= 0)
-		{
-			if(n == 0)
-			{
-				if(secret && have) tcsetattr(0, TCSANOW, &old);
-				return -1;
-			}
-			break;
-		}
-		if(ch == '\n' || ch == '\r') break;
-		if(n + 1 < cap) buf[n++] = ch;
-	}
-	buf[n] = 0;
-	if(secret && have)
-	{
-		tcsetattr(0, TCSANOW, &old);
-		fputs("\n", stderr);
-	}
-	return (int)n;
-}
-
-/* known_hosts writes "[host]:port" for a port other than 22; a person
-*  reads it the same way. */
-static void host_label(char *out, size_t cap)
-{
-	if(opt.port == 22) snprintf(out, cap, "%s", opt.host);
-	else snprintf(out, cap, "[%s]:%d", opt.host, opt.port);
-}
-
-static int check_host_key(void *arg, const ssh_pubkey *key)
-{
-	char fp[SSH_FINGERPRINT_LEN], label[300], answer[16];
-	int line = 0, rc;
-	const char *type = ssh_pubkey_short_name(key);
-
-	(void)arg;
-	ssh_pubkey_fingerprint(key, fp, sizeof(fp));
-	host_label(label, sizeof(label));
-	if(opt.verbose)
-		fprintf(stderr, "ssh: server host key: %s %s\n",
-		        ssh_pubkey_type_name(key), fp);
-
-	switch(ssh_known_host(opt.known_hosts, opt.host, opt.port, key, &line))
-	{
-	case SSH_HOST_KNOWN:
-		if(opt.verbose)
-			fprintf(stderr, "ssh: host '%s' is known and matches the %s host key\n",
-			        label, type);
-		return 0;
-
-	case SSH_HOST_CHANGED:
-		fprintf(stderr,
-		        "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n"
-		        "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n"
-		        "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n"
-		        "IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!\n"
-		        "Someone could be eavesdropping on you right now "
-		        "(man-in-the-middle attack)!\n"
-		        "It is also possible that a host key has just been changed.\n"
-		        "The fingerprint for the %s key sent by the remote host is\n"
-		        "%s.\n"
-		        "Offending %s key in %s:%d\n"
-		        "Remove that line if the change is expected.\n"
-		        "Host key for %s has changed and you have requested strict "
-		        "checking.\n",
-		        type, fp, type, opt.known_hosts, line, label);
-		return -1;
-
-	default:
-		break;
-	}
-
-	if(opt.strict == STRICT_YES || (opt.strict == STRICT_ASK && opt.batch))
-	{
-		fprintf(stderr, "No %s host key is known for %s and you have "
-		        "requested strict checking.\n", type, label);
-		return -1;
-	}
-	if(opt.strict == STRICT_ASK)
-	{
-		fprintf(stderr, "The authenticity of host '%s' can't be established.\n"
-		        "%s key fingerprint is %s.\n", label, type, fp);
-		rc = ask("Are you sure you want to continue connecting (yes/no)? ",
-		         answer, sizeof(answer), 0);
-		for(;;)
-		{
-			if(rc < 0 || strcasecmp(answer, "no") == 0) return -1;
-			if(strcasecmp(answer, "yes") == 0) break;
-			rc = ask("Please type 'yes' or 'no': ", answer, sizeof(answer), 0);
-		}
-	}
-	rc = ssh_known_host_add(opt.known_hosts, opt.host, opt.port, key);
-	if(rc != 0)
-		fprintf(stderr, "ssh: could not add the host key to %s: %s\n",
-		        opt.known_hosts, ssh_strerror(rc));
-	else
-		fprintf(stderr, "Warning: Permanently added '%s' (%s) to the list of "
-		        "known hosts.\n", label, type);
-	return 0;
-}
-
-/* A banner is the server's text, shown before the login. Control
-*  characters other than line ends are dropped: they are the server's to
-*  send, not to have interpreted by this console. */
-static void show_banner(void *arg, const char *text)
-{
-	(void)arg;
-	for(; *text; text++)
-		if((unsigned char)*text >= 32 || *text == '\n' || *text == '\t')
-			fputc(*text, stderr);
-	fflush(stderr);
-}
-
-static int kbd_prompt(void *arg, const char *name, const char *instruction,
-                      const char *prompt, int echo, char *answer, size_t cap)
-{
-	(void)arg;
-	if(opt.batch) return -1;
-	if(name[0]) fprintf(stderr, "%s\n", name);
-	if(instruction[0]) fprintf(stderr, "%s\n", instruction);
-	return ask(prompt, answer, cap, !echo) < 0 ? -1 : 0;
-}
-
-/* ------------------------------------------------------------------ */
-/* Waiting                                                             */
-/* ------------------------------------------------------------------ */
-
-static time_t deadline;
-
-/* Waits for the socket as long as the connection says, at most a second,
-*  and fails the program once the deadline has passed. */
-static void wait_conn(ssh_conn *c, const char *what)
-{
-	struct pollfd p;
-
-	if(time(0) > deadline)
-	{
-		restore_tty();
-		fprintf(stderr, "ssh: timed out %s\n", what);
-		exit(255);
-	}
-	p.fd = ssh_socket(c);
-	p.events = (short)ssh_wants(c);
-	p.revents = 0;
-	poll(&p, 1, 1000);
-}
-
 #define WAIT(c, call, what) \
-	while((rc = (call)) == SSH_AGAIN) wait_conn(c, what)
-
-/* ------------------------------------------------------------------ */
-/* Connecting                                                          */
-/* ------------------------------------------------------------------ */
-
-static int connect_to(void)
-{
-	struct sockaddr_in to;
-	struct addrinfo hints, *found;
-	struct pollfd p;
-	socklen_t len;
-	int s, err, rc;
-
-	memset(&to, 0, sizeof(to));
-	to.sin_family = AF_INET;
-	to.sin_port   = htons((unsigned short)opt.port);
-	if(inet_pton(AF_INET, opt.host, &to.sin_addr) != 1)
-	{
-		memset(&hints, 0, sizeof(hints));
-		hints.ai_family   = AF_INET;
-		hints.ai_socktype = SOCK_STREAM;
-		rc = getaddrinfo(opt.host, 0, &hints, &found);
-		if(rc != 0)
-		{
-			fprintf(stderr, "ssh: Could not resolve hostname %s: %s\n",
-			        opt.host, gai_strerror(rc));
-			exit(255);
-		}
-		to.sin_addr = ((struct sockaddr_in *)(void *)found->ai_addr)->sin_addr;
-		freeaddrinfo(found);
-	}
-
-	s = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
-	if(s < 0) die("socket", -errno);
-	if(connect(s, (struct sockaddr *)&to, sizeof(to)) != 0 && errno != EINPROGRESS)
-		goto failed;
-
-	p.fd = s;
-	p.events = POLLOUT;
-	p.revents = 0;
-	rc = poll(&p, 1, CONNECT_SECONDS * 1000);
-	if(rc == 0)
-	{
-		errno = ETIMEDOUT;
-		goto failed;
-	}
-	err = 0;
-	len = sizeof(err);
-	if(getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &len) != 0) err = errno;
-	if(err != 0)
-	{
-		errno = err;
-		goto failed;
-	}
-	return s;
-
-failed:
-	err = errno;
-	fprintf(stderr, "ssh: connect to host %s port %d: %s\n", opt.host,
-	        opt.port, ssh_strerror(-err));
-	exit(255);
-}
-
-/* ------------------------------------------------------------------ */
-/* Logging in                                                          */
-/* ------------------------------------------------------------------ */
-
-static int has_method(ssh_conn *c, const char *m)
-{
-	const char *list = ssh_auth_methods(c);
-	size_t n = strlen(m);
-
-	while(*list)
-	{
-		const char *end = strchr(list, ',');
-		size_t len = end ? (size_t)(end - list) : strlen(list);
-
-		if(len == n && strncmp(list, m, n) == 0) return 1;
-		if(!end) break;
-		list = end + 1;
-	}
-	return 0;
-}
-
-static void login(ssh_conn *c)
-{
-	static ssh_privkey key;
-	char password[256], prompt[300];
-	int rc, have_key = 0, tries;
-
-	rc = ssh_key_load(opt.identity, &key);
-	if(rc == 0)
-		have_key = 1;
-	else if(opt.identity_given || rc != -ENOENT)
-		fprintf(stderr, "ssh: not using key %s: %s\n", opt.identity,
-		        ssh_strerror(rc));
-
-	if(have_key)
-	{
-		if(opt.verbose)
-			fprintf(stderr, "ssh: offering public key %s\n", opt.identity);
-		WAIT(c, ssh_auth_publickey(c, opt.user, &key), "while logging in");
-		ssh_key_wipe(&key);
-	}
-	else
-		WAIT(c, ssh_auth_none(c, opt.user), "while logging in");
-	if(rc == 0) return;
-	if(rc != SSH_E_DENIED) die("authentication", rc);
-
-	for(tries = 0; tries < 3 && !opt.batch; tries++)
-	{
-		if(has_method(c, "keyboard-interactive"))
-		{
-			WAIT(c, ssh_auth_kbdint(c, opt.user, kbd_prompt, 0), "while logging in");
-		}
-		else if(has_method(c, "password"))
-		{
-			snprintf(prompt, sizeof(prompt), "%s@%s's password: ", opt.user, opt.host);
-			if(ask(prompt, password, sizeof(password), 1) < 0) break;
-			WAIT(c, ssh_auth_password(c, opt.user, password), "while logging in");
-			memset(password, 0, sizeof(password));
-		}
-		else
-			break;
-		if(rc == 0) return;
-		if(rc != SSH_E_DENIED) die("authentication", rc);
-		fprintf(stderr, "Permission denied, please try again.\n");
-	}
-	fprintf(stderr, "%s@%s: Permission denied (%s).\n", opt.user, opt.host,
-	        ssh_auth_methods(c));
-	ssh_close(c);
-	exit(255);
-}
+	while((rc = (call)) == SSH_AGAIN) sshcli_wait(&opt, c, what)
 
 /* ------------------------------------------------------------------ */
 /* The session                                                         */
@@ -520,7 +186,7 @@ static int session(ssh_conn *c)
 		return 255;
 	}
 
-	use_pty = opt.tty == 1 || (opt.tty == -1 && opt.command == 0 && is_tty);
+	use_pty = tty == 1 || (tty == -1 && command == 0 && is_tty);
 	if(use_pty)
 	{
 		int cols = 80, rows = 25, erase = -1;
@@ -534,9 +200,9 @@ static int session(ssh_conn *c)
 		pty_ticket = ssh_channel_pty(c, ch, remote_term(), cols, rows, erase);
 		if(pty_ticket < 0) die("pty request", pty_ticket);
 	}
-	run_ticket = opt.command ? ssh_channel_exec(c, ch, opt.command)
+	run_ticket = command ? ssh_channel_exec(c, ch, command)
 	                         : ssh_channel_shell(c, ch);
-	if(run_ticket < 0) die(opt.command ? "exec request" : "shell request", run_ticket);
+	if(run_ticket < 0) die(command ? "exec request" : "shell request", run_ticket);
 
 	if(pty_ticket >= 0)
 	{
@@ -551,7 +217,7 @@ static int session(ssh_conn *c)
 	if(rc != 0)
 	{
 		fprintf(stderr, "ssh: the server refused to run %s\n",
-		        opt.command ? "the command" : "a shell");
+		        command ? "the command" : "a shell");
 		return 255;
 	}
 
@@ -674,88 +340,16 @@ static int session(ssh_conn *c)
 /* Arguments                                                           */
 /* ------------------------------------------------------------------ */
 
-static void set_option(const char *o)
-{
-	const char *eq = strchr(o, '=');
-	char key[40];
-	const char *v;
-	size_t n;
-
-	if(eq == 0) eq = strchr(o, ' ');
-	if(eq == 0) usage();
-	n = (size_t)(eq - o);
-	if(n >= sizeof(key)) usage();
-	memcpy(key, o, n);
-	key[n] = 0;
-	v = eq + 1;
-
-	if(strcasecmp(key, "StrictHostKeyChecking") == 0)
-	{
-		if(strcasecmp(v, "yes") == 0) opt.strict = STRICT_YES;
-		else if(strcasecmp(v, "ask") == 0) opt.strict = STRICT_ASK;
-		else if(strcasecmp(v, "accept-new") == 0 || strcasecmp(v, "no") == 0 ||
-		        strcasecmp(v, "off") == 0) opt.strict = STRICT_NEW;
-		else usage();
-	}
-	else if(strcasecmp(key, "UserKnownHostsFile") == 0) opt.known_hosts = v;
-	else if(strcasecmp(key, "BatchMode") == 0) opt.batch = strcasecmp(v, "yes") == 0;
-	else if(strcasecmp(key, "Ciphers") == 0) opt.ciphers = v;
-	else if(strcasecmp(key, "HostKeyAlgorithms") == 0) opt.hostkey_algs = v;
-	else if(strcasecmp(key, "KexAlgorithms") == 0) opt.kex_algs = v;
-	else if(strcasecmp(key, "RekeyLimit") == 0)
-	{
-		char *end;
-
-		opt.rekey_bytes = strtoul(v, &end, 10);
-		if(*end == 'K' || *end == 'k') opt.rekey_bytes <<= 10, end++;
-		else if(*end == 'M' || *end == 'm') opt.rekey_bytes <<= 20, end++;
-		else if(*end == 'G' || *end == 'g') opt.rekey_bytes <<= 30, end++;
-		while(*end == ' ' || *end == ',') end++;
-		if(*end) opt.rekey_seconds = strtoul(end, 0, 10);
-	}
-	else if(strcasecmp(key, "Port") == 0) opt.port = atoi(v);
-	else if(strcasecmp(key, "User") == 0) opt.user = v;
-	else if(strcasecmp(key, "IdentityFile") == 0)
-	{
-		opt.identity = v;
-		opt.identity_given = 1;
-	}
-	else
-	{
-		fprintf(stderr, "ssh: unknown option %s\n", key);
-		exit(255);
-	}
-}
-
-/* The host key algorithms, the type known_hosts has for the host first:
-*  a server with several keys then signs with the one that can be checked
-*  (OpenSSH's ssh does the same). */
-static const char *hostkey_order(void)
-{
-	switch(ssh_known_host_type(opt.known_hosts, opt.host, opt.port))
-	{
-	case SSH_KEY_ECDSA_P256:
-		return "ecdsa-sha2-nistp256,ssh-ed25519,rsa-sha2-512,rsa-sha2-256";
-	case SSH_KEY_RSA:
-		return "rsa-sha2-512,rsa-sha2-256,ssh-ed25519,ecdsa-sha2-nistp256";
-	default:
-		return 0;
-	}
-}
-
 int main(int argc, char **argv)
 {
-	ssh_config cfg;
 	ssh_conn *c;
-	char *at, desc[200];
-	int i, rc, status;
+	char desc[200];
+	int i, status;
 	size_t len;
 
-	opt.port = 22;
-	opt.identity = KEY_DEFAULT;
-	opt.known_hosts = KNOWN_DEFAULT;
-	opt.strict = STRICT_ASK;
-	opt.tty = -1;
+	sshcli_init(&opt, "ssh");
+	opt.cleanup = restore_tty;
+	tty = -1;
 
 	for(i = 1; i < argc && argv[i][0] == '-'; i++)
 	{
@@ -766,8 +360,8 @@ int main(int argc, char **argv)
 		switch(a[1])
 		{
 		case 'v': opt.verbose = 1; continue;
-		case 't': opt.tty = 1; continue;
-		case 'T': opt.tty = 0; continue;
+		case 't': tty = 1; continue;
+		case 'T': tty = 0; continue;
 		case 'p': case 'i': case 'l': case 'o': break;
 		default: usage();
 		}
@@ -778,23 +372,12 @@ int main(int argc, char **argv)
 		case 'p': opt.port = atoi(val); break;
 		case 'i': opt.identity = val; opt.identity_given = 1; break;
 		case 'l': opt.user = val; break;
-		case 'o': set_option(val); break;
+		case 'o': if(sshcli_option(&opt, val) != 0) exit(255); break;
 		}
 	}
 	if(i >= argc) usage();
 	if(opt.port <= 0 || opt.port > 65535) usage();
-
-	at = strrchr(argv[i], '@');
-	if(at)
-	{
-		*at = 0;
-		if(opt.user == 0) opt.user = argv[i];
-		opt.host = at + 1;
-	}
-	else
-		opt.host = argv[i];
-	if(opt.user == 0) opt.user = getenv("USER");
-	if(opt.user == 0 || opt.user[0] == 0) opt.user = "root";
+	sshcli_target(&opt, argv[i]);
 	i++;
 
 	/* The command: the remaining words, joined by blanks, as OpenSSH
@@ -804,58 +387,19 @@ int main(int argc, char **argv)
 		int k;
 
 		for(len = 0, k = i; k < argc; k++) len += strlen(argv[k]) + 1;
-		opt.command = malloc(len);
-		if(opt.command == 0) die("command", SSH_E_NOMEM);
-		opt.command[0] = 0;
+		command = malloc(len);
+		if(command == 0) die("command", SSH_E_NOMEM);
+		command[0] = 0;
 		for(k = i; k < argc; k++)
 		{
-			if(k > i) strcat(opt.command, " ");
-			strcat(opt.command, argv[k]);
+			if(k > i) strcat(command, " ");
+			strcat(command, argv[k]);
 		}
 	}
 
-	memset(&cfg, 0, sizeof(cfg));
-	cfg.role = SSH_ROLE_CLIENT;
-	cfg.check_host_key = check_host_key;
-	cfg.banner = show_banner;
-	cfg.ciphers = opt.ciphers;
-	cfg.kex_algs = opt.kex_algs;
-	cfg.rekey_bytes = opt.rekey_bytes;
-	cfg.rekey_seconds = opt.rekey_seconds;
-	cfg.host_key_algs = opt.hostkey_algs ? opt.hostkey_algs : hostkey_order();
+	c = sshcli_connect(&opt);
+	if(c == 0) return 255;
 
-	deadline = time(0) + CONNECT_SECONDS;
-	c = ssh_open(connect_to(), &cfg, &rc);
-	if(c == 0) die("setup", rc);
-
-	deadline = time(0) + LOGIN_SECONDS;
-	WAIT(c, ssh_handshake(c), "during the key exchange");
-	if(rc != 0)
-	{
-		if(rc == SSH_E_HOSTKEY)
-			fprintf(stderr, "Host key verification failed.\n");
-		else if(rc == SSH_E_DISCONNECT)
-			fprintf(stderr, "ssh: disconnected by %s: %s\n", opt.host,
-			        ssh_peer_message(c));
-		else if(rc == SSH_E_NOALG)
-			fprintf(stderr, "ssh: %s: %s\n", opt.host, ssh_peer_message(c));
-		else
-			fprintf(stderr, "ssh: key exchange with %s failed: %s\n", opt.host,
-			        ssh_strerror(rc));
-		ssh_close(c);
-		return 255;
-	}
-	if(opt.verbose)
-	{
-		ssh_describe(c, desc, sizeof(desc));
-		fprintf(stderr, "ssh: connected to %s, %s\n", ssh_peer_version(c), desc);
-	}
-
-	login(c);
-	if(opt.verbose)
-		fprintf(stderr, "ssh: authenticated to %s as %s\n", opt.host, opt.user);
-
-	deadline = time(0) + LOGIN_SECONDS;
 	status = session(c);
 	if(opt.verbose)
 	{
