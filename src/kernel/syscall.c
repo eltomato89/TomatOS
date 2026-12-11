@@ -964,7 +964,7 @@ static int sys_exit(struct regs *r)
 	*  whoever recycles it hands the space back.
 	*
 	*  It is also not optional in the way a leaked connection is. A connection
-	*  nobody closes costs one of eight slots; a screen nobody gives back is a
+	*  nobody closes costs one of sixteen slots; a screen nobody gives back is a
 	*  console printing into a shadow buffer that never reaches the monitor,
 	*  i.e. a machine that looks dead to the person sitting in front of it. */
 	sysfb_release_task(pid);
