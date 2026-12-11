@@ -200,6 +200,15 @@ static void on_auth(ssh_request *r)
 	int user_ok = strcmp(r->user, cfg.user) == 0;
 	int rc, has_sig, ok;
 
+	/* The name is the client's to choose, and it goes into the log, which
+	*  is somebody's terminal (the console, or the Terminal sshd was typed
+	*  into): control characters in it become '?' there. r->user itself
+	*  stays as sent, for the comparison above. */
+	char user[sizeof(r->user)];
+
+	strcpy(user, r->user);
+	ssh_printable(user, 0);
+
 	if(strcmp(r->service, "ssh-connection") != 0)
 	{
 		ssh_auth_reply(conn, SSH_AUTH_FAIL, methods());
@@ -218,15 +227,15 @@ static void on_auth(ssh_request *r)
 		if(ok)
 		{
 			ssh_pubkey_fingerprint(&key, fp, sizeof(fp));
-			sshd_log("%s: %s logged in with key %s %s", who, r->user,
+			sshd_log("%s: %s logged in with key %s %s", who, user,
 			         ssh_pubkey_short_name(&key), fp);
 			ssh_auth_reply(conn, SSH_AUTH_OK, 0);
 			return;
 		}
 		if(rc == 0 && has_sig)
-			sshd_dbg("%s: key for %s not in %s", who, r->user, SSHD_AUTHKEYS);
+			sshd_dbg("%s: key for %s not in %s", who, user, SSHD_AUTHKEYS);
 		else if(rc != 0)
-			sshd_dbg("%s: publickey for %s: %s", who, r->user, ssh_strerror(rc));
+			sshd_dbg("%s: publickey for %s: %s", who, user, ssh_strerror(rc));
 		auth_fails++;
 	}
 	else if(strcmp(r->name, "password") == 0 && cfg.password[0])
@@ -238,13 +247,13 @@ static void on_auth(ssh_request *r)
 		memset(pw, 0, sizeof(pw));
 		if(ok)
 		{
-			sshd_log("%s: %s logged in with a password", who, r->user);
+			sshd_log("%s: %s logged in with a password", who, user);
 			ssh_auth_reply(conn, SSH_AUTH_OK, 0);
 			return;
 		}
 		password_fails++;
 		auth_fails++;
-		sshd_log("%s: wrong password for %s (%d of %d)", who, r->user,
+		sshd_log("%s: wrong password for %s (%d of %d)", who, user,
 		         password_fails, PASSWORD_TRIES);
 	}
 	else if(strcmp(r->name, "none") != 0)
@@ -491,7 +500,7 @@ static void on_channel_open(ssh_request *r)
 
 	if(strcmp(r->name, "session") != 0)
 	{
-		sshd_dbg("%s: refused a \"%s\" channel", who, r->name);
+		sshd_dbg("%s: refused a \"%s\" channel", who, ssh_printable(r->name, 0));
 		ssh_request_reply(conn, 0);
 		return;
 	}
@@ -585,7 +594,7 @@ static void on_channel_request(ssh_request *r)
 			memcpy(cmd, p, n);
 			cmd[n] = 0;
 			ok = start_child(s, cmd) == 0;
-			if(ok) sshd_dbg("%s: exec %s", who, cmd);
+			if(ok) sshd_dbg("%s: exec %s", who, ssh_printable(cmd, 0));
 			free(cmd);
 		}
 		s->started = 1;

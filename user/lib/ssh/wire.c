@@ -327,6 +327,27 @@ void ssh_wipe(void *p, size_t len)
 	while(len--) *v++ = 0;
 }
 
+/* Text from the peer, to be shown to a person. Every control character
+*  -- the bytes below 32 and DEL -- becomes '?', except a line end and a
+*  tab where the text may have lines (a banner, keyboard-interactive's
+*  instruction). ESC is the one that matters: a server's DISCONNECT
+*  reason, a prompt or a file name is printed on the user's terminal, and
+*  a terminal obeys what it is sent -- moving the cursor over what was
+*  said before, setting the window title, on some terminals answering
+*  back with bytes that arrive as typed input. CR goes too, since it
+*  draws over the start of a line. Bytes from 128 up are left alone:
+*  they are UTF-8, and neither TomatOS's Terminal nor a UTF-8 xterm takes
+*  a lone C1 byte for a control. */
+char *ssh_printable(char *s, int lines)
+{
+	unsigned char *p = (unsigned char *)s;
+
+	for(; *p; p++)
+		if((*p < 32 || *p == 127) && !(lines && (*p == '\n' || *p == '\t')))
+			*p = '?';
+	return s;
+}
+
 /* ------------------------------------------------------------------ */
 /* Errors                                                              */
 /* ------------------------------------------------------------------ */

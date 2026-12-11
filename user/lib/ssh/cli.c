@@ -160,15 +160,15 @@ static int check_host_key(void *arg, const ssh_pubkey *key)
 	return 0;
 }
 
-/* A banner is the server's text, shown before the login. Control
-*  characters other than line ends are dropped: they are the server's to
-*  send, not to have interpreted by this console. */
+/* A banner is the server's text, shown before the login. The library has
+*  made it printable (ssh_printable(): control characters other than line
+*  ends are the server's to send, not to have interpreted by this
+*  console), as it has the prompts below, the DISCONNECT reasons and the
+*  list of methods this file prints. */
 static void show_banner(void *arg, const char *text)
 {
 	(void)arg;
-	for(; *text; text++)
-		if((unsigned char)*text >= 32 || *text == '\n' || *text == '\t')
-			fputc(*text, stderr);
+	fputs(text, stderr);
 	fflush(stderr);
 }
 

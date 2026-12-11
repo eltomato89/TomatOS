@@ -194,6 +194,13 @@ What the protocol is given:
   password are wiped from memory when they are no longer needed.
 - Every buffer has a fixed size, and every length the peer sends is
   checked against it before it is used.
+- Text from the other side is never handed to a terminal as it came: a
+  DISCONNECT reason, a keyboard-interactive prompt, a banner, the list of
+  methods, an SFTP file name or error, and on the server the user name a
+  client sends, all have their control characters replaced by `?`
+  (`ssh_printable()`), so a server cannot drive the client's terminal
+  with escape sequences. A version line with control characters in it is
+  refused, since it is part of the exchange hash and cannot be changed.
 
 What it is not given:
 
