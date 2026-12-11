@@ -288,19 +288,30 @@ static int tty_word_len(tty *t)
 /* Input                                                               */
 /* ------------------------------------------------------------------ */
 
+/* Whether c is the special character cc[i]. A 0 there is POSIX's
+*  _POSIX_VDISABLE: the function is switched off, and NUL is a byte like
+*  any other -- not Ctrl+C, not Backspace, not the end of input. Without
+*  this a program that disables VINTR by zeroing it, as many do, would have
+*  every NUL end its own foreground group: Ctrl+Space types one, and an SSH
+*  client passes it through. */
+static int tty_cc(const tos_termios *m, int i, unsigned char c)
+{
+	return m->cc[i] != 0 && c == m->cc[i];
+}
+
 static void tty_canonical(tty *t, unsigned char c)
 {
 	const tos_termios *m;
 
 	m = &t->mode;
 
-	if (c == m->cc[TOS_VERASE])
+	if (tty_cc(m, TOS_VERASE, c))
 	{
 		tty_rubout(t);
 		return;
 	}
 
-	if (c == m->cc[TOS_VKILL])
+	if (tty_cc(m, TOS_VKILL, c))
 	{
 		/* Erased on the screen one character per step (tty_step()), so a
 		*  long line does not hold interrupts off for all of its echo. */
@@ -318,19 +329,19 @@ static void tty_canonical(tty *t, unsigned char c)
 		return;
 	}
 
-	if ((m->lflag & TOS_IEXTEN) && c == m->cc[TOS_VWERASE])
+	if ((m->lflag & TOS_IEXTEN) && tty_cc(m, TOS_VWERASE, c))
 	{
 		t->rubouts = tty_word_len(t);
 		return;
 	}
 
-	if (c == m->cc[TOS_VEOF])
+	if (tty_cc(m, TOS_VEOF, c))
 	{
 		t->done = 1;
 		return;
 	}
 
-	if (c == '\n' || (m->cc[TOS_VEOL] != 0 && c == m->cc[TOS_VEOL]))
+	if (c == '\n' || tty_cc(m, TOS_VEOL, c))
 	{
 		/* Usually room: an ordinary character stops one byte short. But
 		*  not always -- raw mode fills the buffer to the last byte, and a
@@ -385,9 +396,9 @@ static void tty_input(tty *t, unsigned char c)
 	}
 
 	if ((m->lflag & TOS_ISIG) &&
-	    (c == m->cc[TOS_VINTR] || c == m->cc[TOS_VQUIT]))
+	    (tty_cc(m, TOS_VINTR, c) || tty_cc(m, TOS_VQUIT, c)))
 	{
-		sig = (c == m->cc[TOS_VINTR]) ? TOS_SIGINT : TOS_SIGQUIT;
+		sig = tty_cc(m, TOS_VINTR, c) ? TOS_SIGINT : TOS_SIGQUIT;
 
 		/* On the console not echoed: the shell prints ^C when it stops
 		*  the program. A pty says so itself, as Linux does. */
