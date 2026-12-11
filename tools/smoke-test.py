@@ -377,16 +377,140 @@ class _SilentServer(object):
             pass
 
 
+def free_port():
+    """A TCP port on loopback that nothing holds right now. Taken by binding
+    to port 0 and letting go: the window in which something else could take
+    it before QEMU or sshd does is real but tiny, and a collision fails
+    loudly at start rather than quietly later."""
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+    finally:
+        probe.close()
+
+
+class _HostSshd(object):
+    """OpenSSH's sshd on the host, for the guest's ssh and sftp to log into
+    (v0.10). Unprivileged when the harness is (a CI runner), as root in the
+    build container: either way its whole world is one directory of the
+    test's own -- host key, the client key the guest is given, the
+    authorized keys, the config -- and it listens on loopback only, where
+    QEMU's user network delivers the guest's 10.0.2.2.
+
+    The client key is made here and copied onto the guest's volume by the
+    step that needs it (tools/smoke_steps/sshc.py): a key made for one test
+    run and thrown away with it. Nothing is started when sshd or ssh-keygen
+    is missing; self.note then says so and the SSH steps skip themselves.
+    """
+
+    def __init__(self, workdir):
+        self.port = None
+        self.note = None
+        self.process = None
+        self.user = None
+        self.dir = os.path.join(workdir, "sshd")
+        self.client_key = os.path.join(self.dir, "id_ed25519")
+        self.host_key = os.path.join(self.dir, "host_ed25519")
+
+        sshd = shutil.which("sshd") or ("/usr/sbin/sshd"
+                                        if os.path.exists("/usr/sbin/sshd")
+                                        else None)
+        keygen = shutil.which("ssh-keygen")
+        if sshd is None or keygen is None:
+            self.note = "no OpenSSH on this machine, so the ssh steps are skipped"
+            return
+
+        os.makedirs(self.dir, mode=0o700)
+        try:
+            for path in (self.host_key, self.client_key):
+                subprocess.run([keygen, "-q", "-t", "ed25519", "-N", "",
+                                "-C", "tomatos-smoke", "-f", path],
+                               stdout=subprocess.DEVNULL,
+                               stderr=subprocess.PIPE, check=True)
+        except (OSError, subprocess.CalledProcessError) as why:
+            self.note = "ssh-keygen failed (%s), so the ssh steps are skipped" % why
+            return
+        shutil.copyfile(self.client_key + ".pub",
+                        os.path.join(self.dir, "authorized_keys"))
+
+        import getpass
+        self.user = getpass.getuser()
+        # As root sshd insists on its privilege separation directory, which
+        # a fresh container does not have; unprivileged it does not ask.
+        if os.geteuid() == 0:
+            os.makedirs("/run/sshd", mode=0o755, exist_ok=True)
+
+        self.port = free_port()
+        config = os.path.join(self.dir, "sshd_config")
+        with open(config, "w") as handle:
+            handle.write("\n".join([
+                "ListenAddress 127.0.0.1",
+                "Port %d" % self.port,
+                "HostKey %s" % self.host_key,
+                "AuthorizedKeysFile %s" % os.path.join(self.dir, "authorized_keys"),
+                "PidFile none",
+                "UsePAM no",
+                "StrictModes no",
+                "PermitRootLogin yes",
+                "PasswordAuthentication no",
+                "KbdInteractiveAuthentication no",
+                "PubkeyAuthentication yes",
+                "LogLevel VERBOSE",
+                "Subsystem sftp internal-sftp",
+                ""]))
+        self.log = os.path.join(self.dir, "sshd.log")
+        try:
+            self.process = subprocess.Popen(
+                [sshd, "-D", "-e", "-f", config],
+                stdout=open(self.log, "wb"), stderr=subprocess.STDOUT)
+        except OSError as why:
+            self.note = "sshd would not start (%s), so the ssh steps are skipped" % why
+            self.port = None
+            return
+        # Up when its port answers; a config it refuses makes it exit.
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            if self.process.poll() is not None:
+                break
+            try:
+                socket.create_connection(("127.0.0.1", self.port), 0.5).close()
+                return
+            except OSError:
+                time.sleep(0.1)
+        with open(self.log, "rb") as handle:
+            said = handle.read().decode("utf-8", "replace").strip()
+        self.note = "sshd did not come up (%s), so the ssh steps are skipped" % said
+        self.close()
+        self.port = None
+
+    def close(self):
+        if self.process is not None and self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+        self.process = None
+
+
 class TestServers(object):
     """The plain HTTP server and, if openssl can make a certificate, the TLS
     one, and a server that never answers. Bound to loopback only: QEMU's user
     network delivers the guest's 10.0.2.2 there, and nothing else needs to
     reach them."""
 
-    def __init__(self, workdir):
+    def __init__(self, workdir, guest_ssh_port=None):
         self.servers = []
         self.note = None
         self.tls_port = None
+        self.workdir = workdir
+        # The host's loopback port QEMU forwards to the guest's port 22 --
+        # where the host's ssh and sftp reach the guest's sshd (v0.10).
+        self.guest_ssh_port = guest_ssh_port
+        # The host's sshd, for the guest's ssh and sftp; .port is None and
+        # .note says why when there is none.
+        self.sshd = _HostSshd(workdir)
         self.page_last = PAGE_LAST
         # The HTTPS server's certificate (PEM), for a step that wants the
         # guest to trust it -- None when openssl could not make one.
@@ -439,10 +563,44 @@ class TestServers(object):
             ("fputest", ["fputest: OK (", "fputest: OK child"]),
         ]
 
+    def guest_ssh(self, argv, key=None, password=None, timeout=60, stdin=None,
+                  program="ssh"):
+        """Runs the host's ssh (or sftp, scp: program=) against the guest's
+        sshd through QEMU's port forward, and returns the CompletedProcess.
+
+        The guest's host key is new every run, so it is neither checked nor
+        remembered. key is a private key file for public key login; password
+        is typed by sshpass for password login. Never raises for a failed
+        login: the step decides what a refusal means."""
+        port_flag = "-P" if program in ("sftp", "scp") else "-p"
+        command = [program, port_flag, str(self.guest_ssh_port),
+                   "-o", "StrictHostKeyChecking=no",
+                   "-o", "UserKnownHostsFile=/dev/null",
+                   "-o", "LogLevel=ERROR",
+                   "-o", "ConnectTimeout=20"]
+        if key is not None:
+            command += ["-i", key, "-o", "IdentitiesOnly=yes",
+                        "-o", "PasswordAuthentication=no"]
+        if password is not None:
+            command = ["sshpass", "-p", password] + command + [
+                "-o", "PubkeyAuthentication=no",
+                "-o", "PreferredAuthentications=password,keyboard-interactive"]
+        else:
+            command += ["-o", "BatchMode=yes"]
+        command += list(argv)
+        try:
+            return subprocess.run(command, input=stdin, timeout=timeout,
+                                  stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT)
+        except subprocess.TimeoutExpired as why:
+            return subprocess.CompletedProcess(command, 124,
+                                               why.output or b"", None)
+
     def close(self):
         for server in self.servers:
             server.shutdown()
             server.server_close()
+        self.sshd.close()
 
 
 # --- the keyboard ----------------------------------------------------------
@@ -1013,6 +1171,15 @@ def main():
     # which SeaBIOS boots from and the kernel cannot see (its USB storage
     # runs over UHCI only) -- so the kernel has nothing but the RAM disk
     # stage 2 loaded, which is the situation on real hardware.
+    # The network card, named rather than left to QEMU's default -- the same
+    # e1000 on the same user network, but with a port forward, which the
+    # default card cannot carry: the host's ssh and sftp reach the guest's
+    # sshd on 127.0.0.1:<guest_ssh_port> (v0.10). Forwarded connections
+    # arrive from 10.0.2.2, as everything from the host does.
+    guest_ssh_port = free_port()
+    net_args = ["-nic", "user,model=e1000,hostfwd=tcp:127.0.0.1:%d-:22"
+                % guest_ssh_port]
+
     if args.boot == "usb":
         drive_args = [
             "-device", "qemu-xhci,id=xhci",
@@ -1027,7 +1194,7 @@ def main():
         args.qemu,
         "-machine", "pc",
         "-accel", "tcg",
-    ] + drive_args + [
+    ] + drive_args + net_args + [
         "-m", "64",
         "-vga", "std",
         "-global", "VGA.xres=%d" % WANTED_MODE[0],
@@ -1050,13 +1217,16 @@ def main():
     # The servers for the network steps, before QEMU: their ports have to
     # be known before anything is typed, and a certificate that cannot be
     # made is better reported before the boot than after it.
-    servers = TestServers(sockdir)
+    servers = TestServers(sockdir, guest_ssh_port)
     step_files = load_step_files()
     commands = (COMMANDS + servers.commands()
                 + step_lists(step_files, "console", servers, args.boot))
     print("  servers : http on %d, %s"
           % (servers.http_port, "https on %d" % servers.tls_port
              if servers.tls_port is not None else servers.note))
+    print("  ssh     : %s; the guest's port 22 is 127.0.0.1:%d"
+          % ("sshd on %d" % servers.sshd.port if servers.sshd.port is not None
+             else servers.sshd.note, guest_ssh_port))
 
     # prepare() hooks put files onto the copy before it boots (mtools). In
     # USB mode that is also a test of stage 2: a file added after the build
